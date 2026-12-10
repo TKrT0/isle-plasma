@@ -1,0 +1,434 @@
+use isle_core::{ClipboardEntry, ClipboardKind};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
+use std::thread;
+use tracing::{debug, warn};
+use wayland_client::backend::ObjectId;
+use wayland_client::Proxy;
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::ExtDataControlOfferV1;
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
+
+const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024; // 24 MiB
+const MAX_TEXT_BYTES: usize = 1024 * 1024; // 1 MiB
+const MAX_ITEMS: usize = 12;
+
+#[derive(Debug, Clone)]
+pub struct CapturedClip {
+    pub kind: ClipboardKind,
+    pub preview: String,
+    pub hash: u64,
+    pub payloads: Vec<(String, Arc<Vec<u8>>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredClip {
+    pub id: i32,
+    pub kind: ClipboardKind,
+    pub preview: String,
+    pub hash: u64,
+    pub payloads: Vec<(String, Arc<Vec<u8>>)>,
+    /// If seeded from Klipper D-Bus before native capture, holds Klipper's index for fallback copy.
+    pub klipper_fallback_idx: Option<i32>,
+}
+
+pub struct WaylandClipboardStore {
+    next_id: i32,
+    items: Vec<StoredClip>,
+    pending_offers: HashMap<ObjectId, Vec<String>>,
+    pub active_sources: HashMap<ObjectId, (i32, ExtDataControlSourceV1)>,
+    last_served_hash: Option<u64>,
+}
+
+impl WaylandClipboardStore {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            items: Vec::new(),
+            pending_offers: HashMap::new(),
+            active_sources: HashMap::new(),
+            last_served_hash: None,
+        }
+    }
+
+    pub fn register_offer(&mut self, offer: &ExtDataControlOfferV1) {
+        self.pending_offers.insert(offer.id(), Vec::new());
+    }
+
+    pub fn add_offer_mime(&mut self, offer: &ExtDataControlOfferV1, mime: String) {
+        if let Some(list) = self.pending_offers.get_mut(&offer.id()) {
+            list.push(mime);
+        }
+    }
+
+    pub fn take_offer_mimes(&mut self, offer: &ExtDataControlOfferV1) -> Vec<String> {
+        self.pending_offers.remove(&offer.id()).unwrap_or_default()
+    }
+
+    /// Starts an asynchronous non-blocking read of the selected Wayland offer via OS pipe.
+    pub fn begin_capture<F>(&mut self, offer: ExtDataControlOfferV1, on_captured: F)
+    where
+        F: FnOnce(CapturedClip) + Send + 'static,
+    {
+        let mimes = self.take_offer_mimes(&offer);
+        if mimes.is_empty() {
+            offer.destroy();
+            return;
+        }
+
+        // Security: never store password manager clipboard items.
+        if mimes
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("x-kde-passwordManagerHint"))
+        {
+            debug!("ignoring password manager clipboard selection");
+            offer.destroy();
+            return;
+        }
+
+        let Some((kind, chosen_mime, max_bytes)) = pick_best_mime(&mimes) else {
+            offer.destroy();
+            return;
+        };
+
+        let Ok((mut reader, writer)) = std::io::pipe() else {
+            warn!("failed to create OS pipe for clipboard capture");
+            offer.destroy();
+            return;
+        };
+
+        offer.receive(chosen_mime.clone(), writer.as_fd());
+        // Drop write end in this process immediately so reader sees EOF when source app finishes.
+        drop(writer);
+        offer.destroy();
+
+        thread::Builder::new()
+            .name("isle-clip-read".to_string())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let mut limited = (&mut reader).take((max_bytes + 1) as u64);
+                if let Err(err) = limited.read_to_end(&mut buf) {
+                    debug!("clipboard pipe read error for {chosen_mime}: {err}");
+                    return;
+                }
+                if buf.is_empty() || buf.len() > max_bytes {
+                    debug!(
+                        mime = %chosen_mime,
+                        bytes = buf.len(),
+                        "ignoring empty or oversized clipboard payload"
+                    );
+                    return;
+                }
+
+                if let Some(clip) = build_captured_clip(kind, &chosen_mime, buf) {
+                    on_captured(clip);
+                }
+            })
+            .ok();
+    }
+
+    /// Inserts a newly captured native Wayland item at the front (deduplicating by content hash).
+    pub fn push_captured(&mut self, clip: CapturedClip) -> bool {
+        if self.last_served_hash == Some(clip.hash) {
+            self.last_served_hash = None;
+            // Move existing item to top if already present
+            if let Some(pos) = self.items.iter().position(|it| it.hash == clip.hash) {
+                let existing = self.items.remove(pos);
+                self.items.insert(0, existing);
+                return true;
+            }
+        }
+
+        if let Some(pos) = self.items.iter().position(|it| it.hash == clip.hash) {
+            let mut existing = self.items.remove(pos);
+            existing.payloads = clip.payloads;
+            existing.kind = clip.kind;
+            existing.preview = clip.preview;
+            existing.klipper_fallback_idx = None;
+            self.items.insert(0, existing);
+            return true;
+        }
+
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.insert(
+            0,
+            StoredClip {
+                id,
+                kind: clip.kind,
+                preview: clip.preview,
+                hash: clip.hash,
+                payloads: clip.payloads,
+                klipper_fallback_idx: None,
+            },
+        );
+        self.items.truncate(MAX_ITEMS);
+        true
+    }
+
+    /// Seeds initial text items from Klipper only when the native store is still empty.
+    pub fn seed_from_klipper_if_empty(&mut self, entries: &[ClipboardEntry]) -> bool {
+        if !self.items.is_empty() || entries.is_empty() {
+            return false;
+        }
+        for entry in entries.iter().take(6) {
+            let id = self.next_id;
+            self.next_id += 1;
+            let bytes = Arc::new(entry.preview.as_bytes().to_vec());
+            let hash = fnv1a_hash(&bytes);
+            self.items.push(StoredClip {
+                id,
+                kind: ClipboardKind::Text,
+                preview: entry.preview.clone(),
+                hash,
+                payloads: Vec::new(),
+                klipper_fallback_idx: Some(entry.index),
+            });
+        }
+        true
+    }
+
+    pub fn ui_entries(&self) -> Vec<ClipboardEntry> {
+        self.items
+            .iter()
+            .take(6)
+            .map(|it| ClipboardEntry {
+                index: it.id,
+                kind: it.kind,
+                preview: it.preview.clone(),
+            })
+            .collect()
+    }
+
+    pub fn get_by_id(&self, id: i32) -> Option<&StoredClip> {
+        self.items.iter().find(|it| it.id == id)
+    }
+
+    pub fn mark_served(&mut self, id: i32) {
+        if let Some(pos) = self.items.iter().position(|it| it.id == id) {
+            let item = self.items.remove(pos);
+            self.last_served_hash = Some(item.hash);
+            self.items.insert(0, item);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.last_served_hash = None;
+    }
+
+    /// Serves requested MIME bytes into the Wayland paste pipe asynchronously.
+    pub fn handle_send(&self, source_id: &ObjectId, mime_type: &str, fd: OwnedFd) {
+        let Some(&(clip_id, _)) = self.active_sources.get(source_id) else {
+            return;
+        };
+        let Some(clip) = self.get_by_id(clip_id) else {
+            return;
+        };
+        let data = clip
+            .payloads
+            .iter()
+            .find(|(m, _)| m == mime_type)
+            .or_else(|| clip.payloads.first())
+            .map(|(_, bytes)| Arc::clone(bytes));
+
+        let Some(bytes) = data else {
+            return;
+        };
+
+        thread::Builder::new()
+            .name("isle-clip-send".to_string())
+            .spawn(move || {
+                let mut file = std::fs::File::from(fd);
+                let _ = file.write_all(&bytes);
+            })
+            .ok();
+    }
+
+    pub fn handle_cancelled(&mut self, source_id: &ObjectId) {
+        if let Some((_, source)) = self.active_sources.remove(source_id) {
+            source.destroy();
+        }
+    }
+}
+
+fn pick_best_mime(mimes: &[String]) -> Option<(ClipboardKind, String, usize)> {
+    // 1. Files copied from Dolphin / file managers
+    if mimes.iter().any(|m| m == "text/uri-list") {
+        return Some((ClipboardKind::Files, "text/uri-list".to_string(), MAX_TEXT_BYTES));
+    }
+
+    // 2. Images (Spectacle screenshots, browser Copy Image, GIMP, etc.)
+    for preferred in ["image/png", "image/jpeg", "image/webp"] {
+        if mimes.iter().any(|m| m == preferred) {
+            return Some((ClipboardKind::Image, preferred.to_string(), MAX_IMAGE_BYTES));
+        }
+    }
+
+    // 3. Plain UTF-8 text
+    for preferred in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
+        if mimes.iter().any(|m| m == preferred) {
+            return Some((ClipboardKind::Text, preferred.to_string(), MAX_TEXT_BYTES));
+        }
+    }
+
+    None
+}
+
+fn build_captured_clip(kind: ClipboardKind, mime: &str, raw: Vec<u8>) -> Option<CapturedClip> {
+    let hash = fnv1a_hash(&raw);
+    match kind {
+        ClipboardKind::Image => {
+            let preview = format_image_preview(mime, &raw);
+            let arc = Arc::new(raw);
+            Some(CapturedClip {
+                kind,
+                preview,
+                hash,
+                payloads: vec![(mime.to_string(), arc)],
+            })
+        }
+        ClipboardKind::Files => {
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let uris: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .collect();
+            if uris.is_empty() {
+                return None;
+            }
+            let preview = if uris.len() == 1 {
+                let name = uris[0]
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(uris[0])
+                    .replace("%20", " ");
+                name
+            } else {
+                format!("{} archivos", uris.len())
+            };
+
+            let uri_bytes = Arc::new(raw);
+            let gnome_payload = Arc::new(format!("copy\n{}", uris.join("\n")).into_bytes());
+            let plain_paths: Vec<String> = uris
+                .iter()
+                .map(|u| u.strip_prefix("file://").unwrap_or(u).replace("%20", " "))
+                .collect();
+            let plain_bytes = Arc::new(plain_paths.join("\n").into_bytes());
+
+            Some(CapturedClip {
+                kind,
+                preview,
+                hash,
+                payloads: vec![
+                    ("text/uri-list".to_string(), uri_bytes),
+                    ("x-special/gnome-copied-files".to_string(), gnome_payload),
+                    ("text/plain;charset=utf-8".to_string(), Arc::clone(&plain_bytes)),
+                    ("text/plain".to_string(), plain_bytes),
+                ],
+            })
+        }
+        ClipboardKind::Text => {
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let preview = normalize_text(&text);
+            if preview.is_empty() {
+                return None;
+            }
+            let arc = Arc::new(raw);
+            Some(CapturedClip {
+                kind,
+                preview,
+                hash,
+                payloads: vec![
+                    ("text/plain;charset=utf-8".to_string(), Arc::clone(&arc)),
+                    ("text/plain".to_string(), Arc::clone(&arc)),
+                    ("UTF8_STRING".to_string(), arc),
+                ],
+            })
+        }
+    }
+}
+
+fn format_image_preview(mime: &str, bytes: &[u8]) -> String {
+    let fmt = match mime {
+        "image/png" => "PNG",
+        "image/jpeg" => "JPEG",
+        "image/webp" => "WEBP",
+        _ => "IMG",
+    };
+    // PNG IHDR header: bytes 0..8 signature, 16..20 width BE, 20..24 height BE
+    if mime == "image/png" && bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return format!("Imagen {fmt} · {w}×{h}");
+        }
+    }
+    let kb = (bytes.len() / 1024).max(1);
+    format!("Imagen {fmt} · {kb} KB")
+}
+
+fn normalize_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(96));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let c = if ch == '\n' || ch == '\r' || ch == '\t' {
+            ' '
+        } else {
+            ch
+        };
+        if c.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+        if out.chars().count() >= 84 {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_png_dimensions_for_image_preview() {
+        let mut fake_png = vec![0u8; 24];
+        fake_png[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake_png[16..20].copy_from_slice(&1920u32.to_be_bytes());
+        fake_png[20..24].copy_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(format_image_preview("image/png", &fake_png), "Imagen PNG · 1920×1080");
+    }
+
+    #[test]
+    fn deduplicates_identical_clips() {
+        let mut store = WaylandClipboardStore::new();
+        let c1 = build_captured_clip(ClipboardKind::Text, "text/plain", b"hola".to_vec()).unwrap();
+        let c2 = build_captured_clip(ClipboardKind::Text, "text/plain", b"mundo".to_vec()).unwrap();
+        let c3 = build_captured_clip(ClipboardKind::Text, "text/plain", b"hola".to_vec()).unwrap();
+        store.push_captured(c1);
+        store.push_captured(c2);
+        store.push_captured(c3);
+        let ui = store.ui_entries();
+        assert_eq!(ui.len(), 2);
+        assert_eq!(ui[0].preview, "hola");
+        assert_eq!(ui[1].preview, "mundo");
+    }
+}

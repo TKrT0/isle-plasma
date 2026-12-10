@@ -1,0 +1,1173 @@
+use crate::config::{Config, IdleMode};
+use crate::geometry::PillRect;
+use crate::motion::Spring1D;
+use crate::storage::TaskItem;
+use crate::theme::ResolvedTheme;
+use chrono::Datelike;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IslandMode {
+    Idle,
+    Compact,
+    Transient,
+    Expanded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpandedTab {
+    Notifications,
+    Overview,
+    Tasks,
+    Clipboard,
+    Calendar,
+    Usage,
+}
+
+impl ExpandedTab {
+    pub const ALL: [Self; 6] = [
+        Self::Notifications,
+        Self::Overview,
+        Self::Tasks,
+        Self::Clipboard,
+        Self::Calendar,
+        Self::Usage,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Notifications => "Notificaciones",
+            Self::Overview => "Temporizador",
+            Self::Tasks => "Recordatorios",
+            Self::Clipboard => "Portapapeles",
+            Self::Calendar => "Calendario",
+            Self::Usage => "Uso IA",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardFilter {
+    All,
+    Text,
+    Image,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryChargeState {
+    Charging,
+    Discharging,
+    Full,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatteryStatus {
+    pub percent: u8,
+    pub state: BatteryChargeState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardKind {
+    Text,
+    Image,
+    Files,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardEntry {
+    pub index: i32,
+    pub kind: ClipboardKind,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationRecord {
+    pub app: String,
+    pub summary: String,
+    pub body: String,
+    pub time_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    pub label: String,
+    pub used_percent: f32,
+    pub reset_time_rfc3339: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsagePool {
+    pub id: String,
+    pub name: String,
+    pub plan: String,
+    pub windows: Vec<UsageWindow>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgyUsageState {
+    pub pools: Vec<UsagePool>,
+    pub updated_label: String,
+    pub updated_epoch_secs: i64,
+    pub loading: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecorderAction {
+    ToggleStartStop,
+    TogglePause,
+    SaveReplay,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingStatus {
+    pub backend: String,
+    pub label: String,
+    pub elapsed_secs: u64,
+    pub paused: bool,
+    pub can_pause: bool,
+    pub replay_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TransientEvent {
+    Volume { percent: u8, muted: bool },
+    Brightness { percent: u8 },
+    MicMute { muted: bool },
+    Battery { percent: u8, state: BatteryChargeState },
+    Notification { app: String, summary: String, body: String },
+    Info { title: String, subtitle: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PomodoroState {
+    pub work_mins: u32,
+    pub break_mins: u32,
+    pub remaining_secs: u32,
+    pub total_secs: u32,
+    pub running: bool,
+    pub is_break: bool,
+}
+
+impl Default for PomodoroState {
+    fn default() -> Self {
+        Self {
+            work_mins: 25,
+            break_mins: 5,
+            remaining_secs: 25 * 60,
+            total_secs: 25 * 60,
+            running: false,
+            is_break: false,
+        }
+    }
+}
+
+impl PomodoroState {
+    pub fn adjust_work(&mut self, delta: i32) {
+        if self.running {
+            return;
+        }
+        self.work_mins = (self.work_mins as i32 + delta).clamp(5, 90) as u32;
+        if !self.is_break {
+            self.total_secs = self.work_mins * 60;
+            self.remaining_secs = self.total_secs;
+        }
+    }
+
+    pub fn adjust_break(&mut self, delta: i32) {
+        if self.running {
+            return;
+        }
+        self.break_mins = (self.break_mins as i32 + delta).clamp(1, 30) as u32;
+        if self.is_break {
+            self.total_secs = self.break_mins * 60;
+            self.remaining_secs = self.total_secs;
+        }
+    }
+
+    pub fn reset_keeping_lengths(&mut self) {
+        self.running = false;
+        self.is_break = false;
+        self.total_secs = self.work_mins * 60;
+        self.remaining_secs = self.total_secs;
+    }
+
+    pub fn formatted(&self) -> String {
+        let mins = self.remaining_secs / 60;
+        let secs = self.remaining_secs % 60;
+        format!("{mins:02}:{secs:02}")
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.total_secs == 0 {
+            return 0.0;
+        }
+        1.0 - (self.remaining_secs as f32 / self.total_secs as f32).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Activity {
+    Pomodoro,
+    MicActive { app_name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskMutation {
+    Add(String),
+    Toggle(i64),
+    Delete(i64),
+    ClearCompleted,
+}
+
+#[derive(Debug, Clone)]
+pub enum IslandCommand {
+    PointerEnter(f32, f32),
+    PointerMove(f32, f32),
+    PointerLeave,
+    LeftClick(f32, f32),
+    RightClick(f32, f32),
+    Escape,
+    TextInput(String),
+    Backspace,
+    SubmitInput,
+    ToggleExpand,
+    SelectTab(ExpandedTab),
+    PomodoroToggle,
+    PomodoroReset,
+    TriggerTransient(TransientEvent, Duration),
+    UpdateVolume { percent: u8, muted: bool, show_osd: bool },
+    UpdateBrightness { percent: u8, show_osd: bool },
+    UpdateBattery { status: BatteryStatus, show_osd: bool },
+    PushNotification { app: String, summary: String, body: String },
+    UpdateClipboard(Vec<ClipboardEntry>),
+    SetTasks(Vec<TaskItem>),
+    CalendarStepMonth(i32),
+    CalendarResetToday,
+    SetMicActive(Option<String>),
+    UpdateMicMute { muted: bool, show_osd: bool },
+    SetRecording(Option<RecordingStatus>),
+    UpdateRecorderInfo {
+        recording: Option<RecordingStatus>,
+        obs_connected: bool,
+        gsr_available: bool,
+    },
+    UpdateAgyUsage(AgyUsageState),
+    SetFullscreen(bool),
+    ReloadConfig(Box<Config>, Box<ResolvedTheme>),
+}
+
+/// Clickable button hit-box recorded in logical canvas coordinates during layout/render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitAction {
+    SelectTab(ExpandedTab),
+    PomodoroToggle,
+    PomodoroReset,
+    PomodoroWorkDelta(i32),
+    PomodoroBreakDelta(i32),
+    SelectClipboardItem(i32),
+    SetClipboardFilter(ClipboardFilter),
+    ClearClipboard,
+    ClearNotifications,
+    FocusTaskInput,
+    ToggleTask(i64),
+    DeleteTask(i64),
+    ClearCompletedTasks,
+    CalendarPrevMonth,
+    CalendarNextMonth,
+    CalendarToday,
+    SelectCalendarDay(u32),
+    SelectUsagePool(usize),
+    RefreshAgyUsage,
+    RecordingToggle,
+    RecordingPause,
+    RecordingSaveReplay,
+    Collapse,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HitTarget {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub action: HitAction,
+}
+
+impl HitTarget {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
+    }
+}
+
+pub struct IslandState {
+    pub config: Config,
+    pub theme: ResolvedTheme,
+    pub mode: IslandMode,
+    pub active_tab: ExpandedTab,
+    pub hovered: bool,
+    pub hover_since: Option<Instant>,
+    pub pointer_pos: Option<(f32, f32)>,
+    pub fullscreen_hidden: bool,
+
+    pub pomodoro: PomodoroState,
+    pub mic_active: Option<String>,
+    pub mic_muted: bool,
+    pub recording_active: Option<RecordingStatus>,
+    pub obs_connected: bool,
+    pub gsr_available: bool,
+    pub pending_recorder_action: Option<RecorderAction>,
+    pub anim_time: f32,
+    pub volume_percent: Option<u8>,
+    pub volume_muted: bool,
+    pub brightness_percent: Option<u8>,
+    pub battery: Option<BatteryStatus>,
+    pub clipboard_items: Vec<ClipboardEntry>,
+    pub clipboard_filter: ClipboardFilter,
+    pub recent_notifications: Vec<NotificationRecord>,
+    pub unread_notifications: usize,
+    pub pending_clipboard_select: Option<i32>,
+    pub pending_clipboard_clear: bool,
+    pub clear_confirm_until: Option<Instant>,
+    pub tasks: Vec<TaskItem>,
+    pub task_input: String,
+    pub task_input_focused: bool,
+    pub pending_task_mutations: Vec<TaskMutation>,
+    pub calendar_year: i32,
+    pub calendar_month: u32,
+    pub calendar_selected_day: Option<u32>,
+    pub calendar_event_days: HashSet<(i32, u32, u32)>,
+    pub agy_usage: AgyUsageState,
+    pub usage_pool_index: usize,
+    pub pending_agy_refresh: Option<bool>,
+    pub transient: Option<(TransientEvent, Instant)>,
+
+    pub width_spring: Spring1D,
+    pub height_spring: Spring1D,
+    pub radius_spring: Spring1D,
+    pub opacity_spring: Spring1D,
+
+    pub hit_targets: Vec<HitTarget>,
+    last_second_tick: Instant,
+}
+
+impl IslandState {
+    pub fn new(config: Config, theme: ResolvedTheme) -> Self {
+        let today = chrono::Local::now().date_naive();
+        let mut state = Self {
+            config,
+            theme,
+            mode: IslandMode::Idle,
+            active_tab: ExpandedTab::Overview,
+            hovered: false,
+            hover_since: None,
+            pointer_pos: None,
+            fullscreen_hidden: false,
+            pomodoro: PomodoroState::default(),
+            mic_active: None,
+            mic_muted: false,
+            recording_active: None,
+            obs_connected: false,
+            gsr_available: false,
+            pending_recorder_action: None,
+            anim_time: 0.0,
+            volume_percent: None,
+            volume_muted: false,
+            brightness_percent: None,
+            battery: None,
+            clipboard_items: Vec::new(),
+            clipboard_filter: ClipboardFilter::All,
+            recent_notifications: Vec::new(),
+            unread_notifications: 0,
+            pending_clipboard_select: None,
+            pending_clipboard_clear: false,
+            clear_confirm_until: None,
+            tasks: Vec::new(),
+            task_input: String::new(),
+            task_input_focused: false,
+            pending_task_mutations: Vec::new(),
+            calendar_year: today.year(),
+            calendar_month: today.month(),
+            calendar_selected_day: None,
+            calendar_event_days: HashSet::new(),
+            agy_usage: AgyUsageState::default(),
+            usage_pool_index: 0,
+            pending_agy_refresh: None,
+            transient: None,
+            width_spring: Spring1D::island(148.0),
+            height_spring: Spring1D::island(32.0),
+            radius_spring: Spring1D::gentle(16.0),
+            opacity_spring: Spring1D::new(1.0, 260.0, 28.0),
+            hit_targets: Vec::new(),
+            last_second_tick: Instant::now(),
+        };
+        let (w, h, r, op) = state.target_metrics();
+        state.width_spring.snap(w);
+        state.height_spring.snap(h);
+        state.radius_spring.snap(r);
+        state.opacity_spring.snap(op);
+        state
+    }
+
+    /// Returns the active microphone app that should be displayed on the compact pill.
+    /// OBS keeps its PipeWire mic stream open even while idle, so we suppress OBS here until
+    /// an actual recording/stream is active (then the Recording pill shows OBS + mic + pulse).
+    pub fn visible_mic_active(&self) -> Option<&str> {
+        let app = self.mic_active.as_deref()?;
+        if self.recording_active.is_none() && app.to_ascii_lowercase().contains("obs") {
+            return None;
+        }
+        Some(app)
+    }
+
+    pub fn has_activity(&self) -> bool {
+        self.recording_active.is_some()
+            || self.pomodoro.running
+            || self.visible_mic_active().is_some()
+    }
+
+    pub fn is_charging(&self) -> bool {
+        self.battery
+            .is_some_and(|b| b.state == BatteryChargeState::Charging)
+    }
+
+    /// True while a subtle ambient pulse (breathing charging dot, live mic, or recording) should animate.
+    pub fn has_ambient_pulse(&self) -> bool {
+        if self.theme.reduced_motion
+            || (self.fullscreen_hidden && self.config.general.hide_on_fullscreen)
+            || self.mode == IslandMode::Expanded
+            || (self.mode == IslandMode::Idle
+                && self.config.general.idle_mode == IdleMode::Autohide
+                && !self.hovered)
+        {
+            return false;
+        }
+        self.is_charging()
+            || self.recording_active.is_some()
+            || (self.visible_mic_active().is_some() && !self.mic_muted)
+    }
+
+    pub fn active_activity(&self) -> Option<Activity> {
+        if let Some(app) = self.visible_mic_active() {
+            Some(Activity::MicActive {
+                app_name: app.to_string(),
+            })
+        } else if self.pomodoro.running {
+            Some(Activity::Pomodoro)
+        } else {
+            None
+        }
+    }
+
+    pub fn current_pill(&self) -> PillRect {
+        if self.opacity_spring.value <= 0.02 {
+            return PillRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+                radius: 0.0,
+            };
+        }
+        PillRect::positioned(
+            self.width_spring.value,
+            self.height_spring.value,
+            self.radius_spring.value,
+            &self.config.position,
+        )
+    }
+
+    pub fn is_animating(&self) -> bool {
+        !self.width_spring.is_settled()
+            || !self.height_spring.is_settled()
+            || !self.radius_spring.is_settled()
+            || !self.opacity_spring.is_settled()
+    }
+
+    /// Recomputes target `(width, height, radius, visibility_opacity)` from priority rules.
+    pub fn target_metrics(&self) -> (f32, f32, f32, f32) {
+        if self.fullscreen_hidden && self.config.general.hide_on_fullscreen {
+            return (120.0, 8.0, 4.0, 0.0);
+        }
+
+        match self.mode {
+            // Exact zickrian/isle EXPANDED_WIDTH=600, HEADER(46) + PAGE(150) + BOTTOM(20) = 216, RADIUS=32
+            IslandMode::Expanded => (600.0, 216.0, self.theme.expanded_radius, 1.0),
+            // Exact zickrian/isle Peek alerts: HEIGHT = 32 + 2*9 = 50, full pill radius = 25
+            IslandMode::Transient => match self.transient.as_ref().map(|(e, _)| e) {
+                Some(TransientEvent::Notification { .. }) => (340.0, 52.0, 26.0, 1.0),
+                Some(TransientEvent::Battery { .. }) => (286.0, 50.0, 25.0, 1.0),
+                Some(TransientEvent::MicMute { .. }) => (258.0, 50.0, 25.0, 1.0),
+                _ => (272.0, 50.0, 25.0, 1.0),
+            },
+            IslandMode::Compact => {
+                let hover_bump = if self.hovered { 6.0 } else { 0.0 };
+                let charging_bump = if self.is_charging() { 14.0 } else { 0.0 };
+                let rec_bump = if let Some(rec) = &self.recording_active {
+                    let mic_slot = if self.mic_active.is_some() || rec.backend == "OBS" {
+                        20.0
+                    } else {
+                        0.0
+                    };
+                    (if rec.can_pause { 44.0 } else { 22.0 }) + mic_slot
+                } else {
+                    0.0
+                };
+                let mic_mute_bump = if self.recording_active.is_none()
+                    && self.visible_mic_active().is_some()
+                    && self.mic_muted
+                {
+                    12.0
+                } else {
+                    0.0
+                };
+                (
+                    204.0 + hover_bump + charging_bump + rec_bump + mic_mute_bump,
+                    32.0,
+                    16.0,
+                    1.0,
+                )
+            }
+            IslandMode::Idle => {
+                if self.config.general.idle_mode == IdleMode::Autohide && !self.hovered {
+                    (120.0, 6.0, 3.0, 0.0)
+                } else {
+                    let hover_bump = if self.hovered { 6.0 } else { 0.0 };
+                    let charging_bump = if self.is_charging() { 14.0 } else { 0.0 };
+                    (148.0 + hover_bump + charging_bump, 32.0, 16.0, 1.0)
+                }
+            }
+        }
+    }
+
+    fn sync_mode_and_targets(&mut self) {
+        if self.mode != IslandMode::Expanded {
+            if self.transient.is_some() {
+                self.mode = IslandMode::Transient;
+            } else if self.has_activity() {
+                self.mode = IslandMode::Compact;
+            } else {
+                self.mode = IslandMode::Idle;
+            }
+        }
+
+        let (w, h, r, op) = self.target_metrics();
+        let reduced = self.theme.reduced_motion;
+        self.width_spring.set_target(w, reduced);
+        self.height_spring.set_target(h, reduced);
+        self.radius_spring.set_target(r, reduced);
+        self.opacity_spring.set_target(op, reduced);
+    }
+
+    pub fn apply(&mut self, cmd: IslandCommand, now: Instant) -> bool {
+        match cmd {
+            IslandCommand::PointerEnter(x, y) => {
+                self.pointer_pos = Some((x, y));
+                let pill = self.current_pill();
+                let inside = pill.contains(x, y)
+                    || (self.config.general.idle_mode == IdleMode::Autohide && y <= 8.0);
+                if inside && !self.hovered {
+                    self.hovered = true;
+                    self.hover_since = Some(now);
+                    self.sync_mode_and_targets();
+                    return true;
+                }
+                false
+            }
+            IslandCommand::PointerMove(x, y) => {
+                self.pointer_pos = Some((x, y));
+                let pill = self.current_pill();
+                let inside = pill.contains(x, y)
+                    || (self.config.general.idle_mode == IdleMode::Autohide && y <= 8.0);
+                if inside != self.hovered {
+                    self.hovered = inside;
+                    self.hover_since = if inside { Some(now) } else { None };
+                    self.sync_mode_and_targets();
+                    return true;
+                }
+                self.mode == IslandMode::Expanded
+            }
+            IslandCommand::PointerLeave => {
+                self.pointer_pos = None;
+                let changed = self.hovered;
+                self.hovered = false;
+                self.hover_since = None;
+                if changed {
+                    self.sync_mode_and_targets();
+                }
+                changed
+            }
+            IslandCommand::LeftClick(x, y) => {
+                let pill = self.current_pill();
+                if self.mode == IslandMode::Expanded {
+                    if !pill.contains(x, y) {
+                        self.task_input_focused = false;
+                        self.mode = IslandMode::Idle;
+                        self.sync_mode_and_targets();
+                        return true;
+                    }
+                    if let Some(action) = self
+                        .hit_targets
+                        .iter()
+                        .find(|t| t.contains(x, y))
+                        .map(|t| t.action)
+                    {
+                        return self.handle_hit_action(action, now);
+                    }
+                    if self.task_input_focused {
+                        self.task_input_focused = false;
+                        return true;
+                    }
+                    return false;
+                } else if pill.contains(x, y) {
+                    // Allow direct 1-click buttons on Compact pill (e.g. Recording Stop/Pause) without expanding!
+                    if self.mode == IslandMode::Compact
+                        && let Some(action) = self
+                            .hit_targets
+                            .iter()
+                            .find(|t| t.contains(x, y))
+                            .map(|t| t.action)
+                    {
+                        return self.handle_hit_action(action, now);
+                    }
+                    self.mode = IslandMode::Expanded;
+                    self.unread_notifications = 0;
+                    if self.active_tab == ExpandedTab::Usage && self.config.modules.usage {
+                        self.pending_agy_refresh = Some(false);
+                    }
+                    self.sync_mode_and_targets();
+                    return true;
+                }
+                false
+            }
+            IslandCommand::RightClick(_, _) => false,
+            IslandCommand::Escape => {
+                if self.task_input_focused {
+                    self.task_input_focused = false;
+                    return true;
+                }
+                if self.mode == IslandMode::Expanded {
+                    self.mode = IslandMode::Idle;
+                    self.sync_mode_and_targets();
+                    true
+                } else {
+                    false
+                }
+            }
+            IslandCommand::TextInput(text) => {
+                if self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Tasks
+                    && self.task_input_focused
+                {
+                    let filtered: String = text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    if !filtered.is_empty() && self.task_input.chars().count() < 60 {
+                        self.task_input.push_str(&filtered);
+                        return true;
+                    }
+                }
+                false
+            }
+            IslandCommand::Backspace => {
+                if self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Tasks
+                    && self.task_input_focused
+                    && !self.task_input.is_empty()
+                {
+                    self.task_input.pop();
+                    return true;
+                }
+                false
+            }
+            IslandCommand::SubmitInput => {
+                if self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Tasks
+                    && self.task_input_focused
+                {
+                    let title = self.task_input.trim().to_string();
+                    if !title.is_empty() {
+                        self.task_input.clear();
+                        self.pending_task_mutations.push(TaskMutation::Add(title));
+                        return true;
+                    }
+                }
+                false
+            }
+            IslandCommand::ToggleExpand => {
+                self.task_input_focused = false;
+                self.mode = if self.mode == IslandMode::Expanded {
+                    IslandMode::Idle
+                } else {
+                    IslandMode::Expanded
+                };
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::SelectTab(tab) => {
+                if self.active_tab != tab {
+                    self.active_tab = tab;
+                    self.task_input_focused = false;
+                    if tab == ExpandedTab::Notifications {
+                        self.unread_notifications = 0;
+                    }
+                    if tab == ExpandedTab::Usage && self.config.modules.usage {
+                        self.pending_agy_refresh = Some(false);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            IslandCommand::PomodoroToggle => {
+                self.pomodoro.running = !self.pomodoro.running;
+                self.last_second_tick = now;
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::PomodoroReset => {
+                self.pomodoro.reset_keeping_lengths();
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::TriggerTransient(event, ttl) => {
+                self.transient = Some((event, now + ttl));
+                if self.mode != IslandMode::Expanded {
+                    self.mode = IslandMode::Transient;
+                }
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::UpdateVolume {
+                percent,
+                muted,
+                show_osd,
+            } => {
+                let changed = self.volume_percent != Some(percent) || self.volume_muted != muted;
+                self.volume_percent = Some(percent);
+                self.volume_muted = muted;
+                if show_osd && self.config.modules.osd {
+                    self.transient = Some((
+                        TransientEvent::Volume { percent, muted },
+                        now + Duration::from_millis(1800),
+                    ));
+                    if self.mode != IslandMode::Expanded {
+                        self.mode = IslandMode::Transient;
+                    }
+                    self.sync_mode_and_targets();
+                    true
+                } else {
+                    changed && self.mode == IslandMode::Expanded
+                }
+            }
+            IslandCommand::UpdateBrightness { percent, show_osd } => {
+                let changed = self.brightness_percent != Some(percent);
+                self.brightness_percent = Some(percent);
+                if show_osd && self.config.modules.osd {
+                    self.transient = Some((
+                        TransientEvent::Brightness { percent },
+                        now + Duration::from_millis(1800),
+                    ));
+                    if self.mode != IslandMode::Expanded {
+                        self.mode = IslandMode::Transient;
+                    }
+                    self.sync_mode_and_targets();
+                    true
+                } else {
+                    changed && self.mode == IslandMode::Expanded
+                }
+            }
+            IslandCommand::UpdateBattery { status, show_osd } => {
+                let was_charging = self.is_charging();
+                let changed = self.battery != Some(status);
+                self.battery = Some(status);
+                let charging_changed = was_charging != self.is_charging();
+                if show_osd && self.config.modules.osd {
+                    self.transient = Some((
+                        TransientEvent::Battery {
+                            percent: status.percent,
+                            state: status.state,
+                        },
+                        now + Duration::from_millis(2600),
+                    ));
+                    if self.mode != IslandMode::Expanded {
+                        self.mode = IslandMode::Transient;
+                    }
+                    self.sync_mode_and_targets();
+                    true
+                } else if charging_changed {
+                    self.sync_mode_and_targets();
+                    true
+                } else {
+                    changed && self.mode == IslandMode::Expanded
+                }
+            }
+            IslandCommand::PushNotification { app, summary, body } => {
+                if !self.config.modules.notifications {
+                    return false;
+                }
+                let time_label = chrono::Local::now().format("%H:%M").to_string();
+                self.recent_notifications.insert(
+                    0,
+                    NotificationRecord {
+                        app: app.clone(),
+                        summary: summary.clone(),
+                        body: body.clone(),
+                        time_label,
+                    },
+                );
+                self.recent_notifications.truncate(6);
+                if self.mode != IslandMode::Expanded {
+                    self.unread_notifications = (self.unread_notifications + 1).min(9);
+                    self.transient = Some((
+                        TransientEvent::Notification { app, summary, body },
+                        now + Duration::from_millis(4500),
+                    ));
+                    self.mode = IslandMode::Transient;
+                    self.sync_mode_and_targets();
+                }
+                true
+            }
+            IslandCommand::UpdateClipboard(items) => {
+                if self.clipboard_items != items {
+                    self.clipboard_items = items;
+                    self.mode == IslandMode::Expanded && self.active_tab == ExpandedTab::Clipboard
+                } else {
+                    false
+                }
+            }
+            IslandCommand::SetTasks(tasks) => {
+                self.tasks = tasks;
+                self.mode == IslandMode::Expanded && self.active_tab == ExpandedTab::Tasks
+            }
+            IslandCommand::CalendarStepMonth(delta) => {
+                let total_months = self.calendar_year * 12 + (self.calendar_month as i32 - 1) + delta;
+                self.calendar_year = total_months.div_euclid(12);
+                self.calendar_month = (total_months.rem_euclid(12) + 1) as u32;
+                self.calendar_selected_day = None;
+                true
+            }
+            IslandCommand::CalendarResetToday => {
+                let today = chrono::Local::now().date_naive();
+                self.calendar_year = today.year();
+                self.calendar_month = today.month();
+                self.calendar_selected_day = None;
+                true
+            }
+            IslandCommand::SetMicActive(app) => {
+                if self.mic_active != app {
+                    self.mic_active = app;
+                    self.sync_mode_and_targets();
+                    true
+                } else {
+                    false
+                }
+            }
+            IslandCommand::UpdateMicMute { muted, show_osd } => {
+                let changed = self.mic_muted != muted;
+                self.mic_muted = muted;
+                if show_osd && self.config.modules.osd {
+                    self.transient = Some((
+                        TransientEvent::MicMute { muted },
+                        now + Duration::from_millis(1800),
+                    ));
+                    if self.mode != IslandMode::Expanded {
+                        self.mode = IslandMode::Transient;
+                    }
+                    self.sync_mode_and_targets();
+                    true
+                } else if changed {
+                    self.sync_mode_and_targets();
+                    self.mic_active.is_some() || self.mode == IslandMode::Expanded
+                } else {
+                    false
+                }
+            }
+            IslandCommand::SetRecording(rec) => {
+                if self.recording_active != rec {
+                    self.recording_active = rec;
+                    self.sync_mode_and_targets();
+                    true
+                } else {
+                    false
+                }
+            }
+            IslandCommand::UpdateRecorderInfo {
+                recording,
+                obs_connected,
+                gsr_available,
+            } => {
+                let rec_changed = self.recording_active != recording;
+                let meta_changed =
+                    self.obs_connected != obs_connected || self.gsr_available != gsr_available;
+                self.recording_active = recording;
+                self.obs_connected = obs_connected;
+                self.gsr_available = gsr_available;
+                if rec_changed {
+                    self.sync_mode_and_targets();
+                }
+                rec_changed || (meta_changed && self.mode == IslandMode::Expanded)
+            }
+            IslandCommand::UpdateAgyUsage(usage) => {
+                let changed = self.agy_usage != usage;
+                self.agy_usage = usage;
+                if !self.agy_usage.pools.is_empty()
+                    && self.usage_pool_index >= self.agy_usage.pools.len()
+                {
+                    self.usage_pool_index = 0;
+                }
+                changed && (self.mode == IslandMode::Expanded && self.active_tab == ExpandedTab::Usage)
+            }
+            IslandCommand::SetFullscreen(hidden) => {
+                if self.fullscreen_hidden != hidden {
+                    self.fullscreen_hidden = hidden;
+                    self.sync_mode_and_targets();
+                    true
+                } else {
+                    false
+                }
+            }
+            IslandCommand::ReloadConfig(cfg, theme) => {
+                self.config = *cfg;
+                self.theme = *theme;
+                self.sync_mode_and_targets();
+                true
+            }
+        }
+    }
+
+    fn handle_hit_action(&mut self, action: HitAction, now: Instant) -> bool {
+        match action {
+            HitAction::SelectTab(tab) => self.apply(IslandCommand::SelectTab(tab), now),
+            HitAction::PomodoroToggle => self.apply(IslandCommand::PomodoroToggle, now),
+            HitAction::PomodoroReset => self.apply(IslandCommand::PomodoroReset, now),
+            HitAction::PomodoroWorkDelta(d) => {
+                self.pomodoro.adjust_work(d);
+                true
+            }
+            HitAction::PomodoroBreakDelta(d) => {
+                self.pomodoro.adjust_break(d);
+                true
+            }
+            HitAction::SetClipboardFilter(f) => {
+                self.clipboard_filter = f;
+                true
+            }
+            HitAction::ClearNotifications => {
+                self.recent_notifications.clear();
+                self.unread_notifications = 0;
+                true
+            }
+            HitAction::SelectCalendarDay(d) => {
+                self.calendar_selected_day = Some(d);
+                true
+            }
+            HitAction::SelectUsagePool(idx) => {
+                if idx < self.agy_usage.pools.len() && self.usage_pool_index != idx {
+                    self.usage_pool_index = idx;
+                    true
+                } else {
+                    false
+                }
+            }
+            HitAction::RefreshAgyUsage => {
+                self.agy_usage.loading = true;
+                self.pending_agy_refresh = Some(true);
+                true
+            }
+            HitAction::RecordingToggle => {
+                self.pending_recorder_action = Some(RecorderAction::ToggleStartStop);
+                true
+            }
+            HitAction::RecordingPause => {
+                self.pending_recorder_action = Some(RecorderAction::TogglePause);
+                true
+            }
+            HitAction::RecordingSaveReplay => {
+                self.pending_recorder_action = Some(RecorderAction::SaveReplay);
+                true
+            }
+            HitAction::SelectClipboardItem(index) => {
+                self.pending_clipboard_select = Some(index);
+                self.mode = IslandMode::Idle;
+                self.transient = Some((
+                    TransientEvent::Info {
+                        title: "Copiado".to_string(),
+                        subtitle: "Portapapeles actualizado".to_string(),
+                    },
+                    now + Duration::from_millis(1400),
+                ));
+                self.sync_mode_and_targets();
+                true
+            }
+            HitAction::ClearClipboard => {
+                if self.clear_confirm_until.is_some_and(|until| now < until) {
+                    self.clear_confirm_until = None;
+                    self.pending_clipboard_clear = true;
+                    self.clipboard_items.clear();
+                } else {
+                    self.clear_confirm_until = Some(now + Duration::from_secs(3));
+                }
+                true
+            }
+            HitAction::FocusTaskInput => {
+                self.task_input_focused = true;
+                true
+            }
+            HitAction::ToggleTask(id) => {
+                self.task_input_focused = false;
+                self.pending_task_mutations.push(TaskMutation::Toggle(id));
+                true
+            }
+            HitAction::DeleteTask(id) => {
+                self.task_input_focused = false;
+                self.pending_task_mutations.push(TaskMutation::Delete(id));
+                true
+            }
+            HitAction::ClearCompletedTasks => {
+                self.task_input_focused = false;
+                self.pending_task_mutations.push(TaskMutation::ClearCompleted);
+                true
+            }
+            HitAction::CalendarPrevMonth => self.apply(IslandCommand::CalendarStepMonth(-1), now),
+            HitAction::CalendarNextMonth => self.apply(IslandCommand::CalendarStepMonth(1), now),
+            HitAction::CalendarToday => self.apply(IslandCommand::CalendarResetToday, now),
+            HitAction::Collapse => {
+                self.task_input_focused = false;
+                self.apply(IslandCommand::Escape, now)
+            }
+        }
+    }
+
+    /// Steps animations, transient expiry, hover-expand dwell, and pomodoro countdown.
+    /// Returns `true` if a redraw is needed.
+    pub fn tick(&mut self, dt_secs: f32, now: Instant) -> bool {
+        let mut dirty = false;
+
+        // 1. Transient timeout & clear-confirm expiry
+        if let Some(until) = self.clear_confirm_until
+            && now >= until
+        {
+            self.clear_confirm_until = None;
+            dirty = true;
+        }
+        if let Some((_, expires_at)) = &self.transient
+            && now >= *expires_at
+        {
+            self.transient = None;
+            self.sync_mode_and_targets();
+            dirty = true;
+        }
+
+        // 2. Optional hover-to-expand dwell
+        if self.config.general.expand_on_hover
+            && self.hovered
+            && self.mode != IslandMode::Expanded
+            && let Some(since) = self.hover_since
+            && now.duration_since(since)
+                >= Duration::from_millis(self.config.general.hover_expand_ms)
+        {
+            self.mode = IslandMode::Expanded;
+            self.sync_mode_and_targets();
+            dirty = true;
+        }
+
+        // 3. 1 Hz Pomodoro countdown
+        if self.pomodoro.running && now.duration_since(self.last_second_tick) >= Duration::from_secs(1) {
+            self.last_second_tick = now;
+            if self.pomodoro.remaining_secs > 0 {
+                self.pomodoro.remaining_secs -= 1;
+            } else {
+                self.pomodoro.is_break = !self.pomodoro.is_break;
+                let next_secs = if self.pomodoro.is_break {
+                    self.pomodoro.break_mins * 60
+                } else {
+                    self.pomodoro.work_mins * 60
+                };
+                self.pomodoro.total_secs = next_secs;
+                self.pomodoro.remaining_secs = next_secs;
+                self.pomodoro.running = false;
+                let title = if self.pomodoro.is_break {
+                    "Sesión completada"
+                } else {
+                    "Descanso terminado"
+                };
+                self.transient = Some((
+                    TransientEvent::Info {
+                        title: title.to_string(),
+                        subtitle: "Pomodoro listo".to_string(),
+                    },
+                    now + Duration::from_secs(4),
+                ));
+                self.sync_mode_and_targets();
+            }
+            dirty = true;
+        }
+
+        // 4. Advance springs & smooth ambient pulse phase
+        if self.has_ambient_pulse() || self.is_animating() {
+            self.anim_time = (self.anim_time + dt_secs.clamp(0.0, 0.1)) % 3600.0;
+        }
+        let reduced = self.theme.reduced_motion;
+        let w_moving = self.width_spring.step(dt_secs, reduced);
+        let h_moving = self.height_spring.step(dt_secs, reduced);
+        let r_moving = self.radius_spring.step(dt_secs, reduced);
+        let o_moving = self.opacity_spring.step(dt_secs, reduced);
+
+        dirty || w_moving || h_moving || r_moving || o_moving
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> IslandState {
+        let cfg = Config::default();
+        let theme = ResolvedTheme::resolve(&cfg);
+        IslandState::new(cfg, theme)
+    }
+
+    #[test]
+    fn transient_returns_to_compact_when_pomodoro_running() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        st.apply(IslandCommand::PomodoroToggle, t0);
+        assert_eq!(st.mode, IslandMode::Compact);
+
+        st.apply(
+            IslandCommand::TriggerTransient(
+                TransientEvent::Volume {
+                    percent: 50,
+                    muted: false,
+                },
+                Duration::from_millis(500),
+            ),
+            t0,
+        );
+        assert_eq!(st.mode, IslandMode::Transient);
+
+        st.tick(0.016, t0 + Duration::from_millis(600));
+        assert_eq!(st.mode, IslandMode::Compact);
+    }
+
+    #[test]
+    fn click_expands_and_escape_collapses() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        let pill = st.current_pill();
+        st.apply(
+            IslandCommand::LeftClick(pill.x + pill.width * 0.5, pill.y + pill.height * 0.5),
+            t0,
+        );
+        assert_eq!(st.mode, IslandMode::Expanded);
+
+        st.apply(IslandCommand::Escape, t0);
+        assert_eq!(st.mode, IslandMode::Idle);
+    }
+}

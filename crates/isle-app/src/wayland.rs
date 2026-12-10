@@ -1,0 +1,1238 @@
+use crate::clipboard_wl::{CapturedClip, WaylandClipboardStore};
+use crate::renderer::Renderer;
+use chrono::Timelike;
+use isle_core::{
+    CANVAS_HEIGHT, CANVAS_WIDTH, Config, IdleMode, IslandCommand, IslandMode, IslandState,
+    LayerKind, PillRect, PositionAnchor, PositionConfig, ResolvedTheme, TaskMutation, TaskStore,
+    TransientEvent, load_local_ics_event_days,
+};
+use isle_integrations::{
+    AgyUsageController, ClipboardController, ConfigWatcher, EventSink, RecorderController,
+    SystemEvent, spawn_agy_usage_monitor, spawn_audio_monitor, spawn_dbus_monitors,
+    spawn_recorder_monitor,
+};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::channel::{self, Event as ChannelEvent};
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers};
+use smithay_client_toolkit::seat::pointer::{
+    BTN_LEFT, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
+};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{
+    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
+    delegate_registry, delegate_seat, delegate_shm, registry_handlers,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
+    self, ExtBackgroundEffectManagerV1,
+};
+use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::{
+    self, ExtBackgroundEffectSurfaceV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
+    self, ExtDataControlDeviceV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::{
+    self, ExtDataControlManagerV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::{
+    self, ExtDataControlOfferV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::{
+    self, ExtDataControlSourceV1,
+};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+    self, WpFractionalScaleV1,
+};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window::{
+    self, OrgKdePlasmaWindow,
+};
+use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window_management::{
+    self, OrgKdePlasmaWindowManagement,
+};
+
+// KDE plasma-window-management state bitflags
+const PLASMA_STATE_ACTIVE: u32 = 1 << 0;
+const PLASMA_STATE_MINIMIZED: u32 = 1 << 1;
+const PLASMA_STATE_FULLSCREEN: u32 = 1 << 3;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct TrackedWindow {
+    active: bool,
+    minimized: bool,
+    fullscreen: bool,
+}
+
+pub struct IsleApp {
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    compositor_state: CompositorState,
+    shm: Shm,
+    pool: SlotPool,
+
+    layer: LayerSurface,
+    viewport: Option<WpViewport>,
+    _fractional_scale: Option<WpFractionalScaleV1>,
+    _bg_effect_manager: Option<ExtBackgroundEffectManagerV1>,
+    bg_effect_surface: Option<ExtBackgroundEffectSurfaceV1>,
+    blur_capable: bool,
+
+    _window_mgmt: Option<OrgKdePlasmaWindowManagement>,
+    tracked_windows: HashMap<u32, (OrgKdePlasmaWindow, TrackedWindow)>,
+    next_window_key: u32,
+
+    data_control_mgr: Option<ExtDataControlManagerV1>,
+    data_control_dev: Option<ExtDataControlDeviceV1>,
+    clip_store: WaylandClipboardStore,
+    clip_tx: channel::Sender<CapturedClip>,
+
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    modifiers: Modifiers,
+    has_keyboard_focus: bool,
+    release_focus_pending: bool,
+
+    scale_factor: f32,
+    configured: bool,
+    exit: bool,
+    frame_pending: bool,
+    needs_redraw: bool,
+    last_frame_instant: Instant,
+    last_blur_pill: Option<(PillRect, bool)>,
+    last_input_rect: Option<isle_core::RectI32>,
+    last_kbd_interactivity: KeyboardInteractivity,
+    last_clock_key: (u32, u32),
+
+    pub state: IslandState,
+    renderer: Renderer,
+    clipboard: ClipboardController,
+    agy_usage: AgyUsageController,
+    recorder: RecorderController,
+    task_store: Option<TaskStore>,
+    _config_watcher: Option<ConfigWatcher>,
+}
+
+pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = Connection::connect_to_env()?;
+    let (globals, event_queue) = registry_queue_init(&conn)?;
+    let qh = event_queue.handle();
+
+    let compositor_state = CompositorState::bind(&globals, &qh)?;
+    let layer_shell = LayerShell::bind(&globals, &qh)?;
+    let shm = Shm::bind(&globals, &qh)?;
+    let output_state = OutputState::new(&globals, &qh);
+    let seat_state = SeatState::new(&globals, &qh);
+
+    let bg_effect_manager = globals
+        .bind::<ExtBackgroundEffectManagerV1, _, _>(&qh, 1..=1, ())
+        .ok();
+    if bg_effect_manager.is_some() {
+        info!("bound ext_background_effect_manager_v1 (KWin native blur)");
+    } else {
+        warn!("ext_background_effect_manager_v1 not advertised; running without compositor blur");
+    }
+
+    let window_mgmt = globals
+        .bind::<OrgKdePlasmaWindowManagement, _, _>(
+            &qh,
+            1..=OrgKdePlasmaWindowManagement::interface().version,
+            (),
+        )
+        .ok();
+    if window_mgmt.is_some() {
+        info!("bound org_kde_plasma_window_management (fullscreen auto-hide)");
+    } else {
+        debug!("org_kde_plasma_window_management not bound; fullscreen auto-hide inactive");
+    }
+
+    let data_control_mgr = globals
+        .bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ())
+        .ok();
+    if data_control_mgr.is_some() {
+        info!("bound ext_data_control_manager_v1 (native Wayland image/file/text clipboard)");
+    } else {
+        debug!("ext_data_control_manager_v1 not available; falling back to Klipper text-only");
+    }
+
+    let fractional_mgr = globals
+        .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
+        .ok();
+    let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+
+    let surface = compositor_state.create_surface(&qh);
+
+    let bg_effect_surface = bg_effect_manager
+        .as_ref()
+        .map(|mgr| mgr.get_background_effect(&surface, &qh, ()));
+
+    let (viewport, fractional_scale) = match (viewporter.as_ref(), fractional_mgr.as_ref()) {
+        (Some(vp), Some(fs)) => {
+            let v = vp.get_viewport(&surface, &qh, ());
+            let f = fs.get_fractional_scale(&surface, &qh, ());
+            info!("bound wp_fractional_scale_v1 + wp_viewport for HiDPI");
+            (Some(v), Some(f))
+        }
+        _ => (None, None),
+    };
+
+    let target_layer = match config.general.layer {
+        LayerKind::Overlay => Layer::Overlay,
+        LayerKind::Top => Layer::Top,
+    };
+
+    let layer =
+        layer_shell.create_layer_surface(&qh, surface, target_layer, Some("isle"), None);
+    apply_layer_position(&layer, &config.position, config.general.exclusive_zone);
+    // Start with None so KWin never steals focus on startup/autostart; after the first configure
+    // we switch to OnDemand so clicking the pill immediately grants focus (Esc + click-outside collapse).
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    layer.set_size(CANVAS_WIDTH, CANVAS_HEIGHT);
+    layer.commit();
+
+    let initial_pool_bytes = (CANVAS_WIDTH * CANVAS_HEIGHT * 4 * 4) as usize;
+    let pool = SlotPool::new(initial_pool_bytes, &shm)?;
+
+    let (sys_tx, sys_rx) = channel::channel::<SystemEvent>();
+    let (clip_tx, clip_rx) = channel::channel::<CapturedClip>();
+    let event_sink: EventSink = Arc::new(move |ev: SystemEvent| {
+        let _ = sys_tx.send(ev);
+    });
+
+    let config_watcher = ConfigWatcher::start(event_sink.clone());
+    let _audio = spawn_audio_monitor(event_sink.clone());
+    let agy_usage = spawn_agy_usage_monitor(event_sink.clone());
+    let recorder = spawn_recorder_monitor(config.recorder.clone(), event_sink.clone());
+    let clipboard = spawn_dbus_monitors(event_sink);
+
+    let renderer = Renderer::new(&theme.font_family);
+    let mut state = IslandState::new(config, theme);
+    let task_store = TaskStore::open_default();
+    if let Some(store) = &task_store {
+        state.tasks = store.list();
+    }
+    state.calendar_event_days = load_local_ics_event_days();
+
+    let mut app = IsleApp {
+        registry_state: RegistryState::new(&globals),
+        seat_state,
+        output_state,
+        compositor_state,
+        shm,
+        pool,
+        layer,
+        viewport,
+        _fractional_scale: fractional_scale,
+        _bg_effect_manager: bg_effect_manager,
+        bg_effect_surface,
+        blur_capable: false,
+        _window_mgmt: window_mgmt,
+        tracked_windows: HashMap::new(),
+        next_window_key: 1,
+        data_control_mgr,
+        data_control_dev: None,
+        clip_store: WaylandClipboardStore::new(),
+        clip_tx,
+        pointer: None,
+        keyboard: None,
+        modifiers: Modifiers::default(),
+        has_keyboard_focus: false,
+        release_focus_pending: false,
+        scale_factor: 1.0,
+        configured: false,
+        exit: false,
+        frame_pending: false,
+        needs_redraw: true,
+        last_frame_instant: Instant::now(),
+        last_blur_pill: None,
+        last_input_rect: None,
+        last_kbd_interactivity: KeyboardInteractivity::None,
+        last_clock_key: (99, 99),
+        state,
+        renderer,
+        clipboard,
+        agy_usage,
+        recorder,
+        task_store,
+        _config_watcher: config_watcher,
+    };
+
+    if let Some(seat) = app.seat_state.seats().next() {
+        app.ensure_data_control_device(&seat, &qh);
+    }
+
+    let mut event_loop: EventLoop<IsleApp> = EventLoop::try_new()?;
+    let loop_handle: LoopHandle<IsleApp> = event_loop.handle();
+    let qh_timer = qh.clone();
+    let qh_sys = qh.clone();
+    let qh_clip = qh.clone();
+
+    WaylandSource::new(conn.clone(), event_queue)
+        .insert(loop_handle.clone())
+        .map_err(|e| format!("failed to insert WaylandSource into calloop: {e}"))?;
+
+    // Native Wayland captured clipboard payloads (images, files, text).
+    loop_handle
+        .insert_source(clip_rx, move |event, _, app| {
+            if let ChannelEvent::Msg(captured) = event {
+                if app.clip_store.push_captured(captured) {
+                    let entries = app.clip_store.ui_entries();
+                    app.apply_command(IslandCommand::UpdateClipboard(entries), &qh_clip);
+                }
+            }
+        })
+        .map_err(|e| format!("failed to insert clipboard capture channel: {e}"))?;
+
+    // Zero-polling system event channel (PipeWire, PowerDevil, UPower, ConfigWatcher).
+    loop_handle
+        .insert_source(sys_rx, move |event, _, app| {
+            if let ChannelEvent::Msg(sys_event) = event {
+                app.handle_system_event(sys_event, &qh_sys);
+            }
+        })
+        .map_err(|e| format!("failed to insert system event channel: {e}"))?;
+
+    // Low-frequency maintenance timer for clock minute ticks, Pomodoro 1Hz, and transient TTL expiry.
+    loop_handle
+        .insert_source(
+            Timer::from_duration(Duration::from_millis(250)),
+            move |_, _, app| {
+                app.on_maintenance_tick(&qh_timer);
+                let next = if app.state.has_ambient_pulse() {
+                    // ~24 Hz silky breathing pulse for charging / live mic / recording indicators
+                    Duration::from_millis(42)
+                } else if app.state.transient.is_some()
+                    || (app.state.config.general.expand_on_hover && app.state.hovered)
+                    || app.release_focus_pending
+                {
+                    Duration::from_millis(60)
+                } else {
+                    Duration::from_millis(500)
+                };
+                TimeoutAction::ToDuration(next)
+            },
+        )
+        .map_err(|e| format!("failed to insert timer: {e}"))?;
+
+    info!("isle event loop running on KWin Wayland");
+
+    while !app.exit {
+        event_loop.dispatch(Duration::from_millis(500), &mut app)?;
+    }
+
+    Ok(())
+}
+
+fn apply_layer_position(layer: &LayerSurface, pos: &PositionConfig, configured_exclusive_zone: i32) {
+    let anchor = match pos.anchor {
+        PositionAnchor::TopCenter => Anchor::TOP,
+        PositionAnchor::TopLeft => Anchor::TOP | Anchor::LEFT,
+        PositionAnchor::TopRight => Anchor::TOP | Anchor::RIGHT,
+        PositionAnchor::BottomCenter => Anchor::BOTTOM,
+        PositionAnchor::BottomLeft => Anchor::BOTTOM | Anchor::LEFT,
+        PositionAnchor::BottomRight => Anchor::BOTTOM | Anchor::RIGHT,
+    };
+    layer.set_anchor(anchor);
+
+    // exclusive_zone = -1 tells KWin to ignore other panels' exclusive zones (e.g. Plasma top bar)
+    // and anchor directly to the physical screen bezel.
+    let zone = if pos.ignore_panels {
+        -1
+    } else {
+        configured_exclusive_zone
+    };
+    layer.set_exclusive_zone(zone);
+
+    let top = if pos.anchor.is_bottom() { 0 } else { pos.offset_y };
+    let bottom = if pos.anchor.is_bottom() { pos.offset_y } else { 0 };
+    let left = if pos.anchor.is_left() { pos.offset_x } else { 0 };
+    let right = if pos.anchor.is_right() { -pos.offset_x } else { 0 };
+    layer.set_margin(top, right, bottom, left);
+}
+
+impl IsleApp {
+    fn handle_system_event(&mut self, event: SystemEvent, qh: &QueueHandle<Self>) {
+        let now = Instant::now();
+        match event {
+            SystemEvent::ConfigOrThemeChanged => {
+                info!("reloading isle config & theme");
+                let new_cfg = Config::load_or_create();
+                let new_theme = ResolvedTheme::resolve(&new_cfg);
+                apply_layer_position(&self.layer, &new_cfg.position, new_cfg.general.exclusive_zone);
+                self.recorder.update_config(new_cfg.recorder.clone());
+                self.renderer.set_font_family(&new_theme.font_family);
+                self.state.apply(
+                    IslandCommand::ReloadConfig(Box::new(new_cfg), Box::new(new_theme)),
+                    now,
+                );
+                self.last_blur_pill = None;
+                self.last_input_rect = None;
+                self.schedule_draw(qh);
+            }
+            SystemEvent::Volume {
+                percent,
+                muted,
+                show_osd,
+            } => {
+                self.apply_command(
+                    IslandCommand::UpdateVolume {
+                        percent,
+                        muted,
+                        show_osd,
+                    },
+                    qh,
+                );
+            }
+            SystemEvent::MicActive(app_name) => {
+                self.apply_command(IslandCommand::SetMicActive(app_name), qh);
+            }
+            SystemEvent::MicMute { muted, show_osd } => {
+                self.apply_command(IslandCommand::UpdateMicMute { muted, show_osd }, qh);
+            }
+            SystemEvent::Brightness { percent, show_osd } => {
+                self.apply_command(IslandCommand::UpdateBrightness { percent, show_osd }, qh);
+            }
+            SystemEvent::Battery { status, show_osd } => {
+                self.apply_command(IslandCommand::UpdateBattery { status, show_osd }, qh);
+            }
+            SystemEvent::Notification { app, summary, body } => {
+                self.apply_command(IslandCommand::PushNotification { app, summary, body }, qh);
+            }
+            SystemEvent::ClipboardUpdated(items) => {
+                // If native ext-data-control-v1 is active, only seed initial text from Klipper when empty
+                // so binary images & files captured by Wayland are preserved faithfully.
+                if self.data_control_mgr.is_some() {
+                    if self.clip_store.seed_from_klipper_if_empty(&items) {
+                        let entries = self.clip_store.ui_entries();
+                        self.apply_command(IslandCommand::UpdateClipboard(entries), qh);
+                    }
+                } else {
+                    self.apply_command(IslandCommand::UpdateClipboard(items), qh);
+                }
+            }
+            SystemEvent::AgyUsageUpdated(usage) => {
+                self.apply_command(IslandCommand::UpdateAgyUsage(usage), qh);
+            }
+            SystemEvent::InfoToast { title, subtitle } => {
+                self.apply_command(
+                    IslandCommand::TriggerTransient(
+                        TransientEvent::Info { title, subtitle },
+                        Duration::from_millis(2400),
+                    ),
+                    qh,
+                );
+            }
+            SystemEvent::RecorderUpdated {
+                recording,
+                obs_connected,
+                gsr_available,
+            } => {
+                self.apply_command(
+                    IslandCommand::UpdateRecorderInfo {
+                        recording,
+                        obs_connected,
+                        gsr_available,
+                    },
+                    qh,
+                );
+            }
+        }
+    }
+
+    fn on_maintenance_tick(&mut self, qh: &QueueHandle<Self>) {
+        let now = Instant::now();
+
+        // After releasing keyboard focus on Esc/collapse, restore OnDemand so the next click grabs focus cleanly.
+        if self.release_focus_pending && !self.has_keyboard_focus {
+            self.release_focus_pending = false;
+            self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
+            self.layer.wl_surface().commit();
+        }
+
+        let dt = now.duration_since(self.last_frame_instant).as_secs_f32();
+        let dirty = self.state.tick(dt, now);
+        let pulsing = self.state.has_ambient_pulse();
+
+        let local = chrono::Local::now();
+        let clock_key = if self.state.mode == IslandMode::Expanded {
+            (local.minute(), local.second())
+        } else {
+            (local.minute(), 0)
+        };
+        let clock_changed = clock_key != self.last_clock_key;
+        if clock_changed {
+            self.last_clock_key = clock_key;
+        }
+
+        if dirty || clock_changed || pulsing {
+            self.schedule_draw(qh);
+        }
+    }
+
+    fn apply_command(&mut self, cmd: IslandCommand, qh: &QueueHandle<Self>) {
+        let now = Instant::now();
+        let was_expanded = self.state.mode == IslandMode::Expanded;
+        if self.state.apply(cmd, now) {
+            if let Some(clip_id) = self.state.pending_clipboard_select.take() {
+                self.activate_clipboard_item(clip_id, qh);
+            }
+            if self.state.pending_clipboard_clear {
+                self.state.pending_clipboard_clear = false;
+                // Only clears Isle's shelf (never wipes KDE Klipper's global history!).
+                self.clip_store.clear();
+            }
+            if let Some(force) = self.state.pending_agy_refresh.take() {
+                self.agy_usage.request_refresh(force);
+            }
+            if let Some(action) = self.state.pending_recorder_action.take() {
+                self.recorder.send_action(action);
+            }
+            if !self.state.pending_task_mutations.is_empty() {
+                let mutations: Vec<TaskMutation> =
+                    self.state.pending_task_mutations.drain(..).collect();
+                if let Some(store) = &self.task_store {
+                    for m in mutations {
+                        let res = match m {
+                            TaskMutation::Add(title) => store.add(&title).map(|_| ()),
+                            TaskMutation::Toggle(id) => store.toggle(id),
+                            TaskMutation::Delete(id) => store.delete(id),
+                            TaskMutation::ClearCompleted => store.clear_completed(),
+                        };
+                        if let Err(err) = res {
+                            warn!("SQLite task mutation failed: {err}");
+                        }
+                    }
+                    self.state.tasks = store.list();
+                }
+            }
+
+            let is_expanded = self.state.mode == IslandMode::Expanded;
+            if was_expanded && !is_expanded && self.has_keyboard_focus {
+                // Temporarily drop keyboard interactivity to None so KWin immediately restores focus
+                // to the previously active desktop window.
+                self.set_kbd_interactivity(KeyboardInteractivity::None);
+                self.release_focus_pending = true;
+            } else if is_expanded {
+                self.release_focus_pending = false;
+                self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
+            }
+
+            self.schedule_draw(qh);
+        }
+    }
+
+    fn ensure_data_control_device(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<Self>) {
+        if self.data_control_dev.is_none()
+            && let Some(mgr) = &self.data_control_mgr
+        {
+            let dev = mgr.get_data_device(seat, qh, ());
+            self.data_control_dev = Some(dev);
+            info!("attached ext_data_control_device_v1 to seat");
+        }
+    }
+
+    fn activate_clipboard_item(&mut self, clip_id: i32, qh: &QueueHandle<Self>) {
+        let Some(clip) = self.clip_store.get_by_id(clip_id).cloned() else {
+            self.clipboard.select_item(clip_id);
+            return;
+        };
+
+        if let Some(klipper_idx) = clip.klipper_fallback_idx {
+            self.clipboard.select_item(klipper_idx);
+            return;
+        }
+
+        if let (Some(mgr), Some(dev)) = (&self.data_control_mgr, &self.data_control_dev) {
+            let source = mgr.create_data_source(qh, ());
+            for (mime, _) in &clip.payloads {
+                source.offer(mime.clone());
+            }
+            self.clip_store
+                .active_sources
+                .insert(source.id(), (clip.id, source.clone()));
+            self.clip_store.mark_served(clip.id);
+            dev.set_selection(Some(&source));
+            debug!(
+                id = clip.id,
+                kind = ?clip.kind,
+                mimes = clip.payloads.len(),
+                "activated native Wayland clipboard selection"
+            );
+            let entries = self.clip_store.ui_entries();
+            self.state.clipboard_items = entries;
+        }
+    }
+
+    fn set_kbd_interactivity(&mut self, desired: KeyboardInteractivity) {
+        if desired != self.last_kbd_interactivity {
+            self.layer.set_keyboard_interactivity(desired);
+            self.last_kbd_interactivity = desired;
+        }
+    }
+
+    fn schedule_draw(&mut self, qh: &QueueHandle<Self>) {
+        self.needs_redraw = true;
+        if self.configured && !self.frame_pending {
+            self.draw(qh);
+        }
+    }
+
+    fn update_regions(&mut self, pill: PillRect) {
+        let wl_surface = self.layer.wl_surface();
+
+        // 1. Dynamic wl_surface input region: clicks outside the pill pass through to KWin windows below.
+        let autohide_strip = self.state.config.general.idle_mode == IdleMode::Autohide
+            && !self.state.fullscreen_hidden;
+        let input_rect = pill.input_rect(
+            autohide_strip,
+            self.state.config.position.anchor.is_bottom(),
+        );
+        if self.last_input_rect != Some(input_rect) {
+            if let Ok(region) = Region::new(&self.compositor_state) {
+                if input_rect.width > 0 && input_rect.height > 0 {
+                    region.add(
+                        input_rect.x,
+                        input_rect.y,
+                        input_rect.width,
+                        input_rect.height,
+                    );
+                }
+                wl_surface.set_input_region(Some(region.wl_region()));
+                self.last_input_rect = Some(input_rect);
+            }
+        }
+
+        // 2. Native KWin blur region via ext_background_effect_v1.
+        let want_blur = self.blur_capable && self.state.theme.blur_enabled && !pill.is_empty();
+        let blur_key = (pill, want_blur);
+        if self.last_blur_pill != Some(blur_key)
+            && let Some(bg_surface) = &self.bg_effect_surface
+        {
+            if want_blur {
+                if let Ok(region) = Region::new(&self.compositor_state) {
+                    for r in pill.blur_region_rects() {
+                        region.add(r.x, r.y, r.width, r.height);
+                    }
+                    bg_surface.set_blur_region(Some(region.wl_region()));
+                }
+            } else {
+                bg_surface.set_blur_region(None);
+            }
+            self.last_blur_pill = Some(blur_key);
+        }
+    }
+
+    fn recompute_fullscreen(&mut self, qh: &QueueHandle<Self>) {
+        let any_active_fs = self
+            .tracked_windows
+            .values()
+            .any(|(_, w)| w.active && w.fullscreen && !w.minimized);
+        self.apply_command(IslandCommand::SetFullscreen(any_active_fs), qh);
+    }
+
+    fn draw(&mut self, qh: &QueueHandle<Self>) {
+        if !self.configured {
+            return;
+        }
+        self.needs_redraw = false;
+
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame_instant).as_secs_f32();
+        self.last_frame_instant = now;
+        let _ = self.state.tick(dt, now);
+
+        let scale = self.scale_factor.clamp(1.0, 4.0);
+        let buf_w = ((CANVAS_WIDTH as f32) * scale).round().max(1.0) as u32;
+        let buf_h = ((CANVAS_HEIGHT as f32) * scale).round().max(1.0) as u32;
+        let stride = (buf_w * 4) as i32;
+
+        let (buffer, canvas) = match self.pool.create_buffer(
+            buf_w as i32,
+            buf_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                warn!("failed to allocate shm buffer: {err}");
+                return;
+            }
+        };
+
+        let pill = self.renderer.render(&mut self.state, canvas, buf_w, buf_h, scale);
+        self.update_regions(pill);
+
+        let wl_surface = self.layer.wl_surface();
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(CANVAS_WIDTH as i32, CANVAS_HEIGHT as i32);
+        } else {
+            wl_surface.set_buffer_scale(scale.round().max(1.0) as i32);
+        }
+
+        wl_surface.damage_buffer(0, 0, buf_w as i32, buf_h as i32);
+
+        // Request next compositor frame callback ONLY while springs are actively moving.
+        if self.state.is_animating() {
+            wl_surface.frame(qh, wl_surface.clone());
+            self.frame_pending = true;
+        } else {
+            self.frame_pending = false;
+        }
+
+        if let Err(err) = buffer.attach_to(wl_surface) {
+            warn!("failed to attach buffer: {err}");
+            return;
+        }
+        wl_surface.commit();
+    }
+}
+
+impl CompositorHandler for IsleApp {
+    fn scale_factor_changed(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
+        if self.viewport.is_none() {
+            self.scale_factor = new_factor.max(1) as f32;
+            self.schedule_draw(qh);
+        }
+    }
+
+    fn transform_changed(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _time: u32,
+    ) {
+        self.frame_pending = false;
+        if self.state.is_animating() || self.needs_redraw {
+            self.draw(qh);
+        }
+    }
+
+    fn surface_enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _surface: &wl_surface::WlSurface,
+        _output: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for IsleApp {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for IsleApp {
+    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        debug!("layer surface configured: {:?}", configure.new_size);
+        let first = !self.configured;
+        self.configured = true;
+        if first {
+            self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
+        }
+        self.draw(qh);
+    }
+}
+
+impl SeatHandler for IsleApp {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.ensure_data_control_device(&seat, qh);
+    }
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        self.ensure_data_control_device(&seat, qh);
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) {
+                self.pointer = Some(pointer);
+            }
+        }
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            if let Ok(keyboard) = self.seat_state.get_keyboard(qh, &seat, None) {
+                self.keyboard = Some(keyboard);
+            }
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer
+            && let Some(p) = self.pointer.take()
+        {
+            p.release();
+        }
+        if capability == Capability::Keyboard
+            && let Some(k) = self.keyboard.take()
+        {
+            k.release();
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for IsleApp {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if &event.surface != self.layer.wl_surface() {
+                continue;
+            }
+            let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+            match event.kind {
+                PointerEventKind::Enter { .. } => {
+                    self.apply_command(IslandCommand::PointerEnter(x, y), qh);
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.apply_command(IslandCommand::PointerLeave, qh);
+                }
+                PointerEventKind::Motion { .. } => {
+                    self.apply_command(IslandCommand::PointerMove(x, y), qh);
+                }
+                PointerEventKind::Press { button, .. } => {
+                    if button == BTN_LEFT {
+                        self.apply_command(IslandCommand::LeftClick(x, y), qh);
+                    } else if button == BTN_RIGHT {
+                        self.apply_command(IslandCommand::RightClick(x, y), qh);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl KeyboardHandler for IsleApp {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+        if surface == self.layer.wl_surface() {
+            self.has_keyboard_focus = true;
+            debug!("keyboard focus entered isle");
+        }
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        if surface == self.layer.wl_surface() {
+            self.has_keyboard_focus = false;
+            self.state.task_input_focused = false;
+            debug!("keyboard focus left isle (click outside)");
+            if self.state.mode == IslandMode::Expanded {
+                self.apply_command(IslandCommand::Escape, qh);
+            }
+            if self.release_focus_pending {
+                self.release_focus_pending = false;
+                self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
+                self.layer.wl_surface().commit();
+            }
+        }
+    }
+
+    fn press_key(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        match event.keysym {
+            Keysym::Escape => {
+                self.apply_command(IslandCommand::Escape, qh);
+            }
+            Keysym::BackSpace => {
+                self.apply_command(IslandCommand::Backspace, qh);
+            }
+            Keysym::Return | Keysym::KP_Enter => {
+                self.apply_command(IslandCommand::SubmitInput, qh);
+            }
+            _ => {
+                if !self.modifiers.ctrl
+                    && !self.modifiers.alt
+                    && let Some(text) = event.utf8
+                {
+                    self.apply_command(IslandCommand::TextInput(text), qh);
+                }
+            }
+        }
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
+        self.modifiers = modifiers;
+    }
+}
+
+impl ShmHandler for IsleApp {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for IsleApp {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+// Protocol Dispatch impls for KWin ext_background_effect_v1, wp_fractional_scale_v1,
+// wp_viewporter & org_kde_plasma_window_management.
+
+impl Dispatch<ExtBackgroundEffectManagerV1, ()> for IsleApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtBackgroundEffectManagerV1,
+        event: ext_background_effect_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = event {
+            let capable = match flags {
+                WEnum::Value(cap) => cap.contains(ext_background_effect_manager_v1::Capability::Blur),
+                WEnum::Unknown(raw) => (raw & 1) != 0,
+            };
+            debug!("ext_background_effect_manager_v1 blur capability = {capable}");
+            if state.blur_capable != capable {
+                state.blur_capable = capable;
+                state.last_blur_pill = None;
+                state.schedule_draw(qh);
+            }
+        }
+    }
+}
+
+impl Dispatch<ExtBackgroundEffectSurfaceV1, ()> for IsleApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtBackgroundEffectSurfaceV1,
+        _event: ext_background_effect_surface_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for IsleApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpFractionalScaleManagerV1,
+        _event: wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, ()> for IsleApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            let next = (scale as f32 / 120.0).clamp(1.0, 4.0);
+            if (state.scale_factor - next).abs() > 0.001 {
+                debug!("fractional scale changed to {next:.3}");
+                state.scale_factor = next;
+                state.schedule_draw(qh);
+            }
+        }
+    }
+}
+
+impl Dispatch<WpViewporter, ()> for IsleApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewporter,
+        _event: wayland_protocols::wp::viewporter::client::wp_viewporter::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewport, ()> for IsleApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpViewport,
+        _event: wayland_protocols::wp::viewporter::client::wp_viewport::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<OrgKdePlasmaWindowManagement, ()> for IsleApp {
+    fn event(
+        state: &mut Self,
+        proxy: &OrgKdePlasmaWindowManagement,
+        event: org_kde_plasma_window_management::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            org_kde_plasma_window_management::Event::WindowWithUuid { uuid, .. } => {
+                let key = state.next_window_key;
+                state.next_window_key = state.next_window_key.wrapping_add(1);
+                let win = proxy.get_window_by_uuid(uuid, qh, key);
+                state.tracked_windows.insert(key, (win, TrackedWindow::default()));
+            }
+            org_kde_plasma_window_management::Event::Window { id } => {
+                let key = state.next_window_key;
+                state.next_window_key = state.next_window_key.wrapping_add(1);
+                let win = proxy.get_window(id, qh, key);
+                state.tracked_windows.insert(key, (win, TrackedWindow::default()));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<OrgKdePlasmaWindow, u32> for IsleApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &OrgKdePlasmaWindow,
+        event: org_kde_plasma_window::Event,
+        window_key: &u32,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            org_kde_plasma_window::Event::StateChanged { flags } => {
+                if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
+                    tracked.active = (flags & PLASMA_STATE_ACTIVE) != 0;
+                    tracked.minimized = (flags & PLASMA_STATE_MINIMIZED) != 0;
+                    tracked.fullscreen = (flags & PLASMA_STATE_FULLSCREEN) != 0;
+                }
+                state.recompute_fullscreen(qh);
+            }
+            org_kde_plasma_window::Event::Unmapped => {
+                if let Some((win, _)) = state.tracked_windows.remove(window_key) {
+                    win.destroy();
+                }
+                state.recompute_fullscreen(qh);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlManagerV1, ()> for IsleApp {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtDataControlManagerV1,
+        _event: ext_data_control_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for IsleApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
+        _data: &(),
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                state.clip_store.register_offer(&id);
+            }
+            ext_data_control_device_v1::Event::Selection { id } => {
+                if let Some(offer) = id {
+                    let tx = state.clip_tx.clone();
+                    state.clip_store.begin_capture(offer, move |clip| {
+                        let _ = tx.send(clip);
+                    });
+                    // Flush receive() request immediately so the source app starts writing to our pipe.
+                    let _ = conn.flush();
+                }
+            }
+            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                if let Some(offer) = id {
+                    let _ = state.clip_store.take_offer_mimes(&offer);
+                    offer.destroy();
+                }
+            }
+            ext_data_control_device_v1::Event::Finished => {
+                state.data_control_dev = None;
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(IsleApp, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for IsleApp {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtDataControlOfferV1,
+        event: ext_data_control_offer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.clip_store.add_offer_mime(proxy, mime_type);
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, ()> for IsleApp {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtDataControlSourceV1,
+        event: ext_data_control_source_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_source_v1::Event::Send { mime_type, fd } => {
+                state.clip_store.handle_send(&proxy.id(), &mime_type, fd);
+            }
+            ext_data_control_source_v1::Event::Cancelled => {
+                state.clip_store.handle_cancelled(&proxy.id());
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_compositor!(IsleApp);
+delegate_output!(IsleApp);
+delegate_shm!(IsleApp);
+delegate_seat!(IsleApp);
+delegate_keyboard!(IsleApp);
+delegate_pointer!(IsleApp);
+delegate_layer!(IsleApp);
+delegate_registry!(IsleApp);

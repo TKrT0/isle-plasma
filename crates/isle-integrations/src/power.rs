@@ -1,0 +1,464 @@
+use crate::clipboard::{ClipboardController, watch_klipper_clipboard};
+use crate::events::{EventSink, SystemEvent};
+use futures_util::StreamExt;
+use isle_core::{BatteryChargeState, BatteryStatus};
+use std::collections::HashMap;
+use std::thread;
+use tracing::{debug, info, warn};
+use zbus::zvariant::OwnedValue;
+use zbus::{Connection, MessageStream, message::Type as MessageType, proxy};
+
+#[proxy(
+    interface = "org.kde.ScreenBrightness",
+    default_service = "org.kde.ScreenBrightness",
+    default_path = "/org/kde/ScreenBrightness"
+)]
+trait ScreenBrightness {
+    #[zbus(property)]
+    fn displays_dbus_names(&self) -> zbus::Result<Vec<String>>;
+
+    #[zbus(signal)]
+    fn brightness_changed(
+        &self,
+        display_name: &str,
+        brightness: i32,
+        source_client_name: &str,
+        source_client_context: &str,
+    ) -> zbus::Result<()>;
+}
+
+#[proxy(
+    interface = "org.kde.ScreenBrightness.Display",
+    default_service = "org.kde.ScreenBrightness"
+)]
+trait ScreenBrightnessDisplay {
+    #[zbus(property)]
+    fn brightness(&self) -> zbus::Result<i32>;
+
+    #[zbus(property)]
+    fn max_brightness(&self) -> zbus::Result<i32>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.UPower.Device",
+    default_service = "org.freedesktop.UPower",
+    default_path = "/org/freedesktop/UPower/devices/DisplayDevice"
+)]
+trait UPowerDisplayDevice {
+    #[zbus(property)]
+    fn is_present(&self) -> zbus::Result<bool>;
+
+    #[zbus(property)]
+    fn percentage(&self) -> zbus::Result<f64>;
+
+    #[zbus(property)]
+    fn state(&self) -> zbus::Result<u32>;
+}
+
+/// Spawns a single lightweight Tokio runtime thread hosting all async D-Bus listeners:
+/// - PowerDevil ScreenBrightness
+/// - D-Bus BecomeMonitor (KDE osdService 0%/100% feedback + freedesktop Notifications Monitor mode)
+/// - UPower Battery
+/// - KDE Klipper Clipboard History
+pub fn spawn_dbus_monitors(sink: EventSink) -> ClipboardController {
+    let (clipboard_ctrl, clipboard_rx) = ClipboardController::new();
+
+    thread::Builder::new()
+        .name("isle-dbus".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    warn!("failed to create tokio runtime for D-Bus monitors: {err}");
+                    return;
+                }
+            };
+
+            rt.block_on(async move {
+                let sink_b = sink.clone();
+                let sink_m = sink.clone();
+                let sink_p = sink.clone();
+                let sink_c = sink;
+                tokio::join!(
+                    watch_screen_brightness(sink_b),
+                    watch_kde_dbus_monitor(sink_m),
+                    watch_upower_battery(sink_p),
+                    watch_klipper_clipboard(sink_c, clipboard_rx),
+                );
+            });
+        })
+        .expect("failed to spawn isle-dbus thread");
+
+    clipboard_ctrl
+}
+
+/// Monitors incoming D-Bus method calls on a dedicated `BecomeMonitor` connection:
+/// 1. `org.kde.osdService` -> guarantees Volume & Brightness OSD feedback even at 100% / 0%.
+/// 2. `org.freedesktop.Notifications::Notify` -> non-invasive Monitor Mode alongside Plasma.
+async fn watch_kde_dbus_monitor(sink: EventSink) {
+    let conn = match Connection::session().await {
+        Ok(c) => c,
+        Err(err) => {
+            warn!("session D-Bus unavailable for monitor: {err}");
+            return;
+        }
+    };
+
+    let rules: Vec<&str> = vec![
+        "type='method_call',interface='org.kde.osdService'",
+        "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+    ];
+    let call_res = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus.Monitoring"),
+            "BecomeMonitor",
+            &(rules, 0u32),
+        )
+        .await;
+
+    if let Err(err) = call_res {
+        warn!("BecomeMonitor failed: {err}");
+        return;
+    }
+
+    info!("D-Bus monitor active (org.kde.osdService + org.freedesktop.Notifications)");
+
+    let mut stream = MessageStream::from(&conn);
+    while let Some(msg_res) = stream.next().await {
+        let Ok(msg) = msg_res else {
+            continue;
+        };
+        let header = msg.header();
+        if header.message_type() != MessageType::MethodCall {
+            continue;
+        }
+        let Some(iface) = header.interface() else {
+            continue;
+        };
+        let Some(member) = header.member() else {
+            continue;
+        };
+
+        let body = msg.body();
+        match (iface.as_str(), member.as_str()) {
+            ("org.kde.osdService", "volumeChanged") => {
+                let parsed = body
+                    .deserialize::<(i32, i32)>()
+                    .map(|(p, max)| (p, max.max(100)))
+                    .or_else(|_| body.deserialize::<i32>().map(|p| (p, 100)));
+                if let Ok((raw_pct, max_pct)) = parsed {
+                    let pct = raw_pct.clamp(0, max_pct) as u8;
+                    let muted = raw_pct <= 0;
+                    debug!(percent = pct, muted, "osdService.volumeChanged intercepted");
+                    sink(SystemEvent::Volume {
+                        percent: pct,
+                        muted,
+                        show_osd: true,
+                    });
+                }
+            }
+            ("org.kde.osdService", "microphoneVolumeChanged") => {
+                let parsed = body
+                    .deserialize::<(i32, i32)>()
+                    .map(|(p, _)| p)
+                    .or_else(|_| body.deserialize::<i32>());
+                if let Ok(raw_pct) = parsed {
+                    let muted = raw_pct <= 0;
+                    debug!(raw_pct, muted, "osdService.microphoneVolumeChanged intercepted");
+                    sink(SystemEvent::MicMute {
+                        muted,
+                        show_osd: true,
+                    });
+                }
+            }
+            ("org.kde.osdService", "microphoneMuteChanged") => {
+                if let Ok(muted) = body.deserialize::<bool>() {
+                    debug!(muted, "osdService.microphoneMuteChanged intercepted");
+                    sink(SystemEvent::MicMute {
+                        muted,
+                        show_osd: true,
+                    });
+                }
+            }
+            ("org.kde.osdService", "brightnessChanged") => {
+                if let Ok(raw_pct) = body.deserialize::<i32>() {
+                    let pct = raw_pct.clamp(0, 100) as u8;
+                    debug!(percent = pct, "osdService.brightnessChanged intercepted");
+                    sink(SystemEvent::Brightness {
+                        percent: pct,
+                        show_osd: true,
+                    });
+                }
+            }
+            ("org.kde.osdService", "screenBrightnessChanged") => {
+                // Plasma 6.8 exact signature: issi(iiii)
+                let parsed = body
+                    .deserialize::<(i32, String, String, i32, (i32, i32, i32, i32))>()
+                    .map(|(p, _, _, _, _)| p)
+                    .or_else(|_| body.deserialize::<(i32, String, String)>().map(|(p, _, _)| p));
+                if let Ok(raw_pct) = parsed {
+                    let pct = raw_pct.clamp(0, 100) as u8;
+                    debug!(percent = pct, "osdService.screenBrightnessChanged intercepted");
+                    sink(SystemEvent::Brightness {
+                        percent: pct,
+                        show_osd: true,
+                    });
+                }
+            }
+            ("org.freedesktop.Notifications", "Notify") => {
+                // Freedesktop Notify signature: susssasa{sv}i
+                type NotifyArgs = (
+                    String,
+                    u32,
+                    String,
+                    String,
+                    String,
+                    Vec<String>,
+                    HashMap<String, OwnedValue>,
+                    i32,
+                );
+                if let Ok((app_name, _replaces, _icon, summary, body_raw, _actions, _hints, _timeout)) =
+                    body.deserialize::<NotifyArgs>()
+                {
+                    let app = if app_name.trim().is_empty() {
+                        "Sistema".to_string()
+                    } else {
+                        app_name.trim().to_string()
+                    };
+                    let clean_summary = clean_notification_text(&summary);
+                    let clean_body = clean_notification_text(&body_raw);
+                    if !clean_summary.is_empty() || !clean_body.is_empty() {
+                        debug!(%app, summary = %clean_summary, "notification intercepted (monitor mode)");
+                        sink(SystemEvent::Notification {
+                            app,
+                            summary: clean_summary,
+                            body: clean_body,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Strips basic HTML markup (`<b>`, `<i>`, `<br>`, `<a ...>`) and common entities from notification bodies.
+pub fn clean_notification_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            '\n' | '\r' | '\t' if !in_tag => out.push(' '),
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let unescaped = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    unescaped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn watch_screen_brightness(sink: EventSink) {
+    let conn = match Connection::session().await {
+        Ok(c) => c,
+        Err(err) => {
+            warn!("session D-Bus unavailable for brightness: {err}");
+            return;
+        }
+    };
+
+    let proxy = match ScreenBrightnessProxy::new(&conn).await {
+        Ok(p) => p,
+        Err(err) => {
+            warn!("failed to create ScreenBrightness proxy: {err}");
+            return;
+        }
+    };
+
+    let mut max_cache: HashMap<String, i32> = HashMap::new();
+
+    // Seed initial display brightness silently (no OSD on startup)
+    if let Ok(displays) = proxy.displays_dbus_names().await {
+        for name in displays {
+            if let Some((cur, max)) = read_display_brightness(&conn, &name).await {
+                max_cache.insert(name.clone(), max);
+                let percent = ratio_percent(cur, max);
+                debug!(display = %name, percent, "initial screen brightness");
+                sink(SystemEvent::Brightness {
+                    percent,
+                    show_osd: false,
+                });
+                break;
+            }
+        }
+    }
+
+    let mut stream = match proxy.receive_brightness_changed().await {
+        Ok(s) => s,
+        Err(err) => {
+            warn!("failed to subscribe to ScreenBrightness.BrightnessChanged: {err}");
+            return;
+        }
+    };
+
+    info!("listening for KDE PowerDevil brightness changes");
+
+    while let Some(signal) = stream.next().await {
+        let Ok(args) = signal.args() else {
+            continue;
+        };
+        let display_name = args.display_name.to_string();
+        let max = if let Some(&cached) = max_cache.get(&display_name) {
+            cached
+        } else if let Some((_, m)) = read_display_brightness(&conn, &display_name).await {
+            max_cache.insert(display_name.clone(), m);
+            m
+        } else {
+            100
+        };
+
+        let percent = ratio_percent(args.brightness, max);
+        debug!(display = %display_name, percent, "brightness changed");
+        sink(SystemEvent::Brightness {
+            percent,
+            show_osd: true,
+        });
+    }
+}
+
+async fn read_display_brightness(conn: &Connection, display_name: &str) -> Option<(i32, i32)> {
+    let path = format!("/org/kde/ScreenBrightness/{display_name}");
+    let display = ScreenBrightnessDisplayProxy::builder(conn)
+        .path(path)
+        .ok()?
+        .build()
+        .await
+        .ok()?;
+    let cur = display.brightness().await.ok()?;
+    let max = display.max_brightness().await.ok()?.max(1);
+    Some((cur, max))
+}
+
+fn ratio_percent(cur: i32, max: i32) -> u8 {
+    if max <= 0 {
+        return 0;
+    }
+    ((cur as f64 / max as f64) * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+fn map_upower_state(raw: u32) -> BatteryChargeState {
+    match raw {
+        1 | 5 => BatteryChargeState::Charging,
+        2 | 6 => BatteryChargeState::Discharging,
+        4 => BatteryChargeState::Full,
+        _ => BatteryChargeState::Unknown,
+    }
+}
+
+async fn watch_upower_battery(sink: EventSink) {
+    let conn = match Connection::system().await {
+        Ok(c) => c,
+        Err(err) => {
+            warn!("system D-Bus unavailable for UPower: {err}");
+            return;
+        }
+    };
+
+    let proxy = match UPowerDisplayDeviceProxy::new(&conn).await {
+        Ok(p) => p,
+        Err(err) => {
+            warn!("failed to create UPower DisplayDevice proxy: {err}");
+            return;
+        }
+    };
+
+    let present = proxy.is_present().await.unwrap_or(false);
+    if !present {
+        debug!("no battery present on UPower DisplayDevice");
+        return;
+    }
+
+    let mut last_percent = proxy
+        .percentage()
+        .await
+        .unwrap_or(0.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    let mut last_state = map_upower_state(proxy.state().await.unwrap_or(0));
+    let mut last_low_alert: Option<u8> = None;
+
+    sink(SystemEvent::Battery {
+        status: BatteryStatus {
+            percent: last_percent,
+            state: last_state,
+        },
+        show_osd: false,
+    });
+
+    info!(
+        percent = last_percent,
+        state = ?last_state,
+        "listening for UPower battery events"
+    );
+
+    let mut pct_stream = proxy.receive_percentage_changed().await;
+    let mut state_stream = proxy.receive_state_changed().await;
+
+    loop {
+        tokio::select! {
+            Some(change) = pct_stream.next() => {
+                if let Ok(raw) = change.get().await {
+                    let pct = raw.round().clamp(0.0, 100.0) as u8;
+                    if pct != last_percent {
+                        last_percent = pct;
+                        let low_tier = if last_state == BatteryChargeState::Discharging {
+                            if pct <= 5 { Some(5) }
+                            else if pct <= 10 { Some(10) }
+                            else if pct <= 20 { Some(20) }
+                            else { None }
+                        } else {
+                            last_low_alert = None;
+                            None
+                        };
+                        let show_osd = low_tier.is_some() && low_tier != last_low_alert;
+                        if show_osd {
+                            last_low_alert = low_tier;
+                        }
+                        sink(SystemEvent::Battery {
+                            status: BatteryStatus { percent: pct, state: last_state },
+                            show_osd,
+                        });
+                    }
+                }
+            }
+            Some(change) = state_stream.next() => {
+                if let Ok(raw) = change.get().await {
+                    let next_state = map_upower_state(raw);
+                    if next_state != last_state {
+                        last_state = next_state;
+                        if next_state != BatteryChargeState::Discharging {
+                            last_low_alert = None;
+                        }
+                        debug!(percent = last_percent, state = ?last_state, "battery charge state changed");
+                        sink(SystemEvent::Battery {
+                            status: BatteryStatus { percent: last_percent, state: last_state },
+                            show_osd: true,
+                        });
+                    }
+                }
+            }
+            else => break,
+        }
+    }
+}

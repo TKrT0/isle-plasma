@@ -1,0 +1,204 @@
+use rusqlite::{Connection, params};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tracing::{debug, warn};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskItem {
+    pub id: i64,
+    pub title: String,
+    pub completed: bool,
+}
+
+pub struct TaskStore {
+    conn: Connection,
+}
+
+impl TaskStore {
+    pub fn default_path() -> Option<PathBuf> {
+        dirs::data_local_dir().map(|d| d.join("isle").join("state.db"))
+    }
+
+    pub fn open_default() -> Option<Self> {
+        let path = Self::default_path()?;
+        if let Some(parent) = path.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            warn!("could not create data dir {}: {err}", parent.display());
+            return None;
+        }
+        match Self::open_path(&path) {
+            Ok(store) => {
+                debug!("opened SQLite task store at {}", path.display());
+                Some(store)
+            }
+            Err(err) => {
+                warn!("could not open SQLite store {}: {err}", path.display());
+                None
+            }
+        }
+    }
+
+    pub fn open_path(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn list(&self) -> Vec<TaskItem> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, title, completed FROM tasks
+             ORDER BY completed ASC, id DESC
+             LIMIT 30",
+        ) else {
+            return Vec::new();
+        };
+
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok(TaskItem {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                completed: row.get::<_, i64>(2)? != 0,
+            })
+        }) else {
+            return Vec::new();
+        };
+
+        rows.flatten().collect()
+    }
+
+    pub fn add(&self, title: &str) -> rusqlite::Result<TaskItem> {
+        let cleaned = title.trim();
+        self.conn.execute(
+            "INSERT INTO tasks (title, completed) VALUES (?1, 0)",
+            params![cleaned],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(TaskItem {
+            id,
+            title: cleaned.to_string(),
+            completed: false,
+        })
+    }
+
+    pub fn toggle(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET completed = CASE WHEN completed = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_completed(&self) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM tasks WHERE completed != 0", [])?;
+        Ok(())
+    }
+}
+
+/// Lightweight local `.ics` reader: collects `(year, month, day)` dates that have calendar events
+/// from `~/.local/share/isle/*.ics` (if present) so the mini calendar highlights busy days with a dot.
+pub fn load_local_ics_event_days() -> HashSet<(i32, u32, u32)> {
+    let mut days = HashSet::new();
+    let Some(dir) = dirs::data_local_dir().map(|d| d.join("isle")) else {
+        return days;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return days;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("ics") {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&path) {
+            parse_ics_dates_into(&content, &mut days);
+        }
+    }
+    days
+}
+
+pub fn parse_ics_dates_into(content: &str, out: &mut HashSet<(i32, u32, u32)>) {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("DTSTART") {
+            continue;
+        }
+        let Some((_, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let digits: String = val.chars().take(8).collect();
+        if digits.len() == 8
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && let (Ok(y), Ok(m), Ok(d)) = (
+                digits[0..4].parse::<i32>(),
+                digits[4..6].parse::<u32>(),
+                digits[6..8].parse::<u32>(),
+            )
+            && (1..=12).contains(&m)
+            && (1..=31).contains(&d)
+        {
+            out.insert((y, m, d));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_task_crud_works() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let t1 = store.add("Revisar PR").unwrap();
+        let t2 = store.add("Probar Isle").unwrap();
+        assert_eq!(store.list().len(), 2);
+
+        store.toggle(t1.id).unwrap();
+        let list = store.list();
+        // Incomplete tasks sort first
+        assert_eq!(list[0].id, t2.id);
+        assert!(!list[0].completed);
+        assert_eq!(list[1].id, t1.id);
+        assert!(list[1].completed);
+
+        store.clear_completed().unwrap();
+        assert_eq!(store.list().len(), 1);
+
+        store.delete(t2.id).unwrap();
+        assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn parses_ics_dtstart_dates() {
+        let sample = "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261215\nDTSTART:20261224T180000Z\nEND:VEVENT";
+        let mut set = HashSet::new();
+        parse_ics_dates_into(sample, &mut set);
+        assert!(set.contains(&(2026, 12, 15)));
+        assert!(set.contains(&(2026, 12, 24)));
+    }
+}

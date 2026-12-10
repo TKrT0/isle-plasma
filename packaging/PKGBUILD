@@ -1,0 +1,21 @@
+# Maintainer: Jonathan
+pkgname=isle-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Dynamic Island floating pill for KDE Plasma 6 (Wayland) written in pure Rust"
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=('wayland' 'libxkbcommon' 'libpulse' 'sqlite' 'fontconfig')
+makedepends=('cargo' 'rust')
+
+build() {
+    cd "$startdir/.."
+    cargo build --release --locked
+}
+
+package() {
+    cd "$startdir/.."
+    install -Dm755 "target/release/isle" "$pkgdir/usr/bin/isle"
+    install -Dm644 "packaging/isle.service" "$pkgdir/usr/lib/systemd/user/isle.service"
+    sed -i 's|%h/.local/bin/isle|/usr/bin/isle|' "$pkgdir/usr/lib/systemd/user/isle.service"
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=Isle Dynamic Island for KDE Plasma 6 (Wayland)
+PartOf=graphical-session.target
+After=graphical-session.target plasma-workspace.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/isle
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=plasma-workspace.target

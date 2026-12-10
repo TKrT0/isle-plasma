@@ -1,0 +1,22 @@
+[package]
+name = "isle-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "isle"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+cosmic-text.workspace = true
+isle-core = { path = "../isle-core" }
+isle-integrations = { path = "../isle-integrations" }
+smithay-client-toolkit.workspace = true
+tiny-skia.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-plasma.workspace = true

@@ -1,0 +1,43 @@
+use isle_core::{AgyUsageState, BatteryStatus, ClipboardEntry, RecordingStatus};
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub enum SystemEvent {
+    ConfigOrThemeChanged,
+    Volume {
+        percent: u8,
+        muted: bool,
+        show_osd: bool,
+    },
+    MicActive(Option<String>),
+    MicMute {
+        muted: bool,
+        show_osd: bool,
+    },
+    Brightness {
+        percent: u8,
+        show_osd: bool,
+    },
+    Battery {
+        status: BatteryStatus,
+        show_osd: bool,
+    },
+    Notification {
+        app: String,
+        summary: String,
+        body: String,
+    },
+    InfoToast {
+        title: String,
+        subtitle: String,
+    },
+    ClipboardUpdated(Vec<ClipboardEntry>),
+    AgyUsageUpdated(AgyUsageState),
+    RecorderUpdated {
+        recording: Option<RecordingStatus>,
+        obs_connected: bool,
+        gsr_available: bool,
+    },
+}
+
+pub type EventSink = Arc<dyn Fn(SystemEvent) + Send + Sync>;
