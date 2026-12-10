@@ -1,6 +1,14 @@
 # Isle v2 — Plan Maestro de Evolución (KDE Plasma 6.8 Wayland)
 
-Plan arquitectónico y por fases para llevar **`isle`** de Dynamic Island a un **ecosistema unificado de control, privacidad, grabación, monitoreo de Agy y gestión de espacios de trabajo** en KDE Plasma 6.8, manteniendo la estética 1:1 de `zickrian/isle` armonizada con **Punchi Dock** (`preset = "punchi"`).
+Plan arquitectónico y por fases para llevar **`isle-plasma`** (`https://github.com/TKrT0/isle-plasma`) de Dynamic Island a un **ecosistema unificado de control, privacidad, grabación, monitoreo de Agy y gestión de espacios de trabajo** en KDE Plasma 6.8, manteniendo la estética 1:1 de `zickrian/isle` armonizada con **Punchi Dock** (`preset = "punchi"`).
+
+> **Estado para retomar la próxima sesión:**
+> - **Completado y desplegado en `isle.service`:** Fases 0–6 ✅ (19/19 pruebas en verde, 0 warnings, publicado en `https://github.com/TKrT0/isle-plasma`).
+> - **Ajustes del sistema aplicados:** OSD nativo de Plasma desactivado en `~/.config/plasmarc` (`[OSD] Enabled=false`), OBS WebSocket configurado y pill ajustada para mostrar OBS + micro + pulso rojo únicamente al grabar activamente.
+> - **Pendiente (siguiente sesión):**
+>   1. **Fase 7** — Notificaciones v2 (SQLite, DND propio, *click-to-focus* y captura de apps silenciosas).
+>   2. **Fase 8** — Pestaña `Control` + **Mini-Pill lateral** de Actividades y Escritorios KDE (al completarla se retirará el panel de barra de tareas de Plasma).
+>   3. **Ajustes finos de animación** (curvas/pulsos) una vez cerradas Fases 7–8.
 
 ---
 

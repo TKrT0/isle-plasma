@@ -1,55 +1,39 @@
-# Roadmap y Decisiones Cerradas
+# Roadmap y Decisiones Cerradas — Isle Plasma
 
-Plan de ejecución por fases para llevar **`isle`** desde el scaffolding hasta una isla dinámica nativa en KDE Plasma 6 (Wayland), armonizada con **Punchi Dock**.
+Registro completo de fases completadas y siguientes pasos para **`isle-plasma`** (`https://github.com/TKrT0/isle-plasma`), armonizado con **Punchi Dock** sobre KDE Plasma 6.8 (Wayland).
 
 ---
 
 ## Decisiones cerradas
 
-1. **Nombre y ubicación:** Proyecto y binario **`isle`**, Cargo workspace en `/mnt/Trabajos/Documentos/isle`.
-2. **Stack UI (100% Rust puro):** **`smithay-client-toolkit` (SCTK) + `tiny-skia` + `cosmic-text`** (`wl_shm` + `wp_fractional_scale_v1` + `wp_viewport`), logrando mínimo consumo en reposo, control total de animaciones *spring*, `set_input_region` exacto y blur nativo de KWin.
-3. **Protocolo de blur verificado en KWin 6.8:** **`ext_background_effect_manager_v1`** (anunciado nativamente por KWin 6.8), con región redondeada por scanlines (`wl_region`) sincronizada con el radio de la cápsula.
-4. **Estética universal (combinada con Punchi Dock + editable):**
-   - Preset por defecto `"punchi"`: lee `~/.config/punchi-dock-quickshell.json`, extrae la paleta del wallpaper de Plasma (mismo algoritmo HSL de 24 buckets de `WallpaperPalette`) y toma fallbacks/fuente de `~/.config/kdeglobals`.
-   - Vidrio esmerilado sobrio (*frosted glass*): opacidad baja configurable (`0.15`–`0.22`), blur KWin, borde hairline `1px rgba(255,255,255,0.14)`, separadores `1px rgba(255,255,255,0.16)`, sombra flotante suave `rgba(0,0,0,0.24)` y curvas de movimiento `PunchiMotion` + física *spring*.
-   - Totalmente editable en `~/.config/isle/config.toml` (presets `punchi`, `glass`, `obsidian`, `custom`, overrides de color, opacidad, radio, margen, fuente y modo en reposo `pill` / `autohide`).
-5. **Integraciones KDE:**
-   - **Notificaciones:** Modo Monitor (`org.freedesktop.DBus.Monitoring.BecomeMonitor`), convive con Plasma sin romper su bandeja/historial.
-   - **Portapapeles:** Sincronizado con **Klipper** vía D-Bus (`org.kde.klipper`).
-   - **Multimedia / Letras:** De momento se mantienen en **Punchi Dock**; la arquitectura modular deja los slots listos para evaluarlo más adelante.
+1. **Repositorio y binario:** Repo público **`TKrT0/isle-plasma`** (para evitar conflictos de nombre con [`zickrian/isle`](https://github.com/zickrian/isle)); binario local `~/.local/bin/isle` gestionado por `systemd --user` (`plasma-workspace.target`).
+2. **Stack UI (100% Rust puro):** `smithay-client-toolkit` (SCTK) + `tiny-skia` + `cosmic-text` (`wl_shm` + `wp_fractional_scale_v1` + `wp_viewport` + `ext_background_effect_manager_v1`).
+3. **Estética 1:1 `zickrian/isle` + `preset = "punchi"`:**
+   - Isla expandida `600×216` (`r=32`), alertas *Peek* `50px` (`r=25`), resortes `155/18` y `155/25`, borde especular de cristal y botones *frosted* iluminados desde arriba.
+   - Armonizado por defecto con `~/.config/punchi-dock-quickshell.json`, paleta de wallpaper de Plasma (con caché por `(path, mtime)`) y `~/.config/kdeglobals`, todo editable en `~/.config/isle/config.toml`.
+4. **Reglas de UX fijadas:**
+   - **Sin** scroll/clic de volumen o brillo sobre la cápsula compacta.
+   - OSD nativo de Plasma desactivado (`~/.config/plasmarc` → `[OSD] Enabled=false`) mientras `isle` intercepta `org.kde.osdService` incluso al 0 % y 100 %.
+   - OBS en reposo no muestra micro ni pulso; al iniciar grabación se activa la cápsula *Recording* con pulso rojo, estado de micro, cronómetro, Pausa y Stop.
+   - **Arquitectura v2 (Opción A):** Un solo binario Rust (`isle`) con **Control Center dentro de la pill central** y una **segunda mini-pill lateral opcional** para Actividades y Escritorios Virtuales de KDE (momento en el que se retirará el panel superior de Plasma).
+   - **Multimedia / Letras:** Se mantienen en **Punchi Dock** por ahora.
 
 ---
 
-## Fases de desarrollo
+## Fases completadas (Fases 0–6) ✅
 
-### Fase 0 — Scaffolding y Tema Universal ✅
-- Cargo workspace (`crates/isle-core`, `crates/isle-integrations`, `crates/isle-app`).
-- Configuración `~/.config/isle/config.toml` con hot-reload seguro (`notify` filtrado solo a escrituras + debounce) y resolución de tema universal (Punchi JSON + Plasma Wallpaper Palette + `kdeglobals` + overrides TOML).
-- Máquina de estados (`Idle` ↔ `Compact` ↔ `Transient` ↔ `Expanded`), motor *spring* y logging `tracing`.
-- Unidad `systemd --user` (`packaging/isle.service`), `packaging/install.sh` y `packaging/PKGBUILD`.
+- **Fase 0 — Scaffolding y Tema Universal ✅:** Cargo workspace (`isle-core`, `isle-integrations`, `isle-app`), `config.toml` con hot-reload seguro, motor *spring* y empaquetado (`isle.service`, `install.sh`, `PKGBUILD`).
+- **Fase 1 — MVP Wayland + KWin ✅:** `zwlr_layer_shell_v1` con `ignore_panels = true`, `set_input_region` dinámico, blur KWin `ext_background_effect_manager_v1`, HiDPI fraccional, colapso por `Esc` y clic fuera.
+- **Fase 2 — OSD de Sistema + Fullscreen ✅:** PipeWire volumen/micro, `BecomeMonitor` en `org.kde.osdService` (0 % / 100 %), PowerDevil brillo, UPower batería y auto-ocultado en fullscreen.
+- **Fase 3 — Notificaciones y Portapapeles ✅:** Monitor Mode de `org.freedesktop.Notifications` + *Clipboard Shelf* nativo Wayland (`ext-data-control-v1`: imágenes, archivos, texto, filtro de contraseñas) + semilla Klipper + limpieza segura en 2 clics.
+- **Fase 4 — Productividad y Refactor Visual 1:1 ✅:** Pomodoro con steppers `Work`/`Break`, Recordatorios SQLite inline, Calendario navegable + `.ics`, refactor visual 1:1 `zickrian/isle` y autoarranque `systemd --user`.
+- **Fase 5 — Micrófono Inteligente + Uso de Agy (`Usage`) + Animaciones Suaves ✅:** Detección real de mute de micro (`Facility::Source` + `osdService` + filtro `*.monitor`), pulsos de respiración suave (cargando / micro / grabación), *cross-fade*, copiado rápido de región activa, caché de wallpaper y pestaña **`Usage`** con `agy --print /usage`.
+- **Fase 6 — Grabación de Pantalla Unificada ✅:** Cliente nativo **OBS WebSocket v5** (grabación, pausa, streaming, Replay Buffer y mute interno de micro OBS) + lanzador **`gpu-screen-recorder`** / fallback **`spectacle`** + botón rápido en header y cápsula compacta *Recording* con Pausa/Stop de 1 clic.
 
-### Fase 1 — MVP Visual de la Isla (Wayland + KWin) ✅
-- Ventana `zwlr_layer_shell_v1` con `[position]` configurable (`anchor`, `ignore_panels`, `offset_x`, `offset_y`), `Layer::Overlay`, colapso por `Esc` y clic fuera (`wl_keyboard::leave`).
-- Región de input dinámica (`wl_surface.set_input_region`) con clics pasantes fuera de la píldora.
-- Blur nativo KWin vía `ext_background_effect_manager_v1` con `wl_region` redondeado.
-- Soporte HiDPI / escala fraccional (`wp_fractional_scale_v1` + `wp_viewport`).
-- Renderizado 2D con `tiny-skia`, iconos vectoriales (`icons.rs`) y tipografía `cosmic-text`.
+---
 
-### Fase 2 — OSD de Sistema + Fullscreen ✅
-- OSD de volumen y micrófono activo (PipeWire) + interceptación de `org.kde.osdService` vía `BecomeMonitor` para feedback al 100% y 0%.
-- OSD de brillo (PowerDevil D-Bus) y avisos de energía/batería (UPower).
-- Detección de pantalla completa (`org_kde_plasma_window_management`) para auto-ocultar en juegos y video.
+## Próximas fases (ver detalle completo en [`PLAN_V2.md`](./PLAN_V2.md))
 
-### Fase 3 — Notificaciones y Portapapeles ✅
-- Listener de notificaciones en **Modo Monitor** (`org.freedesktop.Notifications::Notify`) con banner transitorio y halo indicador de no leídas.
-- *Clipboard Shelf* nativo vía Wayland `ext-data-control-v1` (soporta imágenes PNG/JPEG/WEBP, archivos `text/uri-list` y texto, ignorando contraseñas) + semilla inicial desde Klipper + botón Limpiar con confirmación en 2 clics.
-
-### Fase 4 — Productividad y Pulido ✅
-- Temporizador / Pomodoro integrado con anillo circular de progreso y vista compacta en píldora.
-- Tareas rápidas interactivas con entrada inline y persistencia SQLite en `~/.local/share/isle/state.db`.
-- Mini calendario navegable por mes (`‹`, `›`, `Hoy`) con soporte opcional de archivos `.ics` locales en `~/.local/share/isle/*.ics`.
-- Script de instalación local (`packaging/install.sh`) y `packaging/PKGBUILD` para Arch/CachyOS.
-
-### Fase 5 (Futura / Opcional) — Evaluación Multimedia e Historial de Notificaciones
-- Evaluar migración opcional de controles MPRIS2 y letras sincronizadas (LRCLIB) desde Punchi Dock a `isle`.
-- Plan dedicado (si se decide) para un centro/historial interactivo de notificaciones dentro de la pill.
+- **Fase 7 — Notificaciones v2 y Apps Silenciosas:** Historial persistente en SQLite, botón No Molestar (DND), clic para enfocar ventana (`org_kde_plasma_window`) y captura de apps sin notificaciones nativas (`DEMANDS_ATTENTION`, `StatusNotifierWatcher` y CLI `isle notify`).
+- **Fase 8 — Panel de Control + Mini-Pill de Actividades y Escritorios KDE:** Pestaña `Control` en la pill central (Wi-Fi, Bluetooth, DND, Luz Nocturna, Perfil de Energía, Mic, Grabación) + segunda superficie `layer-shell` lateral para Actividades nativas (`org.kde.ActivityManager`) y Escritorios Virtuales, permitiendo retirar el panel de barra de tareas de Plasma.
+- **Pulido final de animaciones:** Ajustes finos de curvas, velocidades de pulso y micro-transiciones.

@@ -1,64 +1,65 @@
-# Integraciones con KDE Plasma 6 y Linux (Rust)
+# Integraciones con KDE Plasma 6.8 y Linux (Rust)
 
-Detalle técnico de cómo cada módulo se conecta al escritorio **KDE Plasma 6.8 (Wayland)** desde Rust sin dependencias externas innecesarias.
-
----
-
-## 1. Reproductor Multimedia y Letras (MPRIS2 + LRCLIB)
-
-- **Protocolo:** D-Bus de sesión — interfaz estándar `org.mpris.MediaPlayer2.Player` (crate `zbus`).
-- **Capacidades:**
-  - Descubrimiento automático de reproductores activos (`Spotify`, navegadores, `mpv`, `Elisa`, `Strawberry`, etc.) escuchando `NameOwnerChanged`.
-  - Lectura de metadatos (`xesam:title`, `xesam:artist`, `xesam:album`, `mpris:artUrl`, `mpris:length`), estado (`Playing`/`Paused`) y posición.
-  - Controles: `PlayPause`, `Next`, `Previous`, `Seek` / `SetPosition`.
-- **Letras sincronizadas (opcional):**
-  - Consulta asíncrona a API pública como **LRCLIB** (archivos `.lrc` con timestamps), con caché local en `~/.cache/isle/lyrics/` para evitar peticiones repetidas.
-  - Sincronización mediante reloj monotónico local corregido con `Position` y señal `Seeked` de MPRIS2.
+Resumen técnico actualizado de cómo **`isle-plasma`** se integra con **KDE Plasma 6.8 (KWin Wayland)** desde Rust puro.
 
 ---
 
-## 2. Notificaciones (`org.freedesktop.Notifications`)
+## 1. Protocolos Wayland activos en KWin 6.8
 
-> **Punto importante en KDE Plasma:** `plasmashell` reclama por defecto el nombre de bus `org.freedesktop.Notifications`. Dos procesos no pueden poseer ese nombre simultáneamente.
-
-Existen dos estrategias limpias (a decidir antes de implementar el módulo):
-
-| Estrategia | Cómo funciona | Ventaja | Inconveniente |
-| :--- | :--- | :--- | :--- |
-| **A. Modo Monitor (No invasivo)** | Escuchar tráfico D-Bus con `org.freedesktop.DBus.Monitoring.BecomeMonitor` filtrando `interface='org.freedesktop.Notifications',member='Notify'`. | No rompe el historial ni la bandeja nativa de Plasma; funciona junto con KDE. | Si no se silencian los popups de Plasma, aparecen duplicados (isla + popup KDE). |
-| **B. Modo Reemplazo (Control total)** | Desactivar el servicio de notificaciones de Plasma y registrar `org.freedesktop.Notifications` desde la isla. | Acciones interactivas reales (botones, responder, cerrar), cero duplicados. | La isla asume toda la responsabilidad de mostrar/guardar notificaciones. |
+- **`zwlr_layer_shell_v1` (v5):** Superficie flotante en `Layer::Overlay` con `exclusive_zone = -1` (`ignore_panels = true`) y `wl_surface.set_input_region` dinámico.
+- **`ext_background_effect_manager_v1` (v1):** Blur nativo moderno de KWin 6.8 sincronizado con la geometría redondeada de la píldora.
+- **`wp_fractional_scale_v1` + `wp_viewport`:** Escalado HiDPI fraccional nítido sin borrosidad.
+- **`org_kde_plasma_window_management` (v21):** Auto-ocultado en pantalla completa (`PLASMA_STATE_FULLSCREEN`). En Fase 7 añadirá captura de `DEMANDS_ATTENTION` y *click-to-focus* (`set_state(ACTIVE)`).
+- **`ext_data_control_manager_v1` (v1):** Portapapeles Wayland nativo para imágenes (`image/png`, `jpeg`, `webp`), archivos (`text/uri-list`) y texto, filtrando `x-kde-passwordManagerHint`.
 
 ---
 
-## 3. Portapapeles (*Clipboard Shelf*)
+## 2. OSD del Sistema (PipeWire, PowerDevil, UPower y `osdService`)
 
-Dos vías compatibles con KWin Wayland:
-1. **Wayland nativo (Recomendado):** Protocolo `ext-data-control-v1` (o `zwlr_data_control_v1`, ambos soportados por compositores modernos / KWin) desde Rust para capturar texto e imágenes sin depender de Plasma.
-2. **D-Bus de Klipper (Alternativa KDE):** Consultar/manipular el historial existente de KDE vía `org.kde.klipper` (`/klipper`, `getClipboardHistoryItem`, `setClipboardContents`). Ventaja: sincronizado automáticamente con el portapapeles de Plasma.
-
----
-
-## 4. OSD de Sistema (Volumen, Micrófono, Brillo, Batería)
-
-- **Audio / Micrófono:** Integración con **PipeWire** (`pipewire-rs` o listener de nodos por defecto) para mostrar cambios de volumen, estado *mute* e indicador activo cuando una app usa el micrófono.
-- **Brillo:** D-Bus de **PowerDevil** (`org.kde.Solid.PowerManagement` / `org.kde.ScreenBrightness`) para leer y ajustar brillo en laptops y monitores DDC/CI soportados por Plasma 6.
-- **Batería / Energía:** D-Bus de **UPower** (`org.freedesktop.UPower`) para avisos de conexión de cargador o batería baja.
+- **Audio y Micrófono (`libpulse-binding` sobre PipeWire):**
+  - Escucha `Facility::Sink` (volumen y silencio), `Facility::Source` (silencio real del micrófono por defecto) y `Facility::SourceOutput` (apps capturando voz).
+  - Filtra fuentes `*.monitor` (audio de escritorio / visualizadores) y *level meters*.
+  - Suprime OBS en reposo para que el indicador `OBS + micro + pulso rojo` solo aparezca al grabar activamente.
+- **Feedback garantizado al 0 % y 100 % (`org.kde.osdService`):**
+  - Conexión D-Bus en modo **`BecomeMonitor`** interceptando `volumeChanged`, `brightnessChanged`, `screenBrightnessChanged` (`issi(iiii)` en Plasma 6.8), `microphoneVolumeChanged` y `microphoneMuteChanged`.
+  - Permite ocultar el OSD visual duplicado de Plasma (`kwriteconfig6 --file plasmarc --group OSD --key Enabled false`) sin perder los eventos en `isle`.
+- **Brillo y Batería:**
+  - Brillo vía `org.kde.ScreenBrightness` (PowerDevil) y energía vía `org.freedesktop.UPower` (`DisplayDevice`), con alerta *Peek* de carga y orbe verde respirando en reposo mientras está enchufado.
 
 ---
 
-## 5. Integración con KWin (Blur y Pantalla Completa)
+## 3. Notificaciones (`org.freedesktop.Notifications`)
 
-- **Blur (*Liquid Glass*):**
-  - Solicitar desenfoque al compositor KWin vía `ext_background_effect_manager_v1` (preferido en Wayland actual) con fallback a `org_kde_kwin_blur_manager` (`wayland-protocols-plasma`).
-- **Comportamiento en pantalla completa (juegos / video):**
-  - Detectar si la ventana activa está en fullscreen (vía protocolo de gestión de ventanas de Plasma `org_kde_plasma_window_management` o regla configurable) para ocultar la isla automáticamente o pasarla a modo ultra-discreto y no estorbar en juegos/videos.
+- **Implementado (Modo Monitor):** `BecomeMonitor` sobre `org.freedesktop.Notifications::Notify`, conviviendo sin conflictos con Plasma.
+- **Planificado en Fase 7:**
+  - Historial persistente en SQLite (`~/.local/share/isle/state.db`), botón DND propio y clic para enfocar ventana.
+  - Captura de apps silenciosas vía `DEMANDS_ATTENTION` (KWin), `org.kde.StatusNotifierWatcher` y subcomando CLI `isle notify` sobre `$XDG_RUNTIME_DIR/isle.sock`.
 
 ---
 
-## 6. Módulos de Productividad (Core puro)
+## 4. Grabación de Pantalla (OBS WebSocket v5 + `gpu-screen-recorder`)
 
-No requieren integración especial con KDE; viven completamente en `isle-core`:
-- **Pomodoro / Temporizador:** Reloj monotónico, alertas sonoras/visuales y vista compacta en la píldora.
-- **Tareas rápidas:** Lista ligera persistida en SQLite/JSON.
-- **Mini Calendario:** Vista mensual + lectura opcional de archivos `.ics` locales.
-- **Extras futuros (opcionales):** *Screen time* (requiere `org_kde_plasma_window_management` para rastrear app activa) y módulo de asistente IA / comandos rápidos.
+- **OBS Studio (`ws://127.0.0.1:4455`):**
+  - Cliente RFC 6455 + OBS WebSocket v5 implementado en Rust puro (autenticación SHA-256 + Base64).
+  - Suscrito a eventos `Outputs` (grabación, pausa, streaming, Replay Buffer) e `Inputs` (`InputMuteStateChanged` para detectar silencio interno del micro en OBS).
+- **`gpu-screen-recorder` (CachyOS `cachyos-extra-v3/gpu-screen-recorder`):**
+  - Lanzador directo sobre el portal Wayland (`-w portal`) con cierre limpio por `SIGINT` y Replay Buffer por `SIGUSR1`.
+  - Fallback automático a `spectacle` si `gpu-screen-recorder` no está instalado.
+
+---
+
+## 5. Uso de Antigravity (`agy`)
+
+- Ejecuta el comando oficial `agy --print /usage --output-format json --log-file /dev/null` (0 tokens consumidos), detectando `~/.local/bin/agy` incluso desde `systemd --user`.
+- Caché en `~/.cache/isle/agy-usage.json` con refresco bajo demanda (mínimo cada 30 min + botón manual).
+
+---
+
+## 6. Integraciones Planificadas (Fase 8)
+
+- **Panel de Control en la pill central:**
+  - Wi-Fi (`org.freedesktop.NetworkManager`), Bluetooth (`org.bluez`), Luz Nocturna (`org.kde.KWin.NightLight`), Perfil de Energía (`org.freedesktop.UPower.PowerProfiles`), DND, Mic Mute y Grabación.
+- **Mini-Pill Lateral de Espacios de Trabajo:**
+  - Actividades nativas de KDE vía `org.kde.ActivityManager` (`/ActivityManager/Activities`).
+  - Escritorios Virtuales vía `org_kde_plasma_virtual_desktop_management` / `org.kde.KWin /VirtualDesktopManager`.
+- **Multimedia (MPRIS2 + LRCLIB):** Se mantiene de momento en **Punchi Dock**.
