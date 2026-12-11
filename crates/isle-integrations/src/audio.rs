@@ -286,14 +286,18 @@ fn query_server_and_devices(
                         let muted = info.mute;
 
                         let mut st = state_vol.borrow_mut();
-                        let show_osd = st.initialized_volume && st.last_volume != Some((pct, muted));
+                        let show_osd =
+                            st.initialized_volume && st.last_volume != Some((pct, muted));
                         let changed = st.last_volume != Some((pct, muted));
                         st.initialized_volume = true;
                         st.last_volume = Some((pct, muted));
                         drop(st);
 
                         if changed {
-                            debug!(percent = pct, muted, show_osd, "pipewire sink volume update");
+                            debug!(
+                                percent = pct,
+                                muted, show_osd, "pipewire sink volume update"
+                            );
                             event_sink(SystemEvent::Volume {
                                 percent: pct,
                                 muted,
@@ -317,10 +321,12 @@ fn query_server_and_devices(
             intro_sources.get_source_info_list(move |res| match res {
                 ListResult::Item(info) => {
                     let name = info.name.as_deref().unwrap_or_default();
-                    let is_monitor =
-                        info.monitor_of_sink.is_some() || name.ends_with(".monitor");
+                    let is_monitor = info.monitor_of_sink.is_some() || name.ends_with(".monitor");
                     if is_monitor {
-                        state_src.borrow_mut().pending_monitor_sources.insert(info.index);
+                        state_src
+                            .borrow_mut()
+                            .pending_monitor_sources
+                            .insert(info.index);
                     }
                     if name == default_src && !is_monitor {
                         let muted = info.mute || info.volume.avg().0 == 0;
@@ -333,8 +339,8 @@ fn query_server_and_devices(
                     if let Some(src_muted) = *default_found_cb.borrow() {
                         st.source_muted = src_muted;
                     }
-                    let effective_muted = st.source_muted
-                        || (st.last_mic_app.is_some() && st.all_streams_muted);
+                    let effective_muted =
+                        st.source_muted || (st.last_mic_app.is_some() && st.all_streams_muted);
                     let show_osd = st.initialized_mic_mute
                         && st.last_effective_mic_muted != Some(effective_muted);
                     let changed = st.last_effective_mic_muted != Some(effective_muted);
@@ -345,8 +351,7 @@ fn query_server_and_devices(
                     if changed {
                         debug!(
                             muted = effective_muted,
-                            show_osd,
-                            "pipewire microphone mute update"
+                            show_osd, "pipewire microphone mute update"
                         );
                         event_sink(SystemEvent::MicMute {
                             muted: effective_muted,
@@ -501,16 +506,16 @@ fn apply_audio_command(
             let event_sink = sink.clone();
             intro.get_sink_info_by_name(&sink_name, move |res| {
                 if let ListResult::Item(info) = res {
-                    let current_pct =
-                        ((info.volume.avg().0 as f64 / Volume::NORMAL.0 as f64) * 100.0).round()
-                            as i32;
+                    let current_pct = ((info.volume.avg().0 as f64 / Volume::NORMAL.0 as f64)
+                        * 100.0)
+                        .round() as i32;
                     let target_pct = (current_pct + delta).clamp(0, 100) as u8;
                     let unmute = info.mute && delta > 0;
                     let muted = if unmute { false } else { info.mute };
 
                     if target_pct as i32 != current_pct || unmute {
-                        let raw = ((target_pct as f64 / 100.0) * Volume::NORMAL.0 as f64).round()
-                            as u32;
+                        let raw =
+                            ((target_pct as f64 / 100.0) * Volume::NORMAL.0 as f64).round() as u32;
                         let mut vols = ChannelVolumes::default();
                         vols.set(info.volume.len(), Volume(raw));
                         intro_set.set_sink_volume_by_name(&sink_name_clone, &vols, None);

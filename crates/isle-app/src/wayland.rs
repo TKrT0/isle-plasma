@@ -213,8 +213,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         LayerKind::Top => Layer::Top,
     };
 
-    let layer =
-        layer_shell.create_layer_surface(&qh, surface, target_layer, Some("isle"), None);
+    let layer = layer_shell.create_layer_surface(&qh, surface, target_layer, Some("isle"), None);
     apply_layer_position(&layer, &config.position, config.general.exclusive_zone);
     // Start with None so KWin never steals focus on startup/autostart; after the first configure
     // we switch to OnDemand so clicking the pill immediately grants focus (Esc + click-outside collapse).
@@ -333,11 +332,11 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     // Native Wayland captured clipboard payloads (images, files, text).
     loop_handle
         .insert_source(clip_rx, move |event, _, app| {
-            if let ChannelEvent::Msg(captured) = event {
-                if app.clip_store.push_captured(captured) {
-                    let entries = app.clip_store.ui_entries();
-                    app.apply_command(IslandCommand::UpdateClipboard(entries), &qh_clip);
-                }
+            if let ChannelEvent::Msg(captured) = event
+                && app.clip_store.push_captured(captured)
+            {
+                let entries = app.clip_store.ui_entries();
+                app.apply_command(IslandCommand::UpdateClipboard(entries), &qh_clip);
             }
         })
         .map_err(|e| format!("failed to insert clipboard capture channel: {e}"))?;
@@ -365,7 +364,11 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-fn apply_layer_position(layer: &LayerSurface, pos: &PositionConfig, configured_exclusive_zone: i32) {
+fn apply_layer_position(
+    layer: &LayerSurface,
+    pos: &PositionConfig,
+    configured_exclusive_zone: i32,
+) {
     let anchor = match pos.anchor {
         PositionAnchor::TopCenter => Anchor::TOP,
         PositionAnchor::TopLeft => Anchor::TOP | Anchor::LEFT,
@@ -385,10 +388,26 @@ fn apply_layer_position(layer: &LayerSurface, pos: &PositionConfig, configured_e
     };
     layer.set_exclusive_zone(zone);
 
-    let top = if pos.anchor.is_bottom() { 0 } else { pos.offset_y };
-    let bottom = if pos.anchor.is_bottom() { pos.offset_y } else { 0 };
-    let left = if pos.anchor.is_left() { pos.offset_x } else { 0 };
-    let right = if pos.anchor.is_right() { -pos.offset_x } else { 0 };
+    let top = if pos.anchor.is_bottom() {
+        0
+    } else {
+        pos.offset_y
+    };
+    let bottom = if pos.anchor.is_bottom() {
+        pos.offset_y
+    } else {
+        0
+    };
+    let left = if pos.anchor.is_left() {
+        pos.offset_x
+    } else {
+        0
+    };
+    let right = if pos.anchor.is_right() {
+        -pos.offset_x
+    } else {
+        0
+    };
     layer.set_margin(top, right, bottom, left);
 }
 
@@ -447,7 +466,11 @@ impl IsleApp {
             return;
         }
         info!("reloading isle config & theme");
-        apply_layer_position(&self.layer, &new_cfg.position, new_cfg.general.exclusive_zone);
+        apply_layer_position(
+            &self.layer,
+            &new_cfg.position,
+            new_cfg.general.exclusive_zone,
+        );
         if new_cfg.recorder != self.state.config.recorder {
             self.recorder.update_config(new_cfg.recorder.clone());
         }
@@ -455,11 +478,12 @@ impl IsleApp {
         if new_cfg.modules.usage && self.agy_usage.is_none() {
             self.agy_usage = Some(spawn_agy_usage_monitor(self.event_sink.clone()));
         }
-        if new_cfg.modules.tasks && self.task_store.is_none() {
-            if let Some(store) = TaskStore::open_default() {
-                self.state.tasks = store.list();
-                self.task_store = Some(store);
-            }
+        if new_cfg.modules.tasks
+            && self.task_store.is_none()
+            && let Some(store) = TaskStore::open_default()
+        {
+            self.state.tasks = store.list();
+            self.task_store = Some(store);
         }
         if new_cfg.modules.calendar && self.state.calendar_event_days.is_empty() {
             self.state.calendar_event_days = load_local_ics_event_days();
@@ -609,7 +633,7 @@ impl IsleApp {
             }
             if !self.state.pending_task_mutations.is_empty() {
                 let mutations: Vec<TaskMutation> =
-                    self.state.pending_task_mutations.drain(..).collect();
+                    std::mem::take(&mut self.state.pending_task_mutations);
                 if let Some(store) = &self.task_store {
                     for m in mutations {
                         let res = match m {
@@ -708,19 +732,19 @@ impl IsleApp {
             autohide_strip,
             self.state.config.position.anchor.is_bottom(),
         );
-        if self.last_input_rect != Some(input_rect) {
-            if let Ok(region) = Region::new(&self.compositor_state) {
-                if input_rect.width > 0 && input_rect.height > 0 {
-                    region.add(
-                        input_rect.x,
-                        input_rect.y,
-                        input_rect.width,
-                        input_rect.height,
-                    );
-                }
-                wl_surface.set_input_region(Some(region.wl_region()));
-                self.last_input_rect = Some(input_rect);
+        if self.last_input_rect != Some(input_rect)
+            && let Ok(region) = Region::new(&self.compositor_state)
+        {
+            if input_rect.width > 0 && input_rect.height > 0 {
+                region.add(
+                    input_rect.x,
+                    input_rect.y,
+                    input_rect.width,
+                    input_rect.height,
+                );
             }
+            wl_surface.set_input_region(Some(region.wl_region()));
+            self.last_input_rect = Some(input_rect);
         }
 
         // 2. Native KWin blur region via ext_background_effect_v1.
@@ -812,7 +836,9 @@ impl IsleApp {
             }
         };
 
-        let (pill, damage) = self.renderer.render(&mut self.state, canvas, buf_w, buf_h, scale);
+        let (pill, damage) = self
+            .renderer
+            .render(&mut self.state, canvas, buf_w, buf_h, scale);
         self.update_regions(pill);
 
         let wl_surface = self.layer.wl_surface();
@@ -947,15 +973,17 @@ impl SeatHandler for IsleApp {
         capability: Capability,
     ) {
         self.ensure_data_control_device(&seat, qh);
-        if capability == Capability::Pointer && self.pointer.is_none() {
-            if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) {
-                self.pointer = Some(pointer);
-            }
+        if capability == Capability::Pointer
+            && self.pointer.is_none()
+            && let Ok(pointer) = self.seat_state.get_pointer(qh, &seat)
+        {
+            self.pointer = Some(pointer);
         }
-        if capability == Capability::Keyboard && self.keyboard.is_none() {
-            if let Ok(keyboard) = self.seat_state.get_keyboard(qh, &seat, None) {
-                self.keyboard = Some(keyboard);
-            }
+        if capability == Capability::Keyboard
+            && self.keyboard.is_none()
+            && let Ok(keyboard) = self.seat_state.get_keyboard(qh, &seat, None)
+        {
+            self.keyboard = Some(keyboard);
         }
     }
 
@@ -1136,7 +1164,9 @@ impl Dispatch<ExtBackgroundEffectManagerV1, ()> for IsleApp {
     ) {
         if let ext_background_effect_manager_v1::Event::Capabilities { flags } = event {
             let capable = match flags {
-                WEnum::Value(cap) => cap.contains(ext_background_effect_manager_v1::Capability::Blur),
+                WEnum::Value(cap) => {
+                    cap.contains(ext_background_effect_manager_v1::Capability::Blur)
+                }
                 WEnum::Unknown(raw) => (raw & 1) != 0,
             };
             debug!("ext_background_effect_manager_v1 blur capability = {capable}");
@@ -1231,13 +1261,17 @@ impl Dispatch<OrgKdePlasmaWindowManagement, ()> for IsleApp {
                 let key = state.next_window_key;
                 state.next_window_key = state.next_window_key.wrapping_add(1);
                 let win = proxy.get_window_by_uuid(uuid, qh, key);
-                state.tracked_windows.insert(key, (win, TrackedWindow::default()));
+                state
+                    .tracked_windows
+                    .insert(key, (win, TrackedWindow::default()));
             }
             org_kde_plasma_window_management::Event::Window { id } => {
                 let key = state.next_window_key;
                 state.next_window_key = state.next_window_key.wrapping_add(1);
                 let win = proxy.get_window(id, qh, key);
-                state.tracked_windows.insert(key, (win, TrackedWindow::default()));
+                state
+                    .tracked_windows
+                    .insert(key, (win, TrackedWindow::default()));
             }
             _ => {}
         }
@@ -1298,23 +1332,19 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for IsleApp {
             ext_data_control_device_v1::Event::DataOffer { id } => {
                 state.clip_store.register_offer(&id);
             }
-            ext_data_control_device_v1::Event::Selection { id } => {
-                if let Some(offer) = id {
-                    let tx = state.clip_tx.clone();
-                    state
-                        .clip_store
-                        .begin_capture(offer, &state.pipe_io, move |clip| {
-                            let _ = tx.send(clip);
-                        });
-                    // Flush receive() request immediately so the source app starts writing to our pipe.
-                    let _ = conn.flush();
-                }
+            ext_data_control_device_v1::Event::Selection { id: Some(offer) } => {
+                let tx = state.clip_tx.clone();
+                state
+                    .clip_store
+                    .begin_capture(offer, &state.pipe_io, move |clip| {
+                        let _ = tx.send(clip);
+                    });
+                // Flush receive() request immediately so the source app starts writing to our pipe.
+                let _ = conn.flush();
             }
-            ext_data_control_device_v1::Event::PrimarySelection { id } => {
-                if let Some(offer) = id {
-                    let _ = state.clip_store.take_offer_mimes(&offer);
-                    offer.destroy();
-                }
+            ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
+                let _ = state.clip_store.take_offer_mimes(&offer);
+                offer.destroy();
             }
             ext_data_control_device_v1::Event::Finished => {
                 state.data_control_dev = None;

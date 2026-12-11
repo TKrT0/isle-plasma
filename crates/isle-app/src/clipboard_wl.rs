@@ -5,8 +5,8 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
-use wayland_client::backend::ObjectId;
 use wayland_client::Proxy;
+use wayland_client::backend::ObjectId;
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::ExtDataControlOfferV1;
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
 
@@ -274,7 +274,11 @@ impl WaylandClipboardStore {
 fn pick_best_mime(mimes: &[String]) -> Option<(ClipboardKind, String, usize)> {
     // 1. Files copied from Dolphin / file managers
     if mimes.iter().any(|m| m == "text/uri-list") {
-        return Some((ClipboardKind::Files, "text/uri-list".to_string(), MAX_TEXT_BYTES));
+        return Some((
+            ClipboardKind::Files,
+            "text/uri-list".to_string(),
+            MAX_TEXT_BYTES,
+        ));
     }
 
     // 2. Images (Spectacle screenshots, browser Copy Image, GIMP, etc.)
@@ -318,12 +322,11 @@ fn build_captured_clip(kind: ClipboardKind, mime: &str, raw: Vec<u8>) -> Option<
                 return None;
             }
             let preview = if uris.len() == 1 {
-                let name = uris[0]
+                uris[0]
                     .rsplit('/')
                     .next()
                     .unwrap_or(uris[0])
-                    .replace("%20", " ");
-                name
+                    .replace("%20", " ")
             } else {
                 format!("{} archivos", uris.len())
             };
@@ -343,7 +346,10 @@ fn build_captured_clip(kind: ClipboardKind, mime: &str, raw: Vec<u8>) -> Option<
                 payloads: vec![
                     ("text/uri-list".to_string(), uri_bytes),
                     ("x-special/gnome-copied-files".to_string(), gnome_payload),
-                    ("text/plain;charset=utf-8".to_string(), Arc::clone(&plain_bytes)),
+                    (
+                        "text/plain;charset=utf-8".to_string(),
+                        Arc::clone(&plain_bytes),
+                    ),
                     ("text/plain".to_string(), plain_bytes),
                 ],
             })
@@ -432,7 +438,10 @@ mod tests {
         fake_png[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         fake_png[16..20].copy_from_slice(&1920u32.to_be_bytes());
         fake_png[20..24].copy_from_slice(&1080u32.to_be_bytes());
-        assert_eq!(format_image_preview("image/png", &fake_png), "Imagen PNG · 1920×1080");
+        assert_eq!(
+            format_image_preview("image/png", &fake_png),
+            "Imagen PNG · 1920×1080"
+        );
     }
 
     #[test]

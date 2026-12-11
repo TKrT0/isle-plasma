@@ -120,22 +120,20 @@ async fn handle_klipper_cmd(
     refresh_after_select: bool,
 ) {
     match cmd {
-        ClipboardCommand::SelectItem(idx) => {
-            match proxy.get_clipboard_history_item(idx).await {
-                Ok(full_text) if !full_text.is_empty() => {
-                    if let Err(err) = proxy.set_clipboard_contents(&full_text).await {
-                        warn!("failed to set clipboard contents: {err}");
-                    } else {
-                        debug!(index = idx, "copied Klipper history item to clipboard");
-                        if refresh_after_select {
-                            refresh_history(proxy, sink).await;
-                        }
+        ClipboardCommand::SelectItem(idx) => match proxy.get_clipboard_history_item(idx).await {
+            Ok(full_text) if !full_text.is_empty() => {
+                if let Err(err) = proxy.set_clipboard_contents(&full_text).await {
+                    warn!("failed to set clipboard contents: {err}");
+                } else {
+                    debug!(index = idx, "copied Klipper history item to clipboard");
+                    if refresh_after_select {
+                        refresh_history(proxy, sink).await;
                     }
                 }
-                Ok(_) => {}
-                Err(err) => warn!("failed to read Klipper item {idx}: {err}"),
             }
-        }
+            Ok(_) => {}
+            Err(err) => warn!("failed to read Klipper item {idx}: {err}"),
+        },
         ClipboardCommand::ClearHistory => {
             if let Err(err) = proxy.clear_clipboard_history().await {
                 warn!("failed to clear Klipper history: {err}");

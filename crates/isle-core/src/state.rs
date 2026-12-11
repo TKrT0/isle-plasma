@@ -141,12 +141,29 @@ pub struct RecordingStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransientEvent {
-    Volume { percent: u8, muted: bool },
-    Brightness { percent: u8 },
-    MicMute { muted: bool },
-    Battery { percent: u8, state: BatteryChargeState },
-    Notification { app: String, summary: String, body: String },
-    Info { title: String, subtitle: String },
+    Volume {
+        percent: u8,
+        muted: bool,
+    },
+    Brightness {
+        percent: u8,
+    },
+    MicMute {
+        muted: bool,
+    },
+    Battery {
+        percent: u8,
+        state: BatteryChargeState,
+    },
+    Notification {
+        app: String,
+        summary: String,
+        body: String,
+    },
+    Info {
+        title: String,
+        subtitle: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -246,16 +263,33 @@ pub enum IslandCommand {
     PomodoroToggle,
     PomodoroReset,
     TriggerTransient(TransientEvent, Duration),
-    UpdateVolume { percent: u8, muted: bool, show_osd: bool },
-    UpdateBrightness { percent: u8, show_osd: bool },
-    UpdateBattery { status: BatteryStatus, show_osd: bool },
-    PushNotification { app: String, summary: String, body: String },
+    UpdateVolume {
+        percent: u8,
+        muted: bool,
+        show_osd: bool,
+    },
+    UpdateBrightness {
+        percent: u8,
+        show_osd: bool,
+    },
+    UpdateBattery {
+        status: BatteryStatus,
+        show_osd: bool,
+    },
+    PushNotification {
+        app: String,
+        summary: String,
+        body: String,
+    },
     UpdateClipboard(Vec<ClipboardEntry>),
     SetTasks(Vec<TaskItem>),
     CalendarStepMonth(i32),
     CalendarResetToday,
     SetMicActive(Option<String>),
-    UpdateMicMute { muted: bool, show_osd: bool },
+    UpdateMicMute {
+        muted: bool,
+        show_osd: bool,
+    },
     SetRecording(Option<RecordingStatus>),
     UpdateRecorderInfo {
         recording: Option<RecordingStatus>,
@@ -459,13 +493,16 @@ impl IslandState {
     /// still breathing (recording, hovered, recently started) or easing to rest.
     /// A settled orb is drawn still, so an idle pill does not wake up 20 times a second.
     pub fn has_ambient_pulse(&self) -> bool {
-        self.ambient_cause()
-            && (self.pulse_wants_motion() || self.pulse_amp > 0.0)
+        self.ambient_cause() && (self.pulse_wants_motion() || self.pulse_amp > 0.0)
     }
 
     /// Breathing amplitude for the renderer: 0 draws the orb still, 1 fully breathing.
     pub fn pulse_amp(&self) -> f32 {
-        if self.theme.reduced_motion { 0.0 } else { self.pulse_amp }
+        if self.theme.reduced_motion {
+            0.0
+        } else {
+            self.pulse_amp
+        }
     }
 
     fn pulse_wants_motion(&self) -> bool {
@@ -771,10 +808,7 @@ impl IslandState {
                     && self.active_tab == ExpandedTab::Tasks
                     && self.task_input_focused
                 {
-                    let filtered: String = text
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect();
+                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !filtered.is_empty() && self.task_input.chars().count() < 60 {
                         self.task_input.push_str(&filtered);
                         return true;
@@ -954,7 +988,8 @@ impl IslandState {
                 self.mode == IslandMode::Expanded && self.active_tab == ExpandedTab::Tasks
             }
             IslandCommand::CalendarStepMonth(delta) => {
-                let total_months = self.calendar_year * 12 + (self.calendar_month as i32 - 1) + delta;
+                let total_months =
+                    self.calendar_year * 12 + (self.calendar_month as i32 - 1) + delta;
                 self.calendar_year = total_months.div_euclid(12);
                 self.calendar_month = (total_months.rem_euclid(12) + 1) as u32;
                 self.calendar_selected_day = None;
@@ -1029,7 +1064,8 @@ impl IslandState {
                 {
                     self.usage_pool_index = 0;
                 }
-                changed && (self.mode == IslandMode::Expanded && self.active_tab == ExpandedTab::Usage)
+                changed
+                    && (self.mode == IslandMode::Expanded && self.active_tab == ExpandedTab::Usage)
             }
             IslandCommand::SetFullscreen(hidden) => {
                 if self.fullscreen_hidden != hidden {
@@ -1139,7 +1175,8 @@ impl IslandState {
             }
             HitAction::ClearCompletedTasks => {
                 self.task_input_focused = false;
-                self.pending_task_mutations.push(TaskMutation::ClearCompleted);
+                self.pending_task_mutations
+                    .push(TaskMutation::ClearCompleted);
                 true
             }
             HitAction::CalendarPrevMonth => self.apply(IslandCommand::CalendarStepMonth(-1), now),
@@ -1186,7 +1223,9 @@ impl IslandState {
         }
 
         // 3. 1 Hz Pomodoro countdown
-        if self.pomodoro.running && now.duration_since(self.last_second_tick) >= Duration::from_secs(1) {
+        if self.pomodoro.running
+            && now.duration_since(self.last_second_tick) >= Duration::from_secs(1)
+        {
             self.last_second_tick = now;
             if self.pomodoro.remaining_secs > 0 {
                 self.pomodoro.remaining_secs -= 1;
@@ -1316,7 +1355,10 @@ mod tests {
             state: BatteryChargeState::Charging,
         });
         st.tick(0.05, t0);
-        assert!(st.has_ambient_pulse(), "a new charging cause should breathe");
+        assert!(
+            st.has_ambient_pulse(),
+            "a new charging cause should breathe"
+        );
 
         // Past the settle window and the fade-out, the orb rests and stops waking.
         let mut t = t0;
@@ -1324,7 +1366,10 @@ mod tests {
             t += Duration::from_millis(50);
             st.tick(0.05, t);
         }
-        assert!(!st.has_ambient_pulse(), "settled orb must not keep redrawing");
+        assert!(
+            !st.has_ambient_pulse(),
+            "settled orb must not keep redrawing"
+        );
         assert_eq!(st.pulse_amp(), 0.0);
         assert!(st.next_maintenance_delay(t) > Duration::from_millis(50));
 

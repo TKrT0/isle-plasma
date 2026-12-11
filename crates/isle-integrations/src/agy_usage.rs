@@ -162,7 +162,10 @@ fn run_loop(sink: EventSink, rx: Receiver<bool>) {
                 };
                 last_failed = false;
                 save_cache(&current);
-                debug!(pools = current.pools.len(), "updated Antigravity usage pools");
+                debug!(
+                    pools = current.pools.len(),
+                    "updated Antigravity usage pools"
+                );
                 sink(SystemEvent::AgyUsageUpdated(current.clone()));
             }
             Err(err_msg) => {
@@ -246,8 +249,8 @@ fn fetch_agy_usage(agy_bin: &PathBuf) -> Result<Vec<UsagePool>, String> {
 
 /// Parses `agy --print /usage --output-format json` into clean UI pools matching `zickrian/isle`.
 pub fn parse_agy_usage_json(raw: &str) -> Result<Vec<UsagePool>, String> {
-    let val: Value =
-        serde_json::from_str(raw.trim()).map_err(|_| "Respuesta JSON inválida de agy".to_string())?;
+    let val: Value = serde_json::from_str(raw.trim())
+        .map_err(|_| "Respuesta JSON inválida de agy".to_string())?;
     let groups = val["command"]["data"]["groups"]
         .as_array()
         .ok_or_else(|| "Antigravity no devolvió límites de cuota".to_string())?;

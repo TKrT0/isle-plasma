@@ -76,13 +76,8 @@ pub struct AsyncPipeIo {
 }
 
 impl AsyncPipeIo {
-    pub fn read_pipe_bounded<F>(
-        &self,
-        fd: OwnedFd,
-        max_bytes: usize,
-        timeout: Duration,
-        on_done: F,
-    ) where
+    pub fn read_pipe_bounded<F>(&self, fd: OwnedFd, max_bytes: usize, timeout: Duration, on_done: F)
+    where
         F: FnOnce(Option<Vec<u8>>) + Send + 'static,
     {
         let Some(handle) = &self.handle else {
@@ -301,7 +296,10 @@ async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifica
                     .or_else(|_| body.deserialize::<i32>());
                 if let Ok(raw_pct) = parsed {
                     let muted = raw_pct <= 0;
-                    debug!(raw_pct, muted, "osdService.microphoneVolumeChanged intercepted");
+                    debug!(
+                        raw_pct,
+                        muted, "osdService.microphoneVolumeChanged intercepted"
+                    );
                     sink(SystemEvent::MicMute {
                         muted,
                         show_osd: true,
@@ -332,10 +330,16 @@ async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifica
                 let parsed = body
                     .deserialize::<(i32, String, String, i32, (i32, i32, i32, i32))>()
                     .map(|(p, _, _, _, _)| p)
-                    .or_else(|_| body.deserialize::<(i32, String, String)>().map(|(p, _, _)| p));
+                    .or_else(|_| {
+                        body.deserialize::<(i32, String, String)>()
+                            .map(|(p, _, _)| p)
+                    });
                 if let Ok(raw_pct) = parsed {
                     let pct = raw_pct.clamp(0, 100) as u8;
-                    debug!(percent = pct, "osdService.screenBrightnessChanged intercepted");
+                    debug!(
+                        percent = pct,
+                        "osdService.screenBrightnessChanged intercepted"
+                    );
                     sink(SystemEvent::Brightness {
                         percent: pct,
                         show_osd: true,
@@ -354,8 +358,16 @@ async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifica
                     HashMap<String, OwnedValue>,
                     i32,
                 );
-                if let Ok((app_name, _replaces, _icon, summary, body_raw, _actions, _hints, _timeout)) =
-                    body.deserialize::<NotifyArgs>()
+                if let Ok((
+                    app_name,
+                    _replaces,
+                    _icon,
+                    summary,
+                    body_raw,
+                    _actions,
+                    _hints,
+                    _timeout,
+                )) = body.deserialize::<NotifyArgs>()
                 {
                     let app = if app_name.trim().is_empty() {
                         "Sistema".to_string()
@@ -486,7 +498,9 @@ fn ratio_percent(cur: i32, max: i32) -> u8 {
     if max <= 0 {
         return 0;
     }
-    ((cur as f64 / max as f64) * 100.0).round().clamp(0.0, 100.0) as u8
+    ((cur as f64 / max as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8
 }
 
 fn map_upower_state(raw: u32) -> BatteryChargeState {

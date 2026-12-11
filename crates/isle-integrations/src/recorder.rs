@@ -169,16 +169,22 @@ pub(crate) async fn run_recorder_loop(
     loop {
         // Attempt passive OBS WebSocket connection with exponential backoff (3s -> 6s -> 12s -> 20s)
         // when OBS is closed, so idle wakeups stay near zero while still reconnecting quickly.
-        let want_obs = cfg.enabled
-            && matches!(cfg.backend, RecorderBackend::Auto | RecorderBackend::Obs);
+        let want_obs =
+            cfg.enabled && matches!(cfg.backend, RecorderBackend::Auto | RecorderBackend::Obs);
         if want_obs && obs_ws.is_none() && Instant::now() >= next_obs_attempt {
-            if let Ok(mut client) = connect_obs_ws(&cfg.obs_url, cfg.obs_password.as_deref()).await {
+            if let Ok(mut client) = connect_obs_ws(&cfg.obs_url, cfg.obs_password.as_deref()).await
+            {
                 info!(url = %cfg.obs_url, "connected to OBS WebSocket v5");
                 obs_connected = true;
                 obs_backoff_secs = 3;
                 obs_mic_inputs.clear();
                 // Ask OBS for current recording status, replay status, and audio input list
-                for req_type in ["GetRecordStatus", "GetStreamStatus", "GetReplayBufferStatus", "GetInputList"] {
+                for req_type in [
+                    "GetRecordStatus",
+                    "GetStreamStatus",
+                    "GetReplayBufferStatus",
+                    "GetInputList",
+                ] {
                     req_counter += 1;
                     let _ = client
                         .send_json(&json!({
@@ -880,8 +886,8 @@ impl WsClient {
                 0x1 | 0x0 => {
                     assembled.extend_from_slice(&payload);
                     if fin {
-                        let s = String::from_utf8(assembled)
-                            .map_err(|e| format!("ws utf8: {e}"))?;
+                        let s =
+                            String::from_utf8(assembled).map_err(|e| format!("ws utf8: {e}"))?;
                         return Ok(Some(s));
                     }
                 }
@@ -931,7 +937,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

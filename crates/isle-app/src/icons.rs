@@ -83,7 +83,12 @@ pub fn draw_speaker(
     if percent >= 45
         && let Some(arc2) = arc_path(x0 + 9.4 * s, cy, 5.2 * s, -0.82, 0.82, 10)
     {
-        stroke_safe(pixmap, &arc2, color.with_alpha(if percent >= 80 { 1.0 } else { 0.75 }), 1.5 * s);
+        stroke_safe(
+            pixmap,
+            &arc2,
+            color.with_alpha(if percent >= 80 { 1.0 } else { 0.75 }),
+            1.5 * s,
+        );
     }
 }
 
@@ -176,7 +181,14 @@ pub fn draw_mic_muted(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: R
 }
 
 /// Crisp vector Play triangle or Pause double-bar icon.
-pub fn draw_play_pause(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, playing: bool, color: Rgba) {
+pub fn draw_play_pause(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    playing: bool,
+    color: Rgba,
+) {
     let s = size / 16.0;
     if playing {
         if let Some(left) = rounded_rect(cx - 3.6 * s, cy - 4.8 * s, 2.5 * s, 9.6 * s, 1.0 * s) {
@@ -200,7 +212,14 @@ pub fn draw_play_pause(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, playing
 /// Crisp circular reset arrow icon.
 pub fn draw_reset(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
     let s = size / 16.0;
-    if let Some(arc) = arc_path(cx, cy, 4.6 * s, -FRAC_PI_2 + 0.45, TAU - FRAC_PI_2 - 0.15, 18) {
+    if let Some(arc) = arc_path(
+        cx,
+        cy,
+        4.6 * s,
+        -FRAC_PI_2 + 0.45,
+        TAU - FRAC_PI_2 - 0.15,
+        18,
+    ) {
         stroke_safe(pixmap, &arc, color, 1.55 * s);
     }
     let mut pb = PathBuilder::new();
@@ -213,6 +232,7 @@ pub fn draw_reset(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba)
 }
 
 /// Circular progress ring (used for Pomodoro timer in Expanded & Compact modes).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_progress_ring(
     pixmap: &mut Pixmap,
     cx: f32,

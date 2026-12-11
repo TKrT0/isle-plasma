@@ -202,7 +202,8 @@ mod tests {
 
     #[test]
     fn parses_ics_dtstart_dates() {
-        let sample = "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261215\nDTSTART:20261224T180000Z\nEND:VEVENT";
+        let sample =
+            "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20261215\nDTSTART:20261224T180000Z\nEND:VEVENT";
         let mut set = HashSet::new();
         parse_ics_dates_into(sample, &mut set);
         assert!(set.contains(&(2026, 12, 15)));

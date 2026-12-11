@@ -134,24 +134,30 @@ impl PillRect {
             let inset = (rf - (rf * rf - dy * dy).max(0.0).sqrt()).round() as i32;
             let row_w = (w - inset * 2).max(0);
             if row_w > 0 {
-                push_or_merge(&mut rects, RectI32 {
-                    x: x0 + inset,
-                    y: y0 + row,
-                    width: row_w,
-                    height: 1,
-                });
+                push_or_merge(
+                    &mut rects,
+                    RectI32 {
+                        x: x0 + inset,
+                        y: y0 + row,
+                        width: row_w,
+                        height: 1,
+                    },
+                );
             }
         }
 
         // Middle straight body.
         let mid_h = h - r * 2;
         if mid_h > 0 {
-            push_or_merge(&mut rects, RectI32 {
-                x: x0,
-                y: y0 + r,
-                width: w,
-                height: mid_h,
-            });
+            push_or_merge(
+                &mut rects,
+                RectI32 {
+                    x: x0,
+                    y: y0 + r,
+                    width: w,
+                    height: mid_h,
+                },
+            );
         }
 
         // Bottom rounded cap.
@@ -160,12 +166,15 @@ impl PillRect {
             let inset = (rf - (rf * rf - dy * dy).max(0.0).sqrt()).round() as i32;
             let row_w = (w - inset * 2).max(0);
             if row_w > 0 {
-                push_or_merge(&mut rects, RectI32 {
-                    x: x0 + inset,
-                    y: y0 + h - r + row,
-                    width: row_w,
-                    height: 1,
-                });
+                push_or_merge(
+                    &mut rects,
+                    RectI32 {
+                        x: x0 + inset,
+                        y: y0 + h - r + row,
+                        width: row_w,
+                        height: 1,
+                    },
+                );
             }
         }
 

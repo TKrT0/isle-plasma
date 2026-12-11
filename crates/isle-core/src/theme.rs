@@ -31,9 +31,8 @@ impl Rgba {
 
     pub fn lerp(self, other: Self, t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
-        let mix = |a: u8, b: u8| -> u8 {
-            ((a as f32) + ((b as f32) - (a as f32)) * t).round() as u8
-        };
+        let mix =
+            |a: u8, b: u8| -> u8 { ((a as f32) + ((b as f32) - (a as f32)) * t).round() as u8 };
         Self {
             r: mix(self.r, other.r),
             g: mix(self.g, other.g),
@@ -149,19 +148,25 @@ impl ResolvedTheme {
             .and_then(|d| parse_kdeglobals_file(&d.join("kdeglobals")))
             .unwrap_or_default();
 
-        let wallpaper_tint_enabled = config.theme.wallpaper_tint.unwrap_or_else(|| match config.theme.preset {
-            ThemePreset::Punchi => punchi
-                .as_ref()
-                .and_then(|p| p.dock_wallpaper_tint_enabled)
-                .unwrap_or(true),
-            ThemePreset::Glass => true,
-            ThemePreset::Obsidian | ThemePreset::Custom => false,
-        });
+        let wallpaper_tint_enabled =
+            config
+                .theme
+                .wallpaper_tint
+                .unwrap_or_else(|| match config.theme.preset {
+                    ThemePreset::Punchi => punchi
+                        .as_ref()
+                        .and_then(|p| p.dock_wallpaper_tint_enabled)
+                        .unwrap_or(true),
+                    ThemePreset::Glass => true,
+                    ThemePreset::Obsidian | ThemePreset::Custom => false,
+                });
 
         let wallpaper = if wallpaper_tint_enabled {
             config_dir
                 .as_deref()
-                .and_then(|d| resolve_plasma_wallpaper(&d.join("plasma-org.kde.plasma.desktop-appletsrc")))
+                .and_then(|d| {
+                    resolve_plasma_wallpaper(&d.join("plasma-org.kde.plasma.desktop-appletsrc"))
+                })
                 .and_then(|img_path| extract_wallpaper_palette(&img_path))
         } else {
             None
@@ -197,10 +202,13 @@ impl ResolvedTheme {
             ThemePreset::Custom => 0.28,
         });
 
-        let expanded_opacity = config.theme.expanded_opacity.unwrap_or_else(|| match preset {
-            ThemePreset::Obsidian => 1.0,
-            _ => (base_opacity + 0.10).clamp(0.24, 0.42),
-        });
+        let expanded_opacity = config
+            .theme
+            .expanded_opacity
+            .unwrap_or_else(|| match preset {
+                ThemePreset::Obsidian => 1.0,
+                _ => (base_opacity + 0.10).clamp(0.24, 0.42),
+            });
 
         let edge_margin = config
             .general
@@ -216,7 +224,11 @@ impl ResolvedTheme {
             .unwrap_or(false);
 
         // Exact zickrian/isle EXPANDED_RADIUS = 32px (concentric with 20px padding + 12px cards).
-        let expanded_radius = config.theme.expanded_radius.unwrap_or(32.0).clamp(16.0, 36.0);
+        let expanded_radius = config
+            .theme
+            .expanded_radius
+            .unwrap_or(32.0)
+            .clamp(16.0, 36.0);
 
         let base_surface_rgb = config
             .theme
@@ -549,9 +561,10 @@ fn resolve_plasma_wallpaper(appletsrc_path: &Path) -> Option<PathBuf> {
 /// ensuring Isle's frosted-glass tint and accent match Punchi Dock identically.
 /// Caches the extracted palette by `(path, mtime)` so periodic Plasma `appletsrc` writes
 /// never re-decode the wallpaper image unnecessarily.
+type PaletteCacheEntry = (PathBuf, Option<SystemTime>, WallpaperColors);
+
 pub fn extract_wallpaper_palette(image_path: &Path) -> Option<WallpaperColors> {
-    static CACHE: OnceLock<Mutex<Option<(PathBuf, Option<SystemTime>, WallpaperColors)>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<Mutex<Option<PaletteCacheEntry>>> = OnceLock::new();
     let mtime = fs::metadata(image_path).and_then(|m| m.modified()).ok();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock()
@@ -639,7 +652,11 @@ pub fn extract_wallpaper_palette(image_path: &Path) -> Option<WallpaperColors> {
 
     let (sh, ss, sl) = rgb_to_hsl(avg_r, avg_g, avg_b);
     let surface = if sh >= 0.0 {
-        hsl_to_rgba(sh, (ss * 0.65).clamp(0.06, 0.24), (sl * 0.42).clamp(0.11, 0.20))
+        hsl_to_rgba(
+            sh,
+            (ss * 0.65).clamp(0.06, 0.24),
+            (sl * 0.42).clamp(0.11, 0.20),
+        )
     } else {
         hsl_to_rgba(0.0, 0.0, (sl * 0.42).clamp(0.11, 0.18))
     };
