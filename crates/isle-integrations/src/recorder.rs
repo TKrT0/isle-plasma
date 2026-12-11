@@ -71,15 +71,24 @@ struct LocalProcess {
     started_at: Option<Instant>,
 }
 
-/// The file holds actual footage (beyond the container header).
+/// Marker gpu-screen-recorder writes on its first captured frame (`-write-first-frame-ts`).
+fn first_frame_marker(path: &std::path::Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".ts");
+    PathBuf::from(p)
+}
+
+/// Recording has really begun: the first frame was captured (or footage is in the file).
 fn has_footage(path: &std::path::Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.len() > 4096)
+    first_frame_marker(path).exists() || std::fs::metadata(path).is_ok_and(|m| m.len() > 4096)
 }
 
 /// Announces how a local recording ended: saved, or cancelled (nothing recorded, e.g. the
 /// screen picker was dismissed) with its empty file removed.
 fn announce_end(sink: &EventSink, lp: &LocalProcess) {
-    if has_footage(&lp.output_path) {
+    let recorded = has_footage(&lp.output_path);
+    let _ = std::fs::remove_file(first_frame_marker(&lp.output_path));
+    if recorded {
         let file = lp
             .output_path
             .file_name()
@@ -249,7 +258,7 @@ pub(crate) async fn run_recorder_loop(
             .as_ref()
             .is_some_and(|lp| lp.started_at.is_none());
         let timer_dur: Option<Duration> = if waiting_for_footage {
-            Some(Duration::from_millis(250))
+            Some(Duration::from_millis(100))
         } else if need_recording_tick {
             Some(Duration::from_secs(1))
         } else if want_obs && obs_ws.is_none() {
@@ -628,6 +637,8 @@ async fn handle_local_action(
                 cmd.args([
                     "-w",
                     "portal",
+                    "-write-first-frame-ts",
+                    "yes",
                     "-f",
                     &cfg.fps.clamp(24, 120).to_string(),
                     "-o",
