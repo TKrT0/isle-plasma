@@ -1,18 +1,20 @@
 use isle_core::{ClipboardEntry, ClipboardKind};
+use isle_integrations::AsyncPipeIo;
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
-use std::thread;
+use std::time::Duration;
 use tracing::{debug, warn};
 use wayland_client::backend::ObjectId;
 use wayland_client::Proxy;
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::ExtDataControlOfferV1;
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
 
-const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024; // 24 MiB
-const MAX_TEXT_BYTES: usize = 1024 * 1024; // 1 MiB
+const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024; // 12 MiB per image
+const MAX_TEXT_BYTES: usize = 1024 * 1024; // 1 MiB per text item
+const MAX_TOTAL_BYTES: usize = 24 * 1024 * 1024; // 24 MiB global RAM budget across all clips
 const MAX_ITEMS: usize = 12;
+const CLIP_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct CapturedClip {
@@ -66,9 +68,14 @@ impl WaylandClipboardStore {
         self.pending_offers.remove(&offer.id()).unwrap_or_default()
     }
 
-    /// Starts an asynchronous non-blocking read of the selected Wayland offer via OS pipe.
-    pub fn begin_capture<F>(&mut self, offer: ExtDataControlOfferV1, on_captured: F)
-    where
+    /// Starts an asynchronous non-blocking read of the selected Wayland offer via OS pipe
+    /// on the shared Tokio runtime with a hard 2s timeout (zero OS threads spawned).
+    pub fn begin_capture<F>(
+        &mut self,
+        offer: ExtDataControlOfferV1,
+        pipe_io: &AsyncPipeIo,
+        on_captured: F,
+    ) where
         F: FnOnce(CapturedClip) + Send + 'static,
     {
         let mimes = self.take_offer_mimes(&offer);
@@ -92,7 +99,7 @@ impl WaylandClipboardStore {
             return;
         };
 
-        let Ok((mut reader, writer)) = std::io::pipe() else {
+        let Ok((reader, writer)) = std::io::pipe() else {
             warn!("failed to create OS pipe for clipboard capture");
             offer.destroy();
             return;
@@ -103,29 +110,16 @@ impl WaylandClipboardStore {
         drop(writer);
         offer.destroy();
 
-        thread::Builder::new()
-            .name("isle-clip-read".to_string())
-            .spawn(move || {
-                let mut buf = Vec::new();
-                let mut limited = (&mut reader).take((max_bytes + 1) as u64);
-                if let Err(err) = limited.read_to_end(&mut buf) {
-                    debug!("clipboard pipe read error for {chosen_mime}: {err}");
-                    return;
-                }
-                if buf.is_empty() || buf.len() > max_bytes {
-                    debug!(
-                        mime = %chosen_mime,
-                        bytes = buf.len(),
-                        "ignoring empty or oversized clipboard payload"
-                    );
-                    return;
-                }
-
-                if let Some(clip) = build_captured_clip(kind, &chosen_mime, buf) {
-                    on_captured(clip);
-                }
-            })
-            .ok();
+        let read_fd: OwnedFd = reader.into();
+        pipe_io.read_pipe_bounded(read_fd, max_bytes, CLIP_IO_TIMEOUT, move |maybe_buf| {
+            let Some(buf) = maybe_buf else {
+                debug!(mime = %chosen_mime, "clipboard pipe timed out, empty, or oversized");
+                return;
+            };
+            if let Some(clip) = build_captured_clip(kind, &chosen_mime, buf) {
+                on_captured(clip);
+            }
+        });
     }
 
     /// Inserts a newly captured native Wayland item at the front (deduplicating by content hash).
@@ -164,7 +158,31 @@ impl WaylandClipboardStore {
             },
         );
         self.items.truncate(MAX_ITEMS);
+        self.enforce_memory_budget();
         true
+    }
+
+    fn enforce_memory_budget(&mut self) {
+        let item_bytes = |it: &StoredClip| -> usize {
+            // Multiple MIME entries often share the same Arc<Vec<u8>>; count distinct buffers once.
+            let mut seen = Vec::with_capacity(it.payloads.len());
+            let mut total = 0usize;
+            for (_, arc) in &it.payloads {
+                let ptr = Arc::as_ptr(arc) as usize;
+                if !seen.contains(&ptr) {
+                    seen.push(ptr);
+                    total += arc.len();
+                }
+            }
+            total
+        };
+
+        let mut total: usize = self.items.iter().map(&item_bytes).sum();
+        while total > MAX_TOTAL_BYTES && self.items.len() > 1 {
+            if let Some(evicted) = self.items.pop() {
+                total = total.saturating_sub(item_bytes(&evicted));
+            }
+        }
     }
 
     /// Seeds initial text items from Klipper only when the native store is still empty.
@@ -218,8 +236,14 @@ impl WaylandClipboardStore {
         self.last_served_hash = None;
     }
 
-    /// Serves requested MIME bytes into the Wayland paste pipe asynchronously.
-    pub fn handle_send(&self, source_id: &ObjectId, mime_type: &str, fd: OwnedFd) {
+    /// Serves requested MIME bytes into the Wayland paste pipe asynchronously (with timeout).
+    pub fn handle_send(
+        &self,
+        source_id: &ObjectId,
+        mime_type: &str,
+        fd: OwnedFd,
+        pipe_io: &AsyncPipeIo,
+    ) {
         let Some(&(clip_id, _)) = self.active_sources.get(source_id) else {
             return;
         };
@@ -237,13 +261,7 @@ impl WaylandClipboardStore {
             return;
         };
 
-        thread::Builder::new()
-            .name("isle-clip-send".to_string())
-            .spawn(move || {
-                let mut file = std::fs::File::from(fd);
-                let _ = file.write_all(&bytes);
-            })
-            .ok();
+        pipe_io.write_pipe_all(fd, bytes, CLIP_IO_TIMEOUT);
     }
 
     pub fn handle_cancelled(&mut self, source_id: &ObjectId) {

@@ -59,6 +59,7 @@ trait Klipper {
 pub async fn watch_klipper_clipboard(
     sink: EventSink,
     mut cmd_rx: UnboundedReceiver<ClipboardCommand>,
+    seed_only: bool,
 ) {
     let conn = match Connection::session().await {
         Ok(c) => c,
@@ -79,6 +80,16 @@ pub async fn watch_klipper_clipboard(
     // Initial history fetch
     refresh_history(&proxy, &sink).await;
 
+    if seed_only {
+        // Native Wayland ext_data_control_v1 handles live captures; only keep command fallback
+        // for items seeded at startup so we don't query Klipper over D-Bus on every Ctrl+C.
+        debug!("Klipper seeded once; live clipboard handled natively via ext_data_control_v1");
+        while let Some(cmd) = cmd_rx.recv().await {
+            handle_klipper_cmd(&proxy, &sink, cmd, false).await;
+        }
+        return;
+    }
+
     let mut updates = match proxy.receive_clipboard_history_updated().await {
         Ok(s) => s,
         Err(err) => {
@@ -95,34 +106,45 @@ pub async fn watch_klipper_clipboard(
                 refresh_history(&proxy, &sink).await;
             }
             Some(cmd) = cmd_rx.recv() => {
-                match cmd {
-                    ClipboardCommand::SelectItem(idx) => {
-                        match proxy.get_clipboard_history_item(idx).await {
-                            Ok(full_text) if !full_text.is_empty() => {
-                                if let Err(err) = proxy.set_clipboard_contents(&full_text).await {
-                                    warn!("failed to set clipboard contents: {err}");
-                                } else {
-                                    debug!(index = idx, "copied Klipper history item to clipboard");
-                                    refresh_history(&proxy, &sink).await;
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(err) => warn!("failed to read Klipper item {idx}: {err}"),
-                        }
-                    }
-                    ClipboardCommand::ClearHistory => {
-                        if let Err(err) = proxy.clear_clipboard_history().await {
-                            warn!("failed to clear Klipper history: {err}");
-                        }
-                        if let Err(err) = proxy.clear_clipboard_contents().await {
-                            debug!("clearClipboardContents note: {err}");
-                        }
-                        debug!("cleared Klipper clipboard history");
-                        sink(SystemEvent::ClipboardUpdated(Vec::new()));
-                    }
-                }
+                handle_klipper_cmd(&proxy, &sink, cmd, true).await;
             }
             else => break,
+        }
+    }
+}
+
+async fn handle_klipper_cmd(
+    proxy: &KlipperProxy<'_>,
+    sink: &EventSink,
+    cmd: ClipboardCommand,
+    refresh_after_select: bool,
+) {
+    match cmd {
+        ClipboardCommand::SelectItem(idx) => {
+            match proxy.get_clipboard_history_item(idx).await {
+                Ok(full_text) if !full_text.is_empty() => {
+                    if let Err(err) = proxy.set_clipboard_contents(&full_text).await {
+                        warn!("failed to set clipboard contents: {err}");
+                    } else {
+                        debug!(index = idx, "copied Klipper history item to clipboard");
+                        if refresh_after_select {
+                            refresh_history(proxy, sink).await;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => warn!("failed to read Klipper item {idx}: {err}"),
+            }
+        }
+        ClipboardCommand::ClearHistory => {
+            if let Err(err) = proxy.clear_clipboard_history().await {
+                warn!("failed to clear Klipper history: {err}");
+            }
+            if let Err(err) = proxy.clear_clipboard_contents().await {
+                debug!("clearClipboardContents note: {err}");
+            }
+            debug!("cleared Klipper clipboard history");
+            sink(SystemEvent::ClipboardUpdated(Vec::new()));
         }
     }
 }

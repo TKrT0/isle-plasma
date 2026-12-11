@@ -8,12 +8,64 @@ use isle_core::{
     BatteryChargeState, ClipboardFilter, ClipboardKind, ExpandedTab, IslandMode, IslandState,
     PillRect, ResolvedTheme, Rgba, TransientEvent,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, Rect,
     SpreadMode, Transform,
 };
+
+struct UiHits {
+    targets: Vec<HitTarget>,
+    cards: Vec<(f32, f32, f32, f32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CachedIconId {
+    Sun,
+    Mic,
+    MicMuted,
+    Play,
+    Pause,
+    Reset,
+    Timer,
+    Clipboard,
+    Calendar,
+    Usage,
+    AgyMark,
+    Bell,
+    Check,
+    Bolt,
+    Trash,
+    Shelf,
+    Reminders,
+    Image,
+    File,
+    TextLines,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CapsuleCacheKey {
+    w_tenths: u32,
+    h_tenths: u32,
+    r_tenths: u32,
+    vis_u8: u8,
+    hovered_rim: bool,
+    scale_centis: u32,
+    surface: [u8; 4],
+    expanded_surface: [u8; 4],
+    shadow: [u8; 4],
+    edge_top: [u8; 4],
+    edge_bottom: [u8; 4],
+}
+
+struct CapsuleCache {
+    key: CapsuleCacheKey,
+    pixmap: Pixmap,
+    pad_px: i32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelRect {
@@ -71,6 +123,7 @@ pub struct Renderer {
     swash_cache: SwashCache,
     font_family: String,
     pixmap: Option<Pixmap>,
+    capsule_cache: Option<CapsuleCache>,
     last_buf_dims: (u32, u32),
     pixmap_dirty: Option<PixelRect>,
     last_committed_dirty: Option<PixelRect>,
@@ -78,15 +131,17 @@ pub struct Renderer {
     text_cache: HashMap<u32, HashMap<String, CachedText>>,
     text_cache_count: usize,
     text_cache_gen: u64,
+    icon_cache: HashMap<(CachedIconId, u32), CachedText>,
 }
 
 impl Renderer {
     pub fn new(font_family: &str) -> Self {
         Self {
-            font_system: FontSystem::new(),
+            font_system: build_slim_font_system(font_family),
             swash_cache: SwashCache::new(),
             font_family: font_family.to_string(),
             pixmap: None,
+            capsule_cache: None,
             last_buf_dims: (0, 0),
             pixmap_dirty: None,
             last_committed_dirty: None,
@@ -94,12 +149,14 @@ impl Renderer {
             text_cache: HashMap::new(),
             text_cache_count: 0,
             text_cache_gen: 0,
+            icon_cache: HashMap::new(),
         }
     }
 
     pub fn set_font_family(&mut self, font_family: &str) {
         if self.font_family != font_family {
             self.font_family = font_family.to_string();
+            self.font_system = build_slim_font_system(font_family);
             self.text_cache.clear();
             self.text_cache_count = 0;
         }
@@ -115,8 +172,12 @@ impl Renderer {
         buf_h: u32,
         scale: f32,
     ) -> (PillRect, Option<PixelRect>) {
-        state.hit_targets.clear();
-        state.hover_cards.clear();
+        let mut hits = UiHits {
+            targets: std::mem::take(&mut state.hit_targets),
+            cards: std::mem::take(&mut state.hover_cards),
+        };
+        hits.targets.clear();
+        hits.cards.clear();
 
         if self.last_buf_dims != (buf_w, buf_h) {
             self.last_buf_dims = (buf_w, buf_h);
@@ -134,6 +195,8 @@ impl Renderer {
             self.pixmap_dirty = None;
         }
         let Some(mut pixmap) = self.pixmap.take() else {
+            state.hit_targets = hits.targets;
+            state.hover_cards = hits.cards;
             dst_argb8888.fill(0);
             return (
                 PillRect {
@@ -156,7 +219,7 @@ impl Renderer {
         let vis = state.opacity_spring.value.clamp(0.0, 1.0);
 
         let cur_dirty = if !pill.is_empty() && vis > 0.01 {
-            self.draw_island(&mut pixmap, state, pill, vis, scale);
+            self.draw_island(&mut pixmap, state, &mut hits, pill, vis, scale);
             let pad = 14.0 * scale;
             let x0 = ((pill.x * scale - pad).floor().max(0.0) as u32).min(buf_w);
             let y0 = ((pill.y * scale - pad).floor().max(0.0) as u32).min(buf_h);
@@ -168,6 +231,9 @@ impl Renderer {
             None
         };
         self.pixmap_dirty = cur_dirty;
+
+        state.hit_targets = hits.targets;
+        state.hover_cards = hits.cards;
 
         // Per-SHM-slot incremental clear + RGBA->BGRA conversion (avoids zeroing untouched megabytes).
         let slot_key = dst_argb8888.as_ptr() as usize;
@@ -220,66 +286,114 @@ impl Renderer {
     fn draw_island(
         &mut self,
         pixmap: &mut Pixmap,
-        state: &mut IslandState,
+        state: &IslandState,
+        hits: &mut UiHits,
         pill: PillRect,
         vis: f32,
         scale: f32,
     ) {
-        let theme = state.theme.clone();
-        let expand_t = ((pill.height - 46.0) / 150.0).clamp(0.0, 1.0);
-        let fill_rgba = theme.surface.lerp(theme.expanded_surface, expand_t);
+        let theme = &state.theme;
+        let hovered_rim = state.hovered && state.mode != IslandMode::Expanded;
+        let rgba4 = |c: Rgba| [c.r, c.g, c.b, c.a];
+        let capsule_key = CapsuleCacheKey {
+            w_tenths: (pill.width * 10.0).round().max(0.0) as u32,
+            h_tenths: (pill.height * 10.0).round().max(0.0) as u32,
+            r_tenths: (pill.radius * 10.0).round().max(0.0) as u32,
+            vis_u8: (vis * 255.0).round().clamp(0.0, 255.0) as u8,
+            hovered_rim,
+            scale_centis: (scale * 100.0).round().max(1.0) as u32,
+            surface: rgba4(theme.surface),
+            expanded_surface: rgba4(theme.expanded_surface),
+            shadow: rgba4(theme.shadow),
+            edge_top: rgba4(theme.edge_top),
+            edge_bottom: rgba4(theme.edge_bottom),
+        };
 
-        // 1. Soft floating drop shadow beneath the capsule.
-        let shadow_layers = [(0.0, 5.0, 8.0, 0.24), (0.0, 2.0, 3.0, 0.40)];
-        for (dx, dy, spread, weight) in shadow_layers {
-            let shadow_alpha = (theme.shadow.a as f32 / 255.0) * weight * vis;
-            if let Some(path) = rounded_rect_path(
-                (pill.x - spread * 0.5 + dx) * scale,
-                (pill.y + dy - spread * 0.25) * scale,
-                (pill.width + spread) * scale,
-                (pill.height + spread * 0.75) * scale,
-                (pill.radius + spread * 0.5) * scale,
-            ) {
-                fill_path(
-                    pixmap,
-                    &path,
-                    Rgba::rgb(theme.shadow.r, theme.shadow.g, theme.shadow.b)
-                        .with_alpha(shadow_alpha),
+        // Cached capsule background (shadows + body + specular glass rim): avoids re-rasterizing
+        // 4 Bezier paths + EvenOdd LinearGradient on every ambient pulse, hover, or typing frame.
+        let need_rebuild = self
+            .capsule_cache
+            .as_ref()
+            .is_none_or(|c| c.key != capsule_key);
+        if need_rebuild {
+            let pad_px = (12.0 * scale).ceil() as i32;
+            let cw = ((pill.width * scale).ceil() as u32)
+                .saturating_add((pad_px * 2) as u32)
+                .max(1);
+            let ch = ((pill.height * scale).ceil() as u32)
+                .saturating_add((pad_px * 2) as u32)
+                .max(1);
+            if let Some(mut cap_pm) = Pixmap::new(cw, ch) {
+                let ox = pad_px as f32;
+                let oy = pad_px as f32;
+                let expand_t = ((pill.height - 46.0) / 150.0).clamp(0.0, 1.0);
+                let fill_rgba = theme.surface.lerp(theme.expanded_surface, expand_t);
+
+                // 1. Soft floating drop shadow beneath the capsule.
+                let shadow_layers = [(0.0, 5.0, 8.0, 0.24), (0.0, 2.0, 3.0, 0.40)];
+                for (dx, dy, spread, weight) in shadow_layers {
+                    let shadow_alpha = (theme.shadow.a as f32 / 255.0) * weight * vis;
+                    if let Some(path) = rounded_rect_path(
+                        ox + (-spread * 0.5 + dx) * scale,
+                        oy + (dy - spread * 0.25) * scale,
+                        (pill.width + spread) * scale,
+                        (pill.height + spread * 0.75) * scale,
+                        (pill.radius + spread * 0.5) * scale,
+                    ) {
+                        fill_path(
+                            &mut cap_pm,
+                            &path,
+                            Rgba::rgb(theme.shadow.r, theme.shadow.g, theme.shadow.b)
+                                .with_alpha(shadow_alpha),
+                        );
+                    }
+                }
+
+                // 2. Main island surface (zickrian/isle smoked glass or solid black).
+                if let Some(body_path) = rounded_rect_path(
+                    ox,
+                    oy,
+                    pill.width * scale,
+                    pill.height * scale,
+                    pill.radius * scale,
+                ) {
+                    let mut body_color = fill_rgba;
+                    body_color.a = ((body_color.a as f32) * vis).round() as u8;
+                    fill_path(&mut cap_pm, &body_path, body_color);
+                }
+
+                // 3. zickrian/isle signature specular glass rim: brighter along top edge, gentler along bottom.
+                let top_rim = if hovered_rim {
+                    Rgba::new(255, 255, 255, ((theme.edge_top.a as f32 * 1.25).min(80.0) * vis) as u8)
+                } else {
+                    Rgba::new(255, 255, 255, ((theme.edge_top.a as f32) * vis) as u8)
+                };
+                let bot_rim = Rgba::new(255, 255, 255, ((theme.edge_bottom.a as f32) * vis) as u8);
+                draw_glass_rim_gradient(
+                    &mut cap_pm,
+                    ox,
+                    oy,
+                    pill.width * scale,
+                    pill.height * scale,
+                    pill.radius * scale,
+                    1.1 * scale,
+                    top_rim,
+                    bot_rim,
                 );
+
+                self.capsule_cache = Some(CapsuleCache {
+                    key: capsule_key,
+                    pixmap: cap_pm,
+                    pad_px,
+                });
             }
         }
 
-        // 2. Main island surface (zickrian/isle smoked glass or solid black).
-        if let Some(body_path) = rounded_rect_path(
-            pill.x * scale,
-            pill.y * scale,
-            pill.width * scale,
-            pill.height * scale,
-            pill.radius * scale,
-        ) {
-            let mut body_color = fill_rgba;
-            body_color.a = ((body_color.a as f32) * vis).round() as u8;
-            fill_path(pixmap, &body_path, body_color);
+        if let Some(cap) = &self.capsule_cache {
+            let dst_x = (pill.x * scale).round() as i32 - cap.pad_px;
+            let dst_y = (pill.y * scale).round() as i32 - cap.pad_px;
+            copy_pixmap_opaque(pixmap, &cap.pixmap, dst_x, dst_y);
         }
-
-        // 3. zickrian/isle signature specular glass rim: brighter along top edge, gentler along bottom.
-        let top_rim = if state.hovered && state.mode != IslandMode::Expanded {
-            Rgba::new(255, 255, 255, ((theme.edge_top.a as f32 * 1.25).min(80.0) * vis) as u8)
-        } else {
-            Rgba::new(255, 255, 255, ((theme.edge_top.a as f32) * vis) as u8)
-        };
-        let bot_rim = Rgba::new(255, 255, 255, ((theme.edge_bottom.a as f32) * vis) as u8);
-        draw_glass_rim_gradient(
-            pixmap,
-            pill.x * scale,
-            pill.y * scale,
-            pill.width * scale,
-            pill.height * scale,
-            pill.radius * scale,
-            1.1 * scale,
-            top_rim,
-            bot_rim,
-        );
 
         if vis < 0.25 {
             return;
@@ -288,7 +402,7 @@ impl Renderer {
         match state.mode {
             IslandMode::Expanded if pill.height > 125.0 => {
                 let content_alpha = smoothstep((pill.height - 125.0) / 72.0) * vis;
-                self.draw_expanded(pixmap, state, pill, content_alpha, scale);
+                self.draw_expanded(pixmap, state, hits, pill, content_alpha, scale);
             }
             IslandMode::Transient if pill.width > 180.0 && pill.height > 36.0 => {
                 let content_alpha = smoothstep((pill.height - 36.0) / 12.0) * vis;
@@ -296,7 +410,7 @@ impl Renderer {
             }
             IslandMode::Compact if pill.width > 155.0 && pill.height < 64.0 => {
                 let content_alpha = smoothstep((64.0 - pill.height) / 22.0) * vis;
-                self.draw_compact(pixmap, state, pill, content_alpha, scale);
+                self.draw_compact(pixmap, state, hits, pill, content_alpha, scale);
             }
             _ if pill.height < 68.0 => {
                 let content_alpha = smoothstep((68.0 - pill.height) / 26.0) * vis;
@@ -377,12 +491,13 @@ impl Renderer {
     fn draw_compact(
         &mut self,
         pixmap: &mut Pixmap,
-        state: &mut IslandState,
+        state: &IslandState,
+        hits: &mut UiHits,
         pill: PillRect,
         alpha: f32,
         scale: f32,
     ) {
-        let theme = state.theme.clone();
+        let theme = &state.theme;
         let pointer = state.pointer_pos;
         let cy = pill.y + pill.height * 0.5;
         let charging_pad = if state.is_charging() { 16.0 } else { 0.0 };
@@ -402,7 +517,7 @@ impl Renderer {
             );
         }
 
-        if let Some(rec) = state.recording_active.clone() {
+        if let Some(rec) = &state.recording_active {
             let dot_col = if rec.paused {
                 theme.reminders_orange
             } else {
@@ -439,16 +554,18 @@ impl Renderer {
             let label_end_x = pill.x + 28.0 + (lbl.chars().count() as f32) * 7.6 + 10.0;
             if state.mic_active.is_some() || rec.backend == "OBS" {
                 if state.mic_muted {
-                    icons::draw_mic_muted(
+                    self.draw_cached_icon(
                         pixmap,
+                        CachedIconId::MicMuted,
                         label_end_x * scale,
                         cy * scale,
                         12.0 * scale,
                         theme.negative.with_alpha(0.96 * alpha),
                     );
                 } else {
-                    icons::draw_mic(
+                    self.draw_cached_icon(
                         pixmap,
+                        CachedIconId::Mic,
                         label_end_x * scale,
                         cy * scale,
                         12.0 * scale,
@@ -488,7 +605,7 @@ impl Renderer {
             ) {
                 fill_path(pixmap, &sq, Rgba::rgb(255, 255, 255).with_alpha(0.96 * alpha));
             }
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x: stop_x - 2.0,
                 y: btn_y - 2.0,
                 width: btn_d + 4.0,
@@ -513,15 +630,15 @@ impl Renderer {
                     alpha,
                     scale,
                 );
-                icons::draw_play_pause(
+                self.draw_cached_icon(
                     pixmap,
+                    if !rec.paused { CachedIconId::Pause } else { CachedIconId::Play },
                     (pause_x + btn_d * 0.5) * scale,
                     cy * scale,
                     9.5 * scale,
-                    !rec.paused,
                     theme.text_primary.with_alpha(0.94 * alpha),
                 );
-                state.hit_targets.push(HitTarget {
+                hits.targets.push(HitTarget {
                     x: pause_x - 1.0,
                     y: btn_y - 2.0,
                     width: btn_d + 2.0,
@@ -554,8 +671,9 @@ impl Renderer {
                     3.2 * scale,
                     theme.negative.with_alpha(0.92 * alpha),
                 );
-                icons::draw_mic_muted(
+                self.draw_cached_icon(
                     pixmap,
+                    CachedIconId::MicMuted,
                     (pill.x + 30.0) * scale,
                     cy * scale,
                     12.5 * scale,
@@ -606,8 +724,9 @@ impl Renderer {
                     scale,
                     theme.reduced_motion,
                 );
-                icons::draw_mic(
+                self.draw_cached_icon(
                     pixmap,
+                    CachedIconId::Mic,
                     (pill.x + 30.0) * scale,
                     cy * scale,
                     12.5 * scale,
@@ -721,8 +840,9 @@ impl Renderer {
                     ring_col.with_alpha(badge_pulse * alpha),
                 );
                 if charging {
-                    icons::draw_bolt(
+                    self.draw_cached_icon(
                         pixmap,
+                        CachedIconId::Bolt,
                         badge_cx * scale,
                         cy * scale,
                         11.5 * scale,
@@ -850,8 +970,9 @@ impl Renderer {
             }
             TransientEvent::Brightness { percent } => {
                 draw_top_lit_badge(pixmap, badge_cx, cy, 16.0, theme.reminders_orange, true, alpha, scale);
-                icons::draw_sun(
+                self.draw_cached_icon(
                     pixmap,
+                    CachedIconId::Sun,
                     badge_cx * scale,
                     cy * scale,
                     14.5 * scale,
@@ -903,16 +1024,18 @@ impl Renderer {
                 };
                 draw_top_lit_badge(pixmap, badge_cx, cy, 16.0, tone, true, alpha, scale);
                 if *muted {
-                    icons::draw_mic_muted(
+                    self.draw_cached_icon(
                         pixmap,
+                        CachedIconId::MicMuted,
                         badge_cx * scale,
                         cy * scale,
                         14.5 * scale,
                         tone.with_alpha(alpha),
                     );
                 } else {
-                    icons::draw_mic(
+                    self.draw_cached_icon(
                         pixmap,
+                        CachedIconId::Mic,
                         badge_cx * scale,
                         cy * scale,
                         14.5 * scale,
@@ -949,8 +1072,9 @@ impl Renderer {
             TransientEvent::Notification { app, summary, body } => {
                 // 1:1 replica of pill-notification.webp: 32px rounded icon badge + bold sender/summary + muted body
                 draw_top_lit_badge(pixmap, badge_cx, cy, 16.0, theme.signal_blue, true, alpha, scale);
-                icons::draw_bell(
+                self.draw_cached_icon(
                     pixmap,
+                    CachedIconId::Bell,
                     badge_cx * scale,
                     cy * scale,
                     14.5 * scale,
@@ -991,8 +1115,9 @@ impl Renderer {
             }
             TransientEvent::Info { title, subtitle } => {
                 draw_top_lit_badge(pixmap, badge_cx, cy, 16.0, theme.signal_green, true, alpha, scale);
-                icons::draw_check(
+                self.draw_cached_icon(
                     pixmap,
+                    CachedIconId::Check,
                     badge_cx * scale,
                     cy * scale,
                     13.5 * scale,
@@ -1029,12 +1154,13 @@ impl Renderer {
     fn draw_expanded(
         &mut self,
         pixmap: &mut Pixmap,
-        state: &mut IslandState,
+        state: &IslandState,
+        hits: &mut UiHits,
         pill: PillRect,
         alpha: f32,
         scale: f32,
     ) {
-        let theme = state.theme.clone();
+        let theme = &state.theme;
         let pointer = state.pointer_pos;
         let pad_x = 20.0;
 
@@ -1105,7 +1231,7 @@ impl Renderer {
 
             match tab {
                 ExpandedTab::Notifications => {
-                    icons::draw_bell(pixmap, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
+                    self.draw_cached_icon(pixmap, CachedIconId::Bell, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
                     if state.unread_notifications > 0 && !active {
                         draw_circle(
                             pixmap,
@@ -1117,19 +1243,19 @@ impl Renderer {
                     }
                 }
                 ExpandedTab::Overview => {
-                    icons::draw_timer_icon(pixmap, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
+                    self.draw_cached_icon(pixmap, CachedIconId::Timer, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
                 }
                 ExpandedTab::Tasks => {
-                    icons::draw_reminders_icon(pixmap, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
+                    self.draw_cached_icon(pixmap, CachedIconId::Reminders, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
                 }
                 ExpandedTab::Clipboard => {
-                    icons::draw_shelf_icon(pixmap, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
+                    self.draw_cached_icon(pixmap, CachedIconId::Shelf, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
                 }
                 ExpandedTab::Calendar => {
-                    icons::draw_calendar_icon(pixmap, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
+                    self.draw_cached_icon(pixmap, CachedIconId::Calendar, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
                 }
                 ExpandedTab::Usage => {
-                    icons::draw_usage_icon(pixmap, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
+                    self.draw_cached_icon(pixmap, CachedIconId::Usage, icon_cx * scale, icon_cy * scale, 14.5 * scale, icon_col);
                 }
             }
 
@@ -1146,7 +1272,7 @@ impl Renderer {
                 );
             }
 
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x: tx,
                 y: tab_y,
                 width: tw,
@@ -1270,7 +1396,7 @@ impl Renderer {
                 );
             }
 
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x: rec_x - 2.0,
                 y: rec_y - 2.0,
                 width: rec_d + 4.0,
@@ -1287,22 +1413,22 @@ impl Renderer {
 
         match state.active_tab {
             ExpandedTab::Notifications => {
-                self.draw_notifications_page(pixmap, state, page_x, page_y, page_w, page_h, alpha, scale);
+                self.draw_notifications_page(pixmap, state, hits, page_x, page_y, page_w, page_h, alpha, scale);
             }
             ExpandedTab::Overview => {
-                self.draw_timer_page(pixmap, state, page_x, page_y, page_w, page_h, alpha, scale);
+                self.draw_timer_page(pixmap, state, hits, page_x, page_y, page_w, page_h, alpha, scale);
             }
             ExpandedTab::Tasks => {
-                self.draw_reminders_page(pixmap, state, page_x, page_y, page_w, page_h, alpha, scale);
+                self.draw_reminders_page(pixmap, state, hits, page_x, page_y, page_w, page_h, alpha, scale);
             }
             ExpandedTab::Clipboard => {
-                self.draw_shelf_page(pixmap, state, page_x, page_y, page_w, page_h, alpha, scale);
+                self.draw_shelf_page(pixmap, state, hits, page_x, page_y, page_w, page_h, alpha, scale);
             }
             ExpandedTab::Calendar => {
-                self.draw_calendar_page(pixmap, state, page_x, page_y, page_w, page_h, alpha, scale);
+                self.draw_calendar_page(pixmap, state, hits, page_x, page_y, page_w, page_h, alpha, scale);
             }
             ExpandedTab::Usage => {
-                self.draw_usage_page(pixmap, state, page_x, page_y, page_w, page_h, alpha, scale);
+                self.draw_usage_page(pixmap, state, hits, page_x, page_y, page_w, page_h, alpha, scale);
             }
         }
     }
@@ -1312,7 +1438,8 @@ impl Renderer {
     fn draw_usage_page(
         &mut self,
         pixmap: &mut Pixmap,
-        state: &mut IslandState,
+        state: &IslandState,
+        hits: &mut UiHits,
         x: f32,
         y: f32,
         w: f32,
@@ -1320,9 +1447,9 @@ impl Renderer {
         alpha: f32,
         scale: f32,
     ) {
-        let theme = state.theme.clone();
+        let theme = &state.theme;
         let pointer = state.pointer_pos;
-        let usage = state.agy_usage.clone();
+        let usage = &state.agy_usage;
         let agy_blue = if theme.translucent {
             Rgba::rgb(77, 155, 255)
         } else {
@@ -1333,8 +1460,9 @@ impl Renderer {
 
         // Top row: Antigravity spark + Pool name + frosted plan badge | Updated HH:MM + refresh btn
         let hdr_cy = y + 18.0;
-        icons::draw_agy_mark(
+        self.draw_cached_icon(
             pixmap,
+            CachedIconId::AgyMark,
             (x + 9.0) * scale,
             hdr_cy * scale,
             16.5 * scale,
@@ -1392,7 +1520,7 @@ impl Renderer {
         // Clicking the header pool title/badge cycles pools when >1 pool exists
         if usage.pools.len() > 1 {
             let next_idx = (active_idx + 1) % usage.pools.len();
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x,
                 y: y + 4.0,
                 width: (badge_x + badge_w) - x,
@@ -1419,8 +1547,9 @@ impl Renderer {
             alpha,
             scale,
         );
-        icons::draw_reset(
+        self.draw_cached_icon(
             pixmap,
+            CachedIconId::Reset,
             (ref_x + ref_d * 0.5) * scale,
             (ref_y + ref_d * 0.5) * scale,
             11.5 * scale,
@@ -1428,7 +1557,7 @@ impl Renderer {
                 .text_primary
                 .with_alpha(if usage.loading { 0.48 } else { 0.88 } * alpha),
         );
-        state.hit_targets.push(HitTarget {
+        hits.targets.push(HitTarget {
             x: ref_x,
             y: ref_y,
             width: ref_d,
@@ -1503,7 +1632,7 @@ impl Renderer {
                 theme.text_primary.with_alpha(alpha),
                 scale,
             );
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x,
                 y: btn_y,
                 width: btn_w,
@@ -1627,7 +1756,7 @@ impl Renderer {
                         Rgba::rgb(255, 255, 255).with_alpha(if is_cur { 0.94 } else { 0.30 } * alpha),
                     );
                 }
-                state.hit_targets.push(HitTarget {
+                hits.targets.push(HitTarget {
                     x: rail_cx - 12.0,
                     y: dy - 4.0,
                     width: 22.0,
@@ -1647,7 +1776,8 @@ impl Renderer {
     fn draw_timer_page(
         &mut self,
         pixmap: &mut Pixmap,
-        state: &mut IslandState,
+        state: &IslandState,
+        hits: &mut UiHits,
         x: f32,
         y: f32,
         w: f32,
@@ -1655,7 +1785,7 @@ impl Renderer {
         alpha: f32,
         scale: f32,
     ) {
-        let theme = state.theme.clone();
+        let theme = &state.theme;
         let pointer = state.pointer_pos;
         let cy = y + h * 0.5;
 
@@ -1731,6 +1861,7 @@ impl Renderer {
         self.draw_stepper_pill(
             pixmap,
             state,
+            hits,
             step_x,
             work_y,
             step_w,
@@ -1746,6 +1877,7 @@ impl Renderer {
         self.draw_stepper_pill(
             pixmap,
             state,
+            hits,
             step_x,
             break_y,
             step_w,
@@ -1781,14 +1913,15 @@ impl Renderer {
             alpha,
             scale,
         );
-        icons::draw_reset(
+        self.draw_cached_icon(
             pixmap,
+            CachedIconId::Reset,
             (reset_x + reset_d * 0.5) * scale,
             (ctrl_y + reset_d * 0.5) * scale,
             14.5 * scale,
             theme.text_primary.with_alpha(0.92 * alpha),
         );
-        state.hit_targets.push(HitTarget {
+        hits.targets.push(HitTarget {
             x: reset_x,
             y: ctrl_y,
             width: reset_d,
@@ -1810,12 +1943,12 @@ impl Renderer {
             alpha,
             scale,
         );
-        icons::draw_play_pause(
+        self.draw_cached_icon(
             pixmap,
+            if state.pomodoro.running { CachedIconId::Pause } else { CachedIconId::Play },
             (start_x + 26.0) * scale,
             (ctrl_y + ctrl_h * 0.5) * scale,
             13.5 * scale,
-            state.pomodoro.running,
             theme.text_primary.with_alpha(alpha),
         );
         self.draw_text(
@@ -1828,7 +1961,7 @@ impl Renderer {
             theme.text_primary.with_alpha(alpha),
             scale,
         );
-        state.hit_targets.push(HitTarget {
+        hits.targets.push(HitTarget {
             x: start_x,
             y: ctrl_y,
             width: start_w,
@@ -1841,7 +1974,8 @@ impl Renderer {
     fn draw_stepper_pill(
         &mut self,
         pixmap: &mut Pixmap,
-        state: &mut IslandState,
+        state: &IslandState,
+        hits: &mut UiHits,
         x: f32,
         y: f32,
         w: f32,
@@ -1854,7 +1988,7 @@ impl Renderer {
         alpha: f32,
         scale: f32,
     ) {
-        let theme = state.theme.clone();
+        let theme = &state.theme;
         let pointer = state.pointer_pos;
         if let Some(p) = rounded_rect_path(x * scale, y * scale, w * scale, h * scale, (h * 0.5) * scale) {
             fill_path(
@@ -1919,7 +2053,7 @@ impl Renderer {
                 scale,
             );
             if !locked {
-                state.hit_targets.push(HitTarget {
+                hits.targets.push(HitTarget {
                     x: bx,
                     y: btn_y,
                     width: btn_d,
@@ -1938,7 +2072,8 @@ impl Renderer {
     fn draw_reminders_page(
         &mut self,
         pixmap: &mut Pixmap,
-        state: &mut IslandState,
+        state: &IslandState,
+        hits: &mut UiHits,
         x: f32,
         y: f32,
         w: f32,
@@ -1946,7 +2081,7 @@ impl Renderer {
         alpha: f32,
         scale: f32,
     ) {
-        let theme = state.theme.clone();
+        let theme = &state.theme;
         let pointer = state.pointer_pos;
         let pending_count = state.tasks.iter().filter(|t| !t.completed).count();
 
@@ -1979,7 +2114,7 @@ impl Renderer {
             theme.text_primary.with_alpha(alpha),
             scale,
         );
-        state.hit_targets.push(HitTarget {
+        hits.targets.push(HitTarget {
             x: plus_x,
             y: plus_y,
             width: plus_d,
@@ -2002,9 +2137,8 @@ impl Renderer {
         // Task rows (up to 4 rows + inline "New reminder" row at bottom, 26px each)
         let row_h = 26.0;
         let mut ry = y + 32.0;
-        let visible_tasks: Vec<_> = state.tasks.iter().take(4).cloned().collect();
 
-        for task in &visible_tasks {
+        for task in state.tasks.iter().take(4) {
             let row_hover = pointer.is_some_and(|(px, py)| {
                 px >= x && px <= x + w && py >= ry && py <= ry + row_h
             });
@@ -2091,14 +2225,14 @@ impl Renderer {
                     scale,
                 );
             }
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x: del_x,
                 y: ry,
                 width: del_w,
                 height: row_h,
                 action: HitAction::DeleteTask(task.id),
             });
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x,
                 y: ry,
                 width: w - del_w - 2.0,
@@ -2154,7 +2288,7 @@ impl Renderer {
                 },
                 scale,
             );
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x,
                 y: ry,
                 width: w,
@@ -2171,7 +2305,8 @@ impl Renderer {
     fn draw_shelf_page(
         &mut self,
         pixmap: &mut Pixmap,
-        state: &mut IslandState,
+        state: &IslandState,
+        hits: &mut UiHits,
         x: f32,
         y: f32,
         w: f32,
@@ -2179,7 +2314,7 @@ impl Renderer {
         alpha: f32,
         scale: f32,
     ) {
-        let theme = state.theme.clone();
+        let theme = &state.theme;
         let pointer = state.pointer_pos;
         let bar_h = 28.0;
 
@@ -2220,7 +2355,7 @@ impl Renderer {
                 Rgba::rgb(255, 255, 255).with_alpha((if active { 1.0 } else { 0.68 }) * alpha),
                 scale,
             );
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x: sx,
                 y: inner_y,
                 width: sw,
@@ -2264,13 +2399,14 @@ impl Renderer {
             let ic = Rgba::rgb(255, 255, 255).with_alpha((if active { 1.0 } else { 0.65 }) * alpha);
             let fcx = fx + fw * 0.5;
             let fcy = inner_y + inner_h * 0.5;
-            match flt {
-                ClipboardFilter::All => icons::draw_clipboard_icon(pixmap, fcx * scale, fcy * scale, 12.0 * scale, ic),
-                ClipboardFilter::Text => icons::draw_text_lines_icon(pixmap, fcx * scale, fcy * scale, 12.0 * scale, ic),
-                ClipboardFilter::Image => icons::draw_image_icon(pixmap, fcx * scale, fcy * scale, 12.0 * scale, ic),
-                ClipboardFilter::Files => icons::draw_file_icon(pixmap, fcx * scale, fcy * scale, 12.0 * scale, ic),
-            }
-            state.hit_targets.push(HitTarget {
+            let icon_id = match flt {
+                ClipboardFilter::All => CachedIconId::Clipboard,
+                ClipboardFilter::Text => CachedIconId::TextLines,
+                ClipboardFilter::Image => CachedIconId::Image,
+                ClipboardFilter::Files => CachedIconId::File,
+            };
+            self.draw_cached_icon(pixmap, icon_id, fcx * scale, fcy * scale, 12.0 * scale, ic);
+            hits.targets.push(HitTarget {
                 x: fx,
                 y: inner_y,
                 width: fw,
@@ -2302,15 +2438,16 @@ impl Renderer {
             );
         } else {
             draw_frosted_button(pixmap, trash_x, y, trash_w, bar_h, trash_hover, &theme, alpha, scale);
-            icons::draw_trash(
+            self.draw_cached_icon(
                 pixmap,
+                CachedIconId::Trash,
                 (trash_x + trash_w * 0.5) * scale,
                 (y + bar_h * 0.5) * scale,
                 13.0 * scale,
                 theme.text_primary.with_alpha(0.90 * alpha),
             );
         }
-        state.hit_targets.push(HitTarget {
+        hits.targets.push(HitTarget {
             x: trash_x,
             y,
             width: trash_w,
@@ -2329,7 +2466,6 @@ impl Renderer {
                 ClipboardFilter::Files => e.kind == ClipboardKind::Files,
             })
             .take(4)
-            .cloned()
             .collect();
 
         let cards_y = y + bar_h + 12.0;
@@ -2386,11 +2522,19 @@ impl Renderer {
             if let Some(bp) = rounded_rect_path(badge_x * scale, badge_y * scale, 16.0 * scale, 16.0 * scale, 5.0 * scale) {
                 fill_path(pixmap, &bp, tag_col.with_alpha(0.28 * alpha));
             }
-            match entry.kind {
-                ClipboardKind::Image => icons::draw_image_icon(pixmap, (badge_x + 8.0) * scale, (badge_y + 8.0) * scale, 10.0 * scale, tag_col.with_alpha(alpha)),
-                ClipboardKind::Files => icons::draw_file_icon(pixmap, (badge_x + 8.0) * scale, (badge_y + 8.0) * scale, 10.0 * scale, tag_col.with_alpha(alpha)),
-                ClipboardKind::Text => icons::draw_text_lines_icon(pixmap, (badge_x + 8.0) * scale, (badge_y + 8.0) * scale, 10.0 * scale, tag_col.with_alpha(alpha)),
-            }
+            let kind_icon = match entry.kind {
+                ClipboardKind::Image => CachedIconId::Image,
+                ClipboardKind::Files => CachedIconId::File,
+                ClipboardKind::Text => CachedIconId::TextLines,
+            };
+            self.draw_cached_icon(
+                pixmap,
+                kind_icon,
+                (badge_x + 8.0) * scale,
+                (badge_y + 8.0) * scale,
+                10.0 * scale,
+                tag_col.with_alpha(alpha),
+            );
             self.draw_text(
                 pixmap,
                 tag,
@@ -2416,7 +2560,7 @@ impl Renderer {
                 );
             }
 
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x: cx,
                 y: cards_y,
                 width: card_w,
@@ -2433,7 +2577,8 @@ impl Renderer {
     fn draw_calendar_page(
         &mut self,
         pixmap: &mut Pixmap,
-        state: &mut IslandState,
+        state: &IslandState,
+        hits: &mut UiHits,
         x: f32,
         y: f32,
         w: f32,
@@ -2441,7 +2586,7 @@ impl Renderer {
         alpha: f32,
         scale: f32,
     ) {
-        let theme = state.theme.clone();
+        let theme = &state.theme;
         let pointer = state.pointer_pos;
         let today = Local::now().date_naive();
         let view_year = state.calendar_year;
@@ -2508,7 +2653,7 @@ impl Renderer {
                 theme.text_primary.with_alpha(0.84 * alpha),
                 scale,
             );
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x: ax,
                 y,
                 width: arrow_w,
@@ -2607,7 +2752,7 @@ impl Renderer {
                 );
             }
 
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x: cx,
                 y: cy,
                 width: day_d,
@@ -2654,7 +2799,7 @@ impl Renderer {
                 theme.text_primary.with_alpha(alpha),
                 scale,
             );
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x: today_x,
                 y,
                 width: today_w,
@@ -2749,7 +2894,8 @@ impl Renderer {
     fn draw_notifications_page(
         &mut self,
         pixmap: &mut Pixmap,
-        state: &mut IslandState,
+        state: &IslandState,
+        hits: &mut UiHits,
         x: f32,
         y: f32,
         w: f32,
@@ -2757,7 +2903,7 @@ impl Renderer {
         alpha: f32,
         scale: f32,
     ) {
-        let theme = state.theme.clone();
+        let theme = &state.theme;
         let pointer = state.pointer_pos;
 
         self.draw_text(
@@ -2789,7 +2935,7 @@ impl Renderer {
                 theme.text_primary.with_alpha(alpha),
                 scale,
             );
-            state.hit_targets.push(HitTarget {
+            hits.targets.push(HitTarget {
                 x: clear_x,
                 y,
                 width: clear_w,
@@ -2825,11 +2971,10 @@ impl Renderer {
         let card_h = 52.0;
         let card_gap = 6.0;
         let start_y = y + 32.0;
-        let list: Vec<_> = state.recent_notifications.iter().take(2).cloned().collect();
 
-        for (i, n) in list.iter().enumerate() {
+        for (i, n) in state.recent_notifications.iter().take(2).enumerate() {
             let cy = start_y + (i as f32) * (card_h + card_gap);
-            state.hover_cards.push((x, cy, w, card_h));
+            hits.cards.push((x, cy, w, card_h));
             let hov = pointer.is_some_and(|(px, py)| {
                 px >= x && px <= x + w && py >= cy && py <= cy + card_h
             });
@@ -2848,8 +2993,9 @@ impl Renderer {
             if let Some(tp) = rounded_rect_path(tile_x * scale, tile_y * scale, 22.0 * scale, 22.0 * scale, 6.0 * scale) {
                 fill_path(pixmap, &tp, theme.signal_blue.with_alpha(0.32 * alpha));
             }
-            icons::draw_bell(
+            self.draw_cached_icon(
                 pixmap,
+                CachedIconId::Bell,
                 (tile_x + 11.0) * scale,
                 (tile_y + 11.0) * scale,
                 12.5 * scale,
@@ -3047,6 +3193,210 @@ impl Renderer {
         if bucket.insert(text.to_string(), cached).is_none() {
             self.text_cache_count += 1;
         }
+    }
+
+    fn draw_cached_icon(
+        &mut self,
+        pixmap: &mut Pixmap,
+        icon: CachedIconId,
+        cx_px: f32,
+        cy_px: f32,
+        size_px: f32,
+        color: Rgba,
+    ) {
+        if color.a == 0 || size_px <= 0.5 {
+            return;
+        }
+        let size_tenths = (size_px * 10.0).round().max(1.0) as u32;
+        let key = (icon, size_tenths);
+        let origin_x = cx_px.round() as i32;
+        let origin_y = cy_px.round() as i32;
+
+        if let Some(cached) = self.icon_cache.get(&key) {
+            blit_cached_text(pixmap, cached, origin_x, origin_y, color);
+            return;
+        }
+
+        // Rasterize the icon once into a tiny scratch pixmap in white; its alpha channel
+        // becomes a reusable coverage mask for any tint/opacity.
+        let dim = (size_px.ceil() as u32 + 12).max(16);
+        let half = (dim / 2) as f32;
+        let Some(mut scratch) = Pixmap::new(dim, dim) else {
+            return;
+        };
+        let white = Rgba::rgb(255, 255, 255);
+        match icon {
+            CachedIconId::Sun => icons::draw_sun(&mut scratch, half, half, size_px, white),
+            CachedIconId::Mic => icons::draw_mic(&mut scratch, half, half, size_px, white),
+            CachedIconId::MicMuted => icons::draw_mic_muted(&mut scratch, half, half, size_px, white),
+            CachedIconId::Play => icons::draw_play_pause(&mut scratch, half, half, size_px, false, white),
+            CachedIconId::Pause => icons::draw_play_pause(&mut scratch, half, half, size_px, true, white),
+            CachedIconId::Reset => icons::draw_reset(&mut scratch, half, half, size_px, white),
+            CachedIconId::Timer => icons::draw_timer_icon(&mut scratch, half, half, size_px, white),
+            CachedIconId::Clipboard => icons::draw_clipboard_icon(&mut scratch, half, half, size_px, white),
+            CachedIconId::Calendar => icons::draw_calendar_icon(&mut scratch, half, half, size_px, white),
+            CachedIconId::Usage => icons::draw_usage_icon(&mut scratch, half, half, size_px, white),
+            CachedIconId::AgyMark => icons::draw_agy_mark(&mut scratch, half, half, size_px, white),
+            CachedIconId::Bell => icons::draw_bell(&mut scratch, half, half, size_px, white),
+            CachedIconId::Check => icons::draw_check(&mut scratch, half, half, size_px, white),
+            CachedIconId::Bolt => icons::draw_bolt(&mut scratch, half, half, size_px, white),
+            CachedIconId::Trash => icons::draw_trash(&mut scratch, half, half, size_px, white),
+            CachedIconId::Shelf => icons::draw_shelf_icon(&mut scratch, half, half, size_px, white),
+            CachedIconId::Reminders => icons::draw_reminders_icon(&mut scratch, half, half, size_px, white),
+            CachedIconId::Image => icons::draw_image_icon(&mut scratch, half, half, size_px, white),
+            CachedIconId::File => icons::draw_file_icon(&mut scratch, half, half, size_px, white),
+            CachedIconId::TextLines => icons::draw_text_lines_icon(&mut scratch, half, half, size_px, white),
+        }
+
+        let data = scratch.data();
+        let dim_i = dim as i32;
+        let half_i = (dim / 2) as i32;
+        let mut min_x = dim_i;
+        let mut min_y = dim_i;
+        let mut max_x = -1i32;
+        let mut max_y = -1i32;
+
+        for y in 0..dim_i {
+            for x in 0..dim_i {
+                let a = data[((y * dim_i + x) * 4 + 3) as usize];
+                if a > 0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+
+        let cached = if max_x < min_x {
+            CachedText {
+                min_x: 0,
+                min_y: 0,
+                width: 0,
+                height: 0,
+                pixels: CachedPixels::Alpha(Vec::new()),
+                last_used: 0,
+            }
+        } else {
+            let cw = max_x - min_x + 1;
+            let ch = max_y - min_y + 1;
+            let mut mask = vec![0u8; (cw * ch) as usize];
+            for y in min_y..=max_y {
+                for x in min_x..=max_x {
+                    let a = data[((y * dim_i + x) * 4 + 3) as usize];
+                    mask[((y - min_y) * cw + (x - min_x)) as usize] = a;
+                }
+            }
+            CachedText {
+                min_x: min_x - half_i,
+                min_y: min_y - half_i,
+                width: cw,
+                height: ch,
+                pixels: CachedPixels::Alpha(mask),
+                last_used: 0,
+            }
+        };
+
+        blit_cached_text(pixmap, &cached, origin_x, origin_y, color);
+        if self.icon_cache.len() >= 128 {
+            self.icon_cache.clear();
+        }
+        self.icon_cache.insert(key, cached);
+    }
+}
+
+/// Builds a slim `FontSystem` loading only the configured family (regular/semibold/bold) plus
+/// sans-serif and emoji fallbacks via `fc-match`, avoiding indexing hundreds of unused system fonts.
+fn build_slim_font_system(font_family: &str) -> FontSystem {
+    let mut queries: Vec<String> = Vec::with_capacity(7);
+    let trimmed = font_family.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("sans serif") {
+        queries.push(trimmed.to_string());
+        queries.push(format!("{trimmed}:weight=semibold"));
+        queries.push(format!("{trimmed}:weight=bold"));
+    }
+    queries.push("sans-serif".to_string());
+    queries.push("sans-serif:weight=semibold".to_string());
+    queries.push("sans-serif:weight=bold".to_string());
+    queries.push("Noto Color Emoji".to_string());
+
+    let mut seen = HashSet::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for q in &queries {
+        if let Ok(out) = Command::new("fc-match")
+            .args(["--format=%{file}", q])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            && out.status.success()
+            && let Ok(raw) = String::from_utf8(out.stdout)
+        {
+            let p = PathBuf::from(raw.trim());
+            if p.is_file() && seen.insert(p.clone()) {
+                paths.push(p);
+            }
+        }
+    }
+
+    if paths.is_empty() {
+        return FontSystem::new();
+    }
+
+    let mut db = cosmic_text::fontdb::Database::new();
+    for path in &paths {
+        let _ = db.load_font_file(path);
+    }
+    if db.is_empty() {
+        return FontSystem::new();
+    }
+
+    let first_family = db
+        .faces()
+        .next()
+        .and_then(|f| f.families.first())
+        .map(|(name, _)| name.clone());
+    if let Some(first_family) = first_family {
+        db.set_sans_serif_family(first_family);
+    }
+
+    let locale = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LANG"))
+        .ok()
+        .and_then(|s| s.split('.').next().map(|l| l.replace('_', "-")))
+        .filter(|s| !s.is_empty() && s != "C" && s != "POSIX")
+        .unwrap_or_else(|| "en-US".to_string());
+
+    FontSystem::new_with_locale_and_db(locale, db)
+}
+
+/// Copies a pre-rendered capsule pixmap directly into a freshly cleared target pixmap.
+fn copy_pixmap_opaque(dst: &mut Pixmap, src: &Pixmap, dst_x: i32, dst_y: i32) {
+    let dw = dst.width() as i32;
+    let dh = dst.height() as i32;
+    let sw = src.width() as i32;
+    let sh = src.height() as i32;
+
+    let x0 = dst_x.max(0);
+    let y0 = dst_y.max(0);
+    let x1 = (dst_x + sw).min(dw);
+    let y1 = (dst_y + sh).min(dh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let src_data = src.data();
+    let dst_data = dst.data_mut();
+    let src_stride = (sw * 4) as usize;
+    let dst_stride = (dw * 4) as usize;
+    let copy_bytes = ((x1 - x0) * 4) as usize;
+    let src_x_off = ((x0 - dst_x) * 4) as usize;
+    let dst_x_off = (x0 * 4) as usize;
+
+    for row in y0..y1 {
+        let s_off = ((row - dst_y) as usize) * src_stride + src_x_off;
+        let d_off = (row as usize) * dst_stride + dst_x_off;
+        dst_data[d_off..d_off + copy_bytes]
+            .copy_from_slice(&src_data[s_off..s_off + copy_bytes]);
     }
 }
 

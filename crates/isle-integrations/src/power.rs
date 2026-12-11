@@ -4,7 +4,10 @@ use crate::recorder::{RecorderController, run_recorder_loop};
 use futures_util::StreamExt;
 use isle_core::{BatteryChargeState, BatteryStatus, RecorderConfig};
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use tracing::{debug, info, warn};
 use zbus::zvariant::OwnedValue;
 use zbus::{Connection, MessageStream, message::Type as MessageType, proxy};
@@ -56,50 +59,130 @@ trait UPowerDisplayDevice {
     fn state(&self) -> zbus::Result<u32>;
 }
 
-/// Spawns a single lightweight Tokio runtime thread hosting all async monitors:
-/// - PowerDevil ScreenBrightness
-/// - D-Bus BecomeMonitor (KDE osdService 0%/100% feedback + freedesktop Notifications Monitor mode)
+#[derive(Debug, Clone)]
+pub struct RuntimeMonitorOptions {
+    pub osd_enabled: bool,
+    pub notifications_enabled: bool,
+    pub clipboard_enabled: bool,
+    pub klipper_seed_only: bool,
+    pub recorder: RecorderConfig,
+}
+
+/// Async pipe I/O executor backed by the shared `isle-runtime` Tokio thread.
+/// Eliminates spawning a new OS thread per clipboard copy/paste and enforces hard timeouts.
+#[derive(Clone)]
+pub struct AsyncPipeIo {
+    handle: Option<tokio::runtime::Handle>,
+}
+
+impl AsyncPipeIo {
+    pub fn read_pipe_bounded<F>(
+        &self,
+        fd: OwnedFd,
+        max_bytes: usize,
+        timeout: Duration,
+        on_done: F,
+    ) where
+        F: FnOnce(Option<Vec<u8>>) + Send + 'static,
+    {
+        let Some(handle) = &self.handle else {
+            on_done(None);
+            return;
+        };
+        handle.spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let Ok(rx) = tokio::net::unix::pipe::Receiver::from_owned_fd(fd) else {
+                on_done(None);
+                return;
+            };
+            let mut limited = rx.take((max_bytes + 1) as u64);
+            let mut buf = Vec::new();
+            match tokio::time::timeout(timeout, limited.read_to_end(&mut buf)).await {
+                Ok(Ok(_)) if !buf.is_empty() && buf.len() <= max_bytes => on_done(Some(buf)),
+                _ => on_done(None),
+            }
+        });
+    }
+
+    pub fn write_pipe_all(&self, fd: OwnedFd, data: Arc<Vec<u8>>, timeout: Duration) {
+        let Some(handle) = &self.handle else {
+            return;
+        };
+        handle.spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let Ok(mut tx) = tokio::net::unix::pipe::Sender::from_owned_fd(fd) else {
+                return;
+            };
+            let _ = tokio::time::timeout(timeout, tx.write_all(&data)).await;
+        });
+    }
+}
+
+/// Spawns a single lightweight Tokio runtime thread hosting all enabled async monitors:
+/// - PowerDevil ScreenBrightness (when `osd_enabled`)
+/// - D-Bus BecomeMonitor (KDE osdService + freedesktop Notifications, gated by module flags)
 /// - UPower Battery
-/// - KDE Klipper Clipboard History
+/// - KDE Klipper Clipboard History (seed-only when native Wayland clipboard is active)
 /// - OBS WebSocket / Local Screen Recorder
 pub fn spawn_runtime_monitors(
-    recorder_cfg: RecorderConfig,
+    opts: RuntimeMonitorOptions,
     sink: EventSink,
-) -> (ClipboardController, RecorderController) {
+) -> (ClipboardController, RecorderController, AsyncPipeIo) {
     let (clipboard_ctrl, clipboard_rx) = ClipboardController::new();
     let (recorder_ctrl, recorder_rx) = RecorderController::new_channel();
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            warn!("failed to create tokio runtime for background monitors: {err}");
+            return (clipboard_ctrl, recorder_ctrl, AsyncPipeIo { handle: None });
+        }
+    };
+    let pipe_io = AsyncPipeIo {
+        handle: Some(rt.handle().clone()),
+    };
 
     thread::Builder::new()
         .name("isle-runtime".to_string())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    warn!("failed to create tokio runtime for background monitors: {err}");
-                    return;
-                }
-            };
-
             rt.block_on(async move {
                 let sink_b = sink.clone();
                 let sink_m = sink.clone();
                 let sink_p = sink.clone();
                 let sink_c = sink.clone();
                 tokio::join!(
-                    watch_screen_brightness(sink_b),
-                    watch_kde_dbus_monitor(sink_m),
+                    async move {
+                        if opts.osd_enabled {
+                            watch_screen_brightness(sink_b).await;
+                        }
+                    },
+                    async move {
+                        if opts.osd_enabled || opts.notifications_enabled {
+                            watch_kde_dbus_monitor(
+                                sink_m,
+                                opts.osd_enabled,
+                                opts.notifications_enabled,
+                            )
+                            .await;
+                        }
+                    },
                     watch_upower_battery(sink_p),
-                    watch_klipper_clipboard(sink_c, clipboard_rx),
-                    run_recorder_loop(recorder_cfg, sink, recorder_rx),
+                    async move {
+                        if opts.clipboard_enabled {
+                            watch_klipper_clipboard(sink_c, clipboard_rx, opts.klipper_seed_only)
+                                .await;
+                        }
+                    },
+                    run_recorder_loop(opts.recorder, sink, recorder_rx),
                 );
             });
         })
         .expect("failed to spawn isle-runtime thread");
 
-    (clipboard_ctrl, recorder_ctrl)
+    (clipboard_ctrl, recorder_ctrl, pipe_io)
 }
 
 /// Spawns a single lightweight Tokio runtime thread hosting only the D-Bus listeners.
@@ -127,9 +210,9 @@ pub fn spawn_dbus_monitors(sink: EventSink) -> ClipboardController {
                 let sink_c = sink;
                 tokio::join!(
                     watch_screen_brightness(sink_b),
-                    watch_kde_dbus_monitor(sink_m),
+                    watch_kde_dbus_monitor(sink_m, true, true),
                     watch_upower_battery(sink_p),
-                    watch_klipper_clipboard(sink_c, clipboard_rx),
+                    watch_klipper_clipboard(sink_c, clipboard_rx, false),
                 );
             });
         })
@@ -141,7 +224,7 @@ pub fn spawn_dbus_monitors(sink: EventSink) -> ClipboardController {
 /// Monitors incoming D-Bus method calls on a dedicated `BecomeMonitor` connection:
 /// 1. `org.kde.osdService` -> guarantees Volume & Brightness OSD feedback even at 100% / 0%.
 /// 2. `org.freedesktop.Notifications::Notify` -> non-invasive Monitor Mode alongside Plasma.
-async fn watch_kde_dbus_monitor(sink: EventSink) {
+async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifications: bool) {
     let conn = match Connection::session().await {
         Ok(c) => c,
         Err(err) => {
@@ -150,10 +233,16 @@ async fn watch_kde_dbus_monitor(sink: EventSink) {
         }
     };
 
-    let rules: Vec<&str> = vec![
-        "type='method_call',interface='org.kde.osdService'",
-        "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-    ];
+    let mut rules: Vec<&str> = Vec::with_capacity(2);
+    if watch_osd {
+        rules.push("type='method_call',interface='org.kde.osdService'");
+    }
+    if watch_notifications {
+        rules.push("type='method_call',interface='org.freedesktop.Notifications',member='Notify'");
+    }
+    if rules.is_empty() {
+        return;
+    }
     let call_res = conn
         .call_method(
             Some("org.freedesktop.DBus"),

@@ -52,7 +52,10 @@ impl TaskStore {
 
     fn init(conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS tasks (
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             CREATE TABLE IF NOT EXISTS tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
                 completed INTEGER NOT NULL DEFAULT 0,
@@ -63,7 +66,7 @@ impl TaskStore {
     }
 
     pub fn list(&self) -> Vec<TaskItem> {
-        let Ok(mut stmt) = self.conn.prepare(
+        let Ok(mut stmt) = self.conn.prepare_cached(
             "SELECT id, title, completed FROM tasks
              ORDER BY completed ASC, id DESC
              LIMIT 30",
@@ -86,10 +89,10 @@ impl TaskStore {
 
     pub fn add(&self, title: &str) -> rusqlite::Result<TaskItem> {
         let cleaned = title.trim();
-        self.conn.execute(
-            "INSERT INTO tasks (title, completed) VALUES (?1, 0)",
-            params![cleaned],
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("INSERT INTO tasks (title, completed) VALUES (?1, 0)")?;
+        stmt.execute(params![cleaned])?;
         let id = self.conn.last_insert_rowid();
         Ok(TaskItem {
             id,
@@ -99,22 +102,26 @@ impl TaskStore {
     }
 
     pub fn toggle(&self, id: i64) -> rusqlite::Result<()> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "UPDATE tasks SET completed = CASE WHEN completed = 0 THEN 1 ELSE 0 END WHERE id = ?1",
-            params![id],
         )?;
+        stmt.execute(params![id])?;
         Ok(())
     }
 
     pub fn delete(&self, id: i64) -> rusqlite::Result<()> {
-        self.conn
-            .execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("DELETE FROM tasks WHERE id = ?1")?;
+        stmt.execute(params![id])?;
         Ok(())
     }
 
     pub fn clear_completed(&self) -> rusqlite::Result<()> {
-        self.conn
-            .execute("DELETE FROM tasks WHERE completed != 0", [])?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("DELETE FROM tasks WHERE completed != 0")?;
+        stmt.execute([])?;
         Ok(())
     }
 }

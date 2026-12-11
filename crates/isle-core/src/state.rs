@@ -512,13 +512,11 @@ impl IslandState {
         let local = chrono::Local::now();
         let subsec_ms = u64::from(local.timestamp_subsec_millis()).min(999);
 
-        let mut next = if self.mode == IslandMode::Expanded {
-            Duration::from_millis((1000 - subsec_ms + 15).max(20))
-        } else {
-            let secs_left = u64::from(60u32.saturating_sub(local.second().min(59)));
-            let ms = secs_left.saturating_mul(1000).saturating_sub(subsec_ms) + 25;
-            Duration::from_millis(ms.clamp(50, 60_050))
-        };
+        // Both Idle and Expanded headers render HH:MM (minute precision); Pomodoro and live
+        // recording schedule their own 1Hz / pulse wakeups below.
+        let secs_left = u64::from(60u32.saturating_sub(local.second().min(59)));
+        let ms = secs_left.saturating_mul(1000).saturating_sub(subsec_ms) + 25;
+        let mut next = Duration::from_millis(ms.clamp(50, 60_050));
 
         if let Some((_, expires_at)) = &self.transient {
             let rem = expires_at

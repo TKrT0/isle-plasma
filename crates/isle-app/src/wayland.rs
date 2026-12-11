@@ -7,8 +7,9 @@ use isle_core::{
     TransientEvent, load_local_ics_event_days,
 };
 use isle_integrations::{
-    AgyUsageController, ClipboardController, ConfigWatcher, EventSink, RecorderController,
-    SystemEvent, spawn_agy_usage_monitor, spawn_audio_monitor, spawn_runtime_monitors,
+    AgyUsageController, AsyncPipeIo, ClipboardController, ConfigWatcher, EventSink,
+    RecorderController, RuntimeMonitorOptions, SystemEvent, spawn_agy_usage_monitor,
+    spawn_audio_monitor, spawn_runtime_monitors,
 };
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -119,7 +120,7 @@ pub struct IsleApp {
     frame_pending: bool,
     needs_redraw: bool,
     last_frame_instant: Instant,
-    last_blur_pill: Option<(PillRect, bool)>,
+    last_blur_key: Option<(i32, i32, i32, i32, i32, bool)>,
     last_input_rect: Option<isle_core::RectI32>,
     last_kbd_interactivity: KeyboardInteractivity,
     last_clock_key: (u32, u32),
@@ -131,7 +132,9 @@ pub struct IsleApp {
     pub state: IslandState,
     renderer: Renderer,
     clipboard: ClipboardController,
-    agy_usage: AgyUsageController,
+    pipe_io: AsyncPipeIo,
+    event_sink: EventSink,
+    agy_usage: Option<AgyUsageController>,
     recorder: RecorderController,
     task_store: Option<TaskStore>,
     _config_watcher: Option<ConfigWatcher>,
@@ -170,14 +173,19 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         debug!("org_kde_plasma_window_management not bound; fullscreen auto-hide inactive");
     }
 
-    let data_control_mgr = globals
-        .bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ())
-        .ok();
-    if data_control_mgr.is_some() {
-        info!("bound ext_data_control_manager_v1 (native Wayland image/file/text clipboard)");
+    let data_control_mgr = if config.modules.clipboard {
+        let mgr = globals
+            .bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ())
+            .ok();
+        if mgr.is_some() {
+            info!("bound ext_data_control_manager_v1 (native Wayland image/file/text clipboard)");
+        } else {
+            debug!("ext_data_control_manager_v1 not available; falling back to Klipper text-only");
+        }
+        mgr
     } else {
-        debug!("ext_data_control_manager_v1 not available; falling back to Klipper text-only");
-    }
+        None
+    };
 
     let fractional_mgr = globals
         .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
@@ -225,16 +233,38 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
 
     let config_watcher = ConfigWatcher::start(event_sink.clone());
     let _audio = spawn_audio_monitor(event_sink.clone());
-    let agy_usage = spawn_agy_usage_monitor(event_sink.clone());
-    let (clipboard, recorder) = spawn_runtime_monitors(config.recorder.clone(), event_sink);
+    let agy_usage = if config.modules.usage {
+        Some(spawn_agy_usage_monitor(event_sink.clone()))
+    } else {
+        None
+    };
+    let (clipboard, recorder, pipe_io) = spawn_runtime_monitors(
+        RuntimeMonitorOptions {
+            osd_enabled: config.modules.osd,
+            notifications_enabled: config.modules.notifications,
+            clipboard_enabled: config.modules.clipboard,
+            klipper_seed_only: data_control_mgr.is_some(),
+            recorder: config.recorder.clone(),
+        },
+        event_sink.clone(),
+    );
 
     let renderer = Renderer::new(&theme.font_family);
+    let tasks_enabled = config.modules.tasks;
+    let calendar_enabled = config.modules.calendar;
     let mut state = IslandState::new(config, theme);
-    let task_store = TaskStore::open_default();
-    if let Some(store) = &task_store {
-        state.tasks = store.list();
+    let task_store = if tasks_enabled {
+        let store = TaskStore::open_default();
+        if let Some(s) = &store {
+            state.tasks = s.list();
+        }
+        store
+    } else {
+        None
+    };
+    if calendar_enabled {
+        state.calendar_event_days = load_local_ics_event_days();
     }
-    state.calendar_event_days = load_local_ics_event_days();
 
     let mut event_loop: EventLoop<'static, IsleApp> = EventLoop::try_new()?;
     let loop_handle: LoopHandle<'static, IsleApp> = event_loop.handle();
@@ -270,7 +300,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         frame_pending: false,
         needs_redraw: true,
         last_frame_instant: Instant::now(),
-        last_blur_pill: None,
+        last_blur_key: None,
         last_input_rect: None,
         last_kbd_interactivity: KeyboardInteractivity::None,
         last_clock_key: (99, 99),
@@ -281,6 +311,8 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         state,
         renderer,
         clipboard,
+        pipe_io,
+        event_sink,
         agy_usage,
         recorder,
         task_store,
@@ -420,11 +452,23 @@ impl IsleApp {
             self.recorder.update_config(new_cfg.recorder.clone());
         }
         self.renderer.set_font_family(&new_theme.font_family);
+        if new_cfg.modules.usage && self.agy_usage.is_none() {
+            self.agy_usage = Some(spawn_agy_usage_monitor(self.event_sink.clone()));
+        }
+        if new_cfg.modules.tasks && self.task_store.is_none() {
+            if let Some(store) = TaskStore::open_default() {
+                self.state.tasks = store.list();
+                self.task_store = Some(store);
+            }
+        }
+        if new_cfg.modules.calendar && self.state.calendar_event_days.is_empty() {
+            self.state.calendar_event_days = load_local_ics_event_days();
+        }
         self.state.apply(
             IslandCommand::ReloadConfig(Box::new(new_cfg), Box::new(new_theme)),
             now,
         );
-        self.last_blur_pill = None;
+        self.last_blur_key = None;
         self.last_input_rect = None;
         self.schedule_draw(qh);
         self.ensure_timer_within(now, qh);
@@ -529,11 +573,7 @@ impl IsleApp {
         let pulsing = self.state.has_ambient_pulse();
 
         let local = chrono::Local::now();
-        let clock_key = if self.state.mode == IslandMode::Expanded {
-            (local.minute(), local.second())
-        } else {
-            (local.minute(), 0)
-        };
+        let clock_key = (local.hour(), local.minute());
         let clock_changed = clock_key != self.last_clock_key;
         if clock_changed {
             self.last_clock_key = clock_key;
@@ -557,7 +597,12 @@ impl IsleApp {
                 self.clip_store.clear();
             }
             if let Some(force) = self.state.pending_agy_refresh.take() {
-                self.agy_usage.request_refresh(force);
+                if self.agy_usage.is_none() && self.state.config.modules.usage {
+                    self.agy_usage = Some(spawn_agy_usage_monitor(self.event_sink.clone()));
+                }
+                if let Some(agy) = &self.agy_usage {
+                    agy.request_refresh(force);
+                }
             }
             if let Some(action) = self.state.pending_recorder_action.take() {
                 self.recorder.send_action(action);
@@ -679,14 +724,46 @@ impl IsleApp {
         }
 
         // 2. Native KWin blur region via ext_background_effect_v1.
+        // Quantize to 4px steps during fast spring morphs to avoid forcing KWin to rebuild
+        // ~64 scanline rects 60 times/sec; snap to exact 1px geometry once springs settle.
         let want_blur = self.blur_capable && self.state.theme.blur_enabled && !pill.is_empty();
-        let blur_key = (pill, want_blur);
-        if self.last_blur_pill != Some(blur_key)
+        let animating = self.state.is_animating();
+        let quant = |v: f32, step: i32| -> i32 { ((v.round() as i32) / step) * step };
+        let (bx, by, bw, bh, br) = if want_blur {
+            if animating {
+                (
+                    quant(pill.x, 2),
+                    pill.y.round() as i32,
+                    quant(pill.width, 4).max(4),
+                    quant(pill.height, 4).max(4),
+                    quant(pill.radius, 4),
+                )
+            } else {
+                (
+                    pill.x.round() as i32,
+                    pill.y.round() as i32,
+                    pill.width.round() as i32,
+                    pill.height.round() as i32,
+                    pill.radius.round() as i32,
+                )
+            }
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+        let blur_key = (bx, by, bw, bh, br, want_blur);
+        if self.last_blur_key != Some(blur_key)
             && let Some(bg_surface) = &self.bg_effect_surface
         {
             if want_blur {
+                let q_pill = PillRect {
+                    x: bx as f32,
+                    y: by as f32,
+                    width: bw as f32,
+                    height: bh as f32,
+                    radius: br as f32,
+                };
                 if let Ok(region) = Region::new(&self.compositor_state) {
-                    for r in pill.blur_region_rects() {
+                    for r in q_pill.blur_region_rects() {
                         region.add(r.x, r.y, r.width, r.height);
                     }
                     bg_surface.set_blur_region(Some(region.wl_region()));
@@ -694,7 +771,7 @@ impl IsleApp {
             } else {
                 bg_surface.set_blur_region(None);
             }
-            self.last_blur_pill = Some(blur_key);
+            self.last_blur_key = Some(blur_key);
         }
     }
 
@@ -1065,7 +1142,7 @@ impl Dispatch<ExtBackgroundEffectManagerV1, ()> for IsleApp {
             debug!("ext_background_effect_manager_v1 blur capability = {capable}");
             if state.blur_capable != capable {
                 state.blur_capable = capable;
-                state.last_blur_pill = None;
+                state.last_blur_key = None;
                 state.schedule_draw(qh);
             }
         }
@@ -1224,9 +1301,11 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for IsleApp {
             ext_data_control_device_v1::Event::Selection { id } => {
                 if let Some(offer) = id {
                     let tx = state.clip_tx.clone();
-                    state.clip_store.begin_capture(offer, move |clip| {
-                        let _ = tx.send(clip);
-                    });
+                    state
+                        .clip_store
+                        .begin_capture(offer, &state.pipe_io, move |clip| {
+                            let _ = tx.send(clip);
+                        });
                     // Flush receive() request immediately so the source app starts writing to our pipe.
                     let _ = conn.flush();
                 }
@@ -1275,7 +1354,9 @@ impl Dispatch<ExtDataControlSourceV1, ()> for IsleApp {
     ) {
         match event {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                state.clip_store.handle_send(&proxy.id(), &mime_type, fd);
+                state
+                    .clip_store
+                    .handle_send(&proxy.id(), &mime_type, fd, &state.pipe_io);
             }
             ext_data_control_source_v1::Event::Cancelled => {
                 state.clip_store.handle_cancelled(&proxy.id());
