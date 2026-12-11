@@ -186,7 +186,7 @@ impl Renderer {
             tx += tw + 3.0;
         }
 
-        // Right side of header: mini timer ring (if running) + "Jue 10 dic" + bold "10:54" (exact zickrian/isle header)
+        // ── Right side of header: [record button] [clock chip: (pomodoro ring) date · time] ──
         let now = clock::now();
         let time_str = now.format("%H:%M").to_string();
         let date_str = format!(
@@ -195,24 +195,67 @@ impl Renderer {
             now.day(),
             spanish_month_short(now.month())
         );
+        let date_w = self.text_width(&date_str, 12.0, false, scale);
+        let time_w = self.text_width(&time_str, 12.2, true, scale);
+        let char_w = |text: &str, size: f32| text.chars().count() as f32 * size * 0.6;
+        let row_cy = tab_y + tab_h * 0.5;
+        let white = Rgba::rgb(255, 255, 255);
 
-        let right_edge = pill.x + pill.width - 20.0;
-        let time_x = right_edge - 42.0;
-        let date_x = time_x - 74.0;
+        // Clock chip: a soft glass capsule, the pomodoro ring inside only while it runs.
+        let ring_w = if state.pomodoro.running { 18.0 } else { 0.0 };
+        let chip_w = 12.0 + ring_w + date_w + 14.0 + time_w + 12.0;
+        let chip_x = pill.x + pill.width - 16.0 - chip_w;
+        if let Some(chip) = rounded_rect_path(
+            chip_x * scale,
+            tab_y * scale,
+            chip_w * scale,
+            tab_h * scale,
+            (tab_h * 0.5) * scale,
+        ) {
+            fill_path(pixmap, &chip, white.with_alpha(0.07 * alpha));
+        }
+        let mut cx = chip_x + 12.0;
+        if state.pomodoro.running {
+            icons::draw_progress_ring(
+                pixmap,
+                (cx + 6.0) * scale,
+                row_cy * scale,
+                6.0 * scale,
+                1.8 * scale,
+                state.pomodoro.progress(),
+                white.with_alpha(0.22 * alpha),
+                if state.pomodoro.is_break {
+                    theme.signal_blue
+                } else {
+                    theme.signal_green
+                }
+                .with_alpha(alpha),
+            );
+            cx += ring_w;
+        }
         self.draw_text(
             pixmap,
             &date_str,
-            date_x,
+            cx,
             tab_y + 5.5,
             12.0,
             false,
-            Rgba::rgb(255, 255, 255).with_alpha(0.86 * alpha),
+            white.with_alpha(0.72 * alpha),
             scale,
         );
+        cx += date_w + 7.0;
+        draw_circle(
+            pixmap,
+            cx * scale,
+            row_cy * scale,
+            1.4 * scale,
+            white.with_alpha(0.35 * alpha),
+        );
+        cx += 7.0;
         self.draw_text(
             pixmap,
             &time_str,
-            time_x,
+            cx,
             tab_y + 5.5,
             12.2,
             true,
@@ -220,94 +263,89 @@ impl Renderer {
             scale,
         );
 
-        // Mini timer ring beside date (just like the circle next to "Sat 7 Nov 10:54" in zickrian/isle!)
-        let ring_cx = date_x - 16.0;
-        let ring_cy = tab_y + tab_h * 0.5;
-        icons::draw_progress_ring(
-            pixmap,
-            ring_cx * scale,
-            ring_cy * scale,
-            6.0 * scale,
-            1.8 * scale,
-            if state.pomodoro.running {
-                state.pomodoro.progress()
-            } else {
-                0.0
-            },
-            Rgba::rgb(255, 255, 255).with_alpha(0.28 * alpha),
-            if state.pomodoro.is_break {
-                theme.signal_blue
-            } else {
-                theme.signal_green
-            }
-            .with_alpha(alpha),
-        );
-
-        // Quick 1-click Record / Stop button in the header (controls OBS when open, else gpu-screen-recorder / Spectacle)
+        // Record button: the classic ring-and-dot glyph; while recording it turns into a red
+        // capsule with a stop square and the elapsed time.
         if state.config.recorder.enabled {
-            let rec_d = 22.0;
-            let rec_x = ring_cx - 10.0 - rec_d;
-            let rec_y = ring_cy - rec_d * 0.5;
-            let rec_cx = rec_x + rec_d * 0.5;
+            let rec = state.recording_active.as_ref();
+            let elapsed =
+                rec.map(|r| format!("{:02}:{:02}", r.elapsed_secs / 60, r.elapsed_secs % 60));
+            let rec_w = elapsed
+                .as_ref()
+                .map_or(tab_h, |e| 30.0 + char_w(e, 11.6) + 10.0);
+            let rec_x = chip_x - 6.0 - rec_w;
             let rec_hov = pointer.is_some_and(|(px, py)| {
-                px >= rec_x && px <= rec_x + rec_d && py >= rec_y && py <= rec_y + rec_d
+                px >= rec_x && px <= rec_x + rec_w && py >= tab_y && py <= tab_y + tab_h
             });
-            let is_rec = state.recording_active.is_some();
-
+            let red = theme.calendar_today_bg;
+            let bg = if rec.is_some() {
+                red.with_alpha(if rec_hov { 0.42 } else { 0.28 } * alpha)
+            } else {
+                white.with_alpha(if rec_hov { 0.14 } else { 0.07 } * alpha)
+            };
             if let Some(bg_p) = rounded_rect_path(
                 rec_x * scale,
-                rec_y * scale,
-                rec_d * scale,
-                rec_d * scale,
-                (rec_d * 0.5) * scale,
+                tab_y * scale,
+                rec_w * scale,
+                tab_h * scale,
+                (tab_h * 0.5) * scale,
             ) {
-                let bg = if is_rec {
-                    theme
-                        .calendar_today_bg
-                        .with_alpha(if rec_hov { 0.46 } else { 0.30 } * alpha)
-                } else if rec_hov {
-                    Rgba::rgb(255, 255, 255).with_alpha(0.16 * alpha)
-                } else {
-                    Rgba::rgb(255, 255, 255).with_alpha(0.08 * alpha)
-                };
                 fill_path(pixmap, &bg_p, bg);
             }
-
-            if is_rec {
-                if let Some(sq) = rounded_rect_path(
-                    (rec_cx - 3.6) * scale,
-                    (ring_cy - 3.6) * scale,
-                    7.2 * scale,
-                    7.2 * scale,
-                    1.8 * scale,
-                ) {
-                    fill_path(
+            match &elapsed {
+                Some(text) => {
+                    let sq_cx = rec_x + 15.0;
+                    if let Some(sq) = rounded_rect_path(
+                        (sq_cx - 4.0) * scale,
+                        (row_cy - 4.0) * scale,
+                        8.0 * scale,
+                        8.0 * scale,
+                        2.0 * scale,
+                    ) {
+                        fill_path(pixmap, &sq, white.with_alpha(0.96 * alpha));
+                    }
+                    self.draw_text(
                         pixmap,
-                        &sq,
-                        Rgba::rgb(255, 255, 255).with_alpha(0.96 * alpha),
+                        text,
+                        rec_x + 27.0,
+                        tab_y + 6.0,
+                        11.6,
+                        true,
+                        white.with_alpha(0.95 * alpha),
+                        scale,
                     );
                 }
-            } else {
-                // Red record dot inside subtle outer ring (brighter when OBS is linked!)
-                let dot_a = if state.obs_connected || rec_hov {
-                    0.96
-                } else {
-                    0.78
-                };
-                draw_circle(
-                    pixmap,
-                    rec_cx * scale,
-                    ring_cy * scale,
-                    3.8 * scale,
-                    theme.calendar_today_bg.with_alpha(dot_a * alpha),
-                );
+                None => {
+                    let rcx = rec_x + rec_w * 0.5;
+                    icons::draw_progress_ring(
+                        pixmap,
+                        rcx * scale,
+                        row_cy * scale,
+                        6.5 * scale,
+                        1.4 * scale,
+                        0.0,
+                        white.with_alpha(if rec_hov { 0.85 } else { 0.55 } * alpha),
+                        white.with_alpha(0.0),
+                    );
+                    draw_circle(
+                        pixmap,
+                        rcx * scale,
+                        row_cy * scale,
+                        3.6 * scale,
+                        red.with_alpha(
+                            if state.obs_connected || rec_hov {
+                                1.0
+                            } else {
+                                0.85
+                            } * alpha,
+                        ),
+                    );
+                }
             }
-
             hits.targets.push(HitTarget {
                 x: rec_x - 2.0,
-                y: rec_y - 2.0,
-                width: rec_d + 4.0,
-                height: rec_d + 4.0,
+                y: tab_y - 2.0,
+                width: rec_w + 4.0,
+                height: tab_h + 4.0,
                 action: HitAction::RecordingToggle,
             });
         }

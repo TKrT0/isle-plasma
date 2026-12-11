@@ -575,3 +575,15 @@ fn snapshot_status_devices() {
     };
     assert_snapshot("status-devices", &render_status(&view, &st.theme, 1.0));
 }
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_expanded_header_busy() {
+    // Header while recording and with the pomodoro running.
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::PomodoroToggle, t0);
+    st.apply(IslandCommand::SetRecording(Some(recording())), t0);
+    st.apply(IslandCommand::ToggleExpand, t0);
+    st.apply(IslandCommand::SelectTab(ExpandedTab::Control), t0);
+    assert_snapshot("expanded-header-busy", &render(&mut st, t0, 1.0));
+}

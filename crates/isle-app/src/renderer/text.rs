@@ -14,9 +14,9 @@ impl Renderer {
         bold: bool,
         color: Rgba,
         scale: f32,
-    ) {
+    ) -> f32 {
         if color.a == 0 || text.is_empty() {
-            return;
+            return 0.0;
         }
         let font_px = font_size_logical * scale;
         let style_key = (((font_px * 100.0).round().max(1.0) as u32) << 1) | u32::from(bold);
@@ -34,7 +34,7 @@ impl Renderer {
         {
             entry.last_used = current_gen;
             blit_cached_text(pixmap, entry, origin_x, origin_y, color);
-            return;
+            return (entry.min_x + entry.width) as f32 / scale;
         }
 
         // Cache miss: shape & rasterize once with white base color so monochrome text is reusable across all colors/alphas.
@@ -136,6 +136,7 @@ impl Renderer {
         };
 
         blit_cached_text(pixmap, &cached, origin_x, origin_y, color);
+        let ink_w = (cached.min_x + cached.width) as f32 / scale;
 
         // Keep cache bounded (~256 unique strings, < ~400 KB) by evicting cold entries.
         if self.text_cache_count >= 256 {
@@ -157,6 +158,28 @@ impl Renderer {
         if bucket.insert(text.to_string(), cached).is_none() {
             self.text_cache_count += 1;
         }
+        ink_w
+    }
+
+    /// Logical width of `text` as `draw_text` renders it (shaped once, then cached).
+    pub(in crate::renderer) fn text_width(
+        &mut self,
+        text: &str,
+        font_size_logical: f32,
+        bold: bool,
+        scale: f32,
+    ) -> f32 {
+        let mut probe = Pixmap::new(1, 1).expect("1x1 pixmap");
+        self.draw_text(
+            &mut probe,
+            text,
+            -10_000.0,
+            0.0,
+            font_size_logical,
+            bold,
+            Rgba::rgb(255, 255, 255),
+            scale,
+        )
     }
 
     pub(in crate::renderer) fn draw_cached_icon(
