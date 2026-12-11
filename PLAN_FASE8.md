@@ -12,16 +12,16 @@ Objetivo: retirar el panel superior de Plasma (bandeja, reloj y adornos) y que *
 | OSD de volumen / brillo / batería | isle ✅ |
 | Reproductor | Punchi Dock (píldora de música) ✅ |
 | Lista de ventanas / apps | Punchi Dock ✅ |
-| Wi-Fi, Bluetooth | **8.2** |
-| Volumen (deslizador y salida), brillo | **8.2** |
-| Perfil de energía, luz nocturna | **8.2** |
-| Batería (detalle) | **8.2** |
-| Iconos de apps (`vicinae`, `Cachy-Update`, futuras Discord/Steam…) | **8.3** |
-| Unidades USB (device notifier) | **8.5** |
-| Distribución de teclado | **8.5** (solo si hay más de una) |
-| KDE Connect | **8.5** (opcional) |
-| Indicador de cámara | **8.5** |
-| Escritorios virtuales / actividades | **8.4** (hoy: 1 escritorio, 1 actividad) |
+| Wi-Fi, Bluetooth | **8.2** ✅ |
+| Volumen (deslizador y salida), brillo | **8.2** ✅ |
+| Perfil de energía, luz nocturna | **8.2** ✅ |
+| Batería (detalle) | **8.2** ✅ |
+| Iconos de apps (`vicinae`, `Cachy-Update`, futuras Discord/Steam…) | **8.3** ✅ (clic real pendiente de probar a mano) |
+| Unidades USB (device notifier) | **8.5** ✅ (probado con datos simulados; falta una memoria real) |
+| Distribución de teclado | **8.5** ✅ (oculto: hay una sola) |
+| KDE Connect | **8.5** ✅ |
+| Indicador de cámara | **8.5** ✅ |
+| Escritorios virtuales / actividades | **8.4** ✅ (oculto con 1 y 1) |
 | Tiempo | Punchi Dock (tarjeta de tiempo) / fuera de alcance |
 
 Servicios comprobados: `org.kde.StatusNotifierWatcher` lo sirve **kded6** (sobrevive sin el panel), NetworkManager, BlueZ, `net.hadess.PowerProfiles`, UDisks2, `org.kde.KWin.NightLight`, `org.kde.ScreenBrightness`, `org.kde.keyboard`, `org.kde.ActivityManager` y `kdeconnectd` están activos.
