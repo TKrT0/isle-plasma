@@ -1,7 +1,8 @@
 use crate::clipboard::{ClipboardController, watch_klipper_clipboard};
 use crate::events::{EventSink, SystemEvent};
+use crate::recorder::{RecorderController, run_recorder_loop};
 use futures_util::StreamExt;
-use isle_core::{BatteryChargeState, BatteryStatus};
+use isle_core::{BatteryChargeState, BatteryStatus, RecorderConfig};
 use std::collections::HashMap;
 use std::thread;
 use tracing::{debug, info, warn};
@@ -55,11 +56,53 @@ trait UPowerDisplayDevice {
     fn state(&self) -> zbus::Result<u32>;
 }
 
-/// Spawns a single lightweight Tokio runtime thread hosting all async D-Bus listeners:
+/// Spawns a single lightweight Tokio runtime thread hosting all async monitors:
 /// - PowerDevil ScreenBrightness
 /// - D-Bus BecomeMonitor (KDE osdService 0%/100% feedback + freedesktop Notifications Monitor mode)
 /// - UPower Battery
 /// - KDE Klipper Clipboard History
+/// - OBS WebSocket / Local Screen Recorder
+pub fn spawn_runtime_monitors(
+    recorder_cfg: RecorderConfig,
+    sink: EventSink,
+) -> (ClipboardController, RecorderController) {
+    let (clipboard_ctrl, clipboard_rx) = ClipboardController::new();
+    let (recorder_ctrl, recorder_rx) = RecorderController::new_channel();
+
+    thread::Builder::new()
+        .name("isle-runtime".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    warn!("failed to create tokio runtime for background monitors: {err}");
+                    return;
+                }
+            };
+
+            rt.block_on(async move {
+                let sink_b = sink.clone();
+                let sink_m = sink.clone();
+                let sink_p = sink.clone();
+                let sink_c = sink.clone();
+                tokio::join!(
+                    watch_screen_brightness(sink_b),
+                    watch_kde_dbus_monitor(sink_m),
+                    watch_upower_battery(sink_p),
+                    watch_klipper_clipboard(sink_c, clipboard_rx),
+                    run_recorder_loop(recorder_cfg, sink, recorder_rx),
+                );
+            });
+        })
+        .expect("failed to spawn isle-runtime thread");
+
+    (clipboard_ctrl, recorder_ctrl)
+}
+
+/// Spawns a single lightweight Tokio runtime thread hosting only the D-Bus listeners.
 pub fn spawn_dbus_monitors(sink: EventSink) -> ClipboardController {
     let (clipboard_ctrl, clipboard_rx) = ClipboardController::new();
 

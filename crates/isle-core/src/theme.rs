@@ -63,7 +63,7 @@ impl Rgba {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTheme {
     pub preset: ThemePreset,
     pub blur_enabled: bool,

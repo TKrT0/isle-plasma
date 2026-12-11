@@ -11,5 +11,5 @@ pub use audio::{AudioController, spawn_audio_monitor};
 pub use clipboard::ClipboardController;
 pub use config_watch::ConfigWatcher;
 pub use events::{EventSink, SystemEvent};
-pub use power::spawn_dbus_monitors;
+pub use power::{spawn_dbus_monitors, spawn_runtime_monitors};
 pub use recorder::{RecorderController, spawn_recorder_monitor};

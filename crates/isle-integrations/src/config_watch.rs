@@ -51,10 +51,10 @@ impl ConfigWatcher {
                 return;
             }
 
-            // Coalesce rapid editor save bursts (e.g. write temp -> rename)
+            // Light 60ms coalesce; trailing-edge 300ms debounce & diff check happen on the event loop.
             let now = Instant::now();
             if let Ok(mut guard) = last_emit.lock() {
-                if now.duration_since(*guard) < Duration::from_millis(250) {
+                if now.duration_since(*guard) < Duration::from_millis(60) {
                     return;
                 }
                 *guard = now;

@@ -61,7 +61,7 @@ impl PositionAnchor {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PositionConfig {
     /// Screen anchor: "top-center" | "top-left" | "top-right" | "bottom-center" | "bottom-left" | "bottom-right"
@@ -86,7 +86,7 @@ impl Default for PositionConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
     /// Target output: "primary" or a connector name (e.g. "DP-1", "eDP-1").
@@ -120,7 +120,7 @@ impl Default for GeneralConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
     pub preset: ThemePreset,
@@ -167,7 +167,7 @@ impl Default for ThemeConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModulesConfig {
     pub osd: bool,
@@ -206,7 +206,7 @@ pub enum RecorderBackend {
     Spectacle,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecorderConfig {
     pub enabled: bool,
@@ -234,7 +234,7 @@ impl Default for RecorderConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub general: GeneralConfig,
@@ -317,6 +317,11 @@ impl Config {
                 } else if let Err(err) = fs::write(&path, DEFAULT_CONFIG_TOML) {
                     warn!("could not write default config {}: {err}", path.display());
                 } else {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                    }
                     info!("created default config at {}", path.display());
                 }
             }

@@ -8,7 +8,8 @@ Type=simple
 ExecStart=%h/.local/bin/isle
 Restart=on-failure
 RestartSec=2
-Environment=RUST_LOG=info
+Nice=5
+Environment=RUST_LOG=warn
 
 [Install]
 WantedBy=plasma-workspace.target

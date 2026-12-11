@@ -8,17 +8,76 @@ use isle_core::{
     BatteryChargeState, ClipboardFilter, ClipboardKind, ExpandedTab, IslandMode, IslandState,
     PillRect, ResolvedTheme, Rgba, TransientEvent,
 };
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, Rect,
     SpreadMode, Transform,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+impl PixelRect {
+    pub fn is_empty(self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    pub fn width(self) -> i32 {
+        self.x1.saturating_sub(self.x0) as i32
+    }
+
+    pub fn height(self) -> i32 {
+        self.y1.saturating_sub(self.y0) as i32
+    }
+}
+
+enum CachedPixels {
+    Alpha(Vec<u8>),
+    Rgba(Vec<u8>),
+}
+
+struct CachedText {
+    min_x: i32,
+    min_y: i32,
+    width: i32,
+    height: i32,
+    pixels: CachedPixels,
+    last_used: u64,
+}
+
 pub struct Renderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
     font_family: String,
     pixmap: Option<Pixmap>,
+    last_buf_dims: (u32, u32),
+    pixmap_dirty: Option<PixelRect>,
+    last_committed_dirty: Option<PixelRect>,
+    slot_dirty: HashMap<usize, PixelRect>,
+    text_cache: HashMap<u32, HashMap<String, CachedText>>,
+    text_cache_count: usize,
+    text_cache_gen: u64,
 }
 
 impl Renderer {
@@ -28,15 +87,26 @@ impl Renderer {
             swash_cache: SwashCache::new(),
             font_family: font_family.to_string(),
             pixmap: None,
+            last_buf_dims: (0, 0),
+            pixmap_dirty: None,
+            last_committed_dirty: None,
+            slot_dirty: HashMap::new(),
+            text_cache: HashMap::new(),
+            text_cache_count: 0,
+            text_cache_gen: 0,
         }
     }
 
     pub fn set_font_family(&mut self, font_family: &str) {
-        self.font_family = font_family.to_string();
+        if self.font_family != font_family {
+            self.font_family = font_family.to_string();
+            self.text_cache.clear();
+            self.text_cache_count = 0;
+        }
     }
 
     /// Renders the current island frame into `dst_argb8888` (Wayland premultiplied BGRA little-endian)
-    /// and returns the current logical `PillRect` for input/blur region synchronization.
+    /// and returns `(PillRect, Option<PixelRect>)` for input/blur region sync and minimal buffer damage.
     pub fn render(
         &mut self,
         state: &mut IslandState,
@@ -44,8 +114,16 @@ impl Renderer {
         buf_w: u32,
         buf_h: u32,
         scale: f32,
-    ) -> PillRect {
+    ) -> (PillRect, Option<PixelRect>) {
         state.hit_targets.clear();
+        state.hover_cards.clear();
+
+        if self.last_buf_dims != (buf_w, buf_h) {
+            self.last_buf_dims = (buf_w, buf_h);
+            self.slot_dirty.clear();
+            self.pixmap_dirty = None;
+            self.last_committed_dirty = None;
+        }
 
         let reuse = self
             .pixmap
@@ -53,39 +131,57 @@ impl Renderer {
             .is_some_and(|p| p.width() == buf_w && p.height() == buf_h);
         if !reuse {
             self.pixmap = Pixmap::new(buf_w, buf_h);
+            self.pixmap_dirty = None;
         }
         let Some(mut pixmap) = self.pixmap.take() else {
             dst_argb8888.fill(0);
-            return PillRect {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-                radius: 0.0,
-            };
+            return (
+                PillRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                    radius: 0.0,
+                },
+                None,
+            );
         };
-        pixmap.fill(Color::TRANSPARENT);
+
+        let row_stride = (buf_w * 4) as usize;
+        if let Some(prev) = self.pixmap_dirty.take() {
+            clear_rgba_rect(pixmap.data_mut(), row_stride, prev);
+        }
 
         let pill = state.current_pill();
         let vis = state.opacity_spring.value.clamp(0.0, 1.0);
 
-        if !pill.is_empty() && vis > 0.01 {
+        let cur_dirty = if !pill.is_empty() && vis > 0.01 {
             self.draw_island(&mut pixmap, state, pill, vis, scale);
-        }
-
-        // Convert only the active pill bounding box (+ shadow padding) from premultiplied RGBA -> Wayland Argb8888 (BGRA).
-        dst_argb8888.fill(0);
-        if !pill.is_empty() && vis > 0.01 {
             let pad = 14.0 * scale;
             let x0 = ((pill.x * scale - pad).floor().max(0.0) as u32).min(buf_w);
             let y0 = ((pill.y * scale - pad).floor().max(0.0) as u32).min(buf_h);
             let x1 = (((pill.x + pill.width) * scale + pad).ceil().max(0.0) as u32).min(buf_w);
             let y1 = (((pill.y + pill.height) * scale + pad).ceil().max(0.0) as u32).min(buf_h);
+            let r = PixelRect { x0, y0, x1, y1 };
+            if r.is_empty() { None } else { Some(r) }
+        } else {
+            None
+        };
+        self.pixmap_dirty = cur_dirty;
+
+        // Per-SHM-slot incremental clear + RGBA->BGRA conversion (avoids zeroing untouched megabytes).
+        let slot_key = dst_argb8888.as_ptr() as usize;
+        if let Some(prev_slot) = self.slot_dirty.get(&slot_key).copied() {
+            clear_rgba_rect(dst_argb8888, row_stride, prev_slot);
+        } else {
+            dst_argb8888.fill(0);
+        }
+
+        if let Some(cur) = cur_dirty {
             let src = pixmap.data();
-            let row_stride = (buf_w * 4) as usize;
-            let bx0 = (x0 * 4) as usize;
-            let bx1 = (x1 * 4) as usize;
-            for row in y0..y1 {
+            let bx0 = (cur.x0 * 4) as usize;
+            let bx1 = (cur.x1 * 4) as usize;
+            for row in cur.y0..cur.y1 {
                 let off = (row as usize) * row_stride;
                 let s_row = &src[off + bx0..off + bx1];
                 let d_row = &mut dst_argb8888[off + bx0..off + bx1];
@@ -96,10 +192,29 @@ impl Renderer {
                     d[3] = s[3]; // A
                 }
             }
+            self.slot_dirty.insert(slot_key, cur);
+        } else {
+            self.slot_dirty.insert(
+                slot_key,
+                PixelRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 0,
+                    y1: 0,
+                },
+            );
         }
 
+        let damage = match (self.last_committed_dirty, cur_dirty) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.last_committed_dirty = cur_dirty;
+
         self.pixmap = Some(pixmap);
-        pill
+        (pill, damage)
     }
 
     fn draw_island(
@@ -2714,6 +2829,7 @@ impl Renderer {
 
         for (i, n) in list.iter().enumerate() {
             let cy = start_y + (i as f32) * (card_h + card_gap);
+            state.hover_cards.push((x, cy, w, card_h));
             let hov = pointer.is_some_and(|(px, py)| {
                 px >= x && px <= x + w && py >= cy && py <= cy + card_h
             });
@@ -2796,6 +2912,25 @@ impl Renderer {
             return;
         }
         let font_px = font_size_logical * scale;
+        let style_key = (((font_px * 100.0).round().max(1.0) as u32) << 1) | u32::from(bold);
+        self.text_cache_gen = self.text_cache_gen.wrapping_add(1);
+        let current_gen = self.text_cache_gen;
+
+        let origin_x = (x * scale).round() as i32;
+        let origin_y = (y * scale).round() as i32;
+
+        // Fast path: blit cached rasterized glyph mask with dynamic color/alpha tinting.
+        if let Some(entry) = self
+            .text_cache
+            .get_mut(&style_key)
+            .and_then(|m| m.get_mut(text))
+        {
+            entry.last_used = current_gen;
+            blit_cached_text(pixmap, entry, origin_x, origin_y, color);
+            return;
+        }
+
+        // Cache miss: shape & rasterize once with white base color so monochrome text is reusable across all colors/alphas.
         let line_h = (font_px * 1.25).ceil();
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_px, line_h));
         buffer.set_size(&mut self.font_system, Some(800.0 * scale), Some(line_h * 2.0));
@@ -2815,37 +2950,208 @@ impl Renderer {
         buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
-        let origin_x = (x * scale).round() as i32;
-        let origin_y = (y * scale).round() as i32;
-        let w = pixmap.width() as i32;
-        let h = pixmap.height() as i32;
-        let pixels = pixmap.data_mut();
-        let base_color = CosmicColor::rgba(color.r, color.g, color.b, color.a);
+        let mut samples: Vec<(i32, i32, u8, u8, u8, u8)> = Vec::new();
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        let mut is_mono = true;
 
         buffer.draw(
             &mut self.font_system,
             &mut self.swash_cache,
-            base_color,
+            CosmicColor::rgba(255, 255, 255, 255),
             |gx, gy, _gw, _gh, glyph_color| {
-                let px = origin_x + gx;
-                let py = origin_y + gy;
-                if px < 0 || py < 0 || px >= w || py >= h {
-                    return;
-                }
                 let sa = glyph_color.a();
                 if sa == 0 {
                     return;
                 }
-                let idx = ((py * w + px) * 4) as usize;
-                blend_premul_pixel(
-                    &mut pixels[idx..idx + 4],
-                    glyph_color.r(),
-                    glyph_color.g(),
-                    glyph_color.b(),
-                    sa,
-                );
+                let (r, g, b) = (glyph_color.r(), glyph_color.g(), glyph_color.b());
+                if r != 255 || g != 255 || b != 255 {
+                    is_mono = false;
+                }
+                if gx < min_x {
+                    min_x = gx;
+                }
+                if gy < min_y {
+                    min_y = gy;
+                }
+                if gx > max_x {
+                    max_x = gx;
+                }
+                if gy > max_y {
+                    max_y = gy;
+                }
+                samples.push((gx, gy, r, g, b, sa));
             },
         );
+
+        let cached = if samples.is_empty() {
+            CachedText {
+                min_x: 0,
+                min_y: 0,
+                width: 0,
+                height: 0,
+                pixels: CachedPixels::Alpha(Vec::new()),
+                last_used: current_gen,
+            }
+        } else {
+            let cw = max_x - min_x + 1;
+            let ch = max_y - min_y + 1;
+            let pixels = if is_mono {
+                let mut mask = vec![0u8; (cw * ch) as usize];
+                for &(gx, gy, _, _, _, sa) in &samples {
+                    let idx = ((gy - min_y) * cw + (gx - min_x)) as usize;
+                    let dst_a = mask[idx] as u32;
+                    let src_a = sa as u32;
+                    mask[idx] = (src_a + (dst_a * (255 - src_a) + 127) / 255).min(255) as u8;
+                }
+                CachedPixels::Alpha(mask)
+            } else {
+                let mut rgba = vec![0u8; (cw * ch * 4) as usize];
+                for &(gx, gy, r, g, b, sa) in &samples {
+                    let idx = (((gy - min_y) * cw + (gx - min_x)) * 4) as usize;
+                    blend_premul_pixel(&mut rgba[idx..idx + 4], r, g, b, sa);
+                }
+                CachedPixels::Rgba(rgba)
+            };
+            CachedText {
+                min_x,
+                min_y,
+                width: cw,
+                height: ch,
+                pixels,
+                last_used: current_gen,
+            }
+        };
+
+        blit_cached_text(pixmap, &cached, origin_x, origin_y, color);
+
+        // Keep cache bounded (~256 unique strings, < ~400 KB) by evicting cold entries.
+        if self.text_cache_count >= 256 {
+            let cutoff = current_gen.saturating_sub(96);
+            let mut kept = 0usize;
+            self.text_cache.retain(|_, bucket| {
+                bucket.retain(|_, v| v.last_used >= cutoff);
+                kept += bucket.len();
+                !bucket.is_empty()
+            });
+            self.text_cache_count = kept;
+            if self.text_cache_count >= 224 {
+                self.text_cache.clear();
+                self.text_cache_count = 0;
+            }
+        }
+
+        let bucket = self.text_cache.entry(style_key).or_default();
+        if bucket.insert(text.to_string(), cached).is_none() {
+            self.text_cache_count += 1;
+        }
+    }
+}
+
+fn clear_rgba_rect(buf: &mut [u8], row_stride: usize, rect: PixelRect) {
+    if rect.is_empty() {
+        return;
+    }
+    let bx0 = (rect.x0 * 4) as usize;
+    let bx1 = (rect.x1 * 4) as usize;
+    for row in rect.y0..rect.y1 {
+        let off = (row as usize) * row_stride;
+        buf[off + bx0..off + bx1].fill(0);
+    }
+}
+
+fn blit_cached_text(
+    pixmap: &mut Pixmap,
+    cached: &CachedText,
+    origin_x: i32,
+    origin_y: i32,
+    color: Rgba,
+) {
+    if cached.width <= 0 || cached.height <= 0 {
+        return;
+    }
+    let w = pixmap.width() as i32;
+    let h = pixmap.height() as i32;
+    let base_x = origin_x + cached.min_x;
+    let base_y = origin_y + cached.min_y;
+    let x_start = base_x.max(0);
+    let y_start = base_y.max(0);
+    let x_end = (base_x + cached.width).min(w);
+    let y_end = (base_y + cached.height).min(h);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+
+    let pixels = pixmap.data_mut();
+    let cw = cached.width;
+    let ca = color.a as u32;
+
+    match &cached.pixels {
+        CachedPixels::Alpha(mask) => {
+            for row in y_start..y_end {
+                let src_row = ((row - base_y) * cw) as usize;
+                let dst_row = (row * w) as usize;
+                for col in x_start..x_end {
+                    let cov = mask[src_row + (col - base_x) as usize] as u32;
+                    if cov == 0 {
+                        continue;
+                    }
+                    let sa = if ca == 255 {
+                        cov
+                    } else {
+                        (cov * ca + 127) / 255
+                    };
+                    if sa == 0 {
+                        continue;
+                    }
+                    let idx = (dst_row + col as usize) * 4;
+                    blend_premul_pixel(&mut pixels[idx..idx + 4], color.r, color.g, color.b, sa as u8);
+                }
+            }
+        }
+        CachedPixels::Rgba(rgba) => {
+            for row in y_start..y_end {
+                let src_row = ((row - base_y) * cw) as usize;
+                let dst_row = (row * w) as usize;
+                for col in x_start..x_end {
+                    let s_idx = (src_row + (col - base_x) as usize) * 4;
+                    let sa = rgba[s_idx + 3] as u32;
+                    if sa == 0 {
+                        continue;
+                    }
+                    let eff_a = if ca == 255 { sa } else { (sa * ca + 127) / 255 };
+                    if eff_a == 0 {
+                        continue;
+                    }
+                    let sr = if ca == 255 {
+                        rgba[s_idx] as u32
+                    } else {
+                        (rgba[s_idx] as u32 * ca + 127) / 255
+                    };
+                    let sg = if ca == 255 {
+                        rgba[s_idx + 1] as u32
+                    } else {
+                        (rgba[s_idx + 1] as u32 * ca + 127) / 255
+                    };
+                    let sb = if ca == 255 {
+                        rgba[s_idx + 2] as u32
+                    } else {
+                        (rgba[s_idx + 2] as u32 * ca + 127) / 255
+                    };
+                    let inv = 255 - eff_a;
+                    let idx = (dst_row + col as usize) * 4;
+                    pixels[idx] = (sr + (pixels[idx] as u32 * inv + 127) / 255).min(255) as u8;
+                    pixels[idx + 1] =
+                        (sg + (pixels[idx + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                    pixels[idx + 2] =
+                        (sb + (pixels[idx + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                    pixels[idx + 3] =
+                        (eff_a + (pixels[idx + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
     }
 }
 
@@ -3409,7 +3715,7 @@ mod tests {
                 }
                 now += Duration::from_millis(16);
                 state.tick(0.016, now);
-                let pill = renderer.render(&mut state, &mut buf, bw, bh, scale);
+                let (pill, _) = renderer.render(&mut state, &mut buf, bw, bh, scale);
                 assert!(pill.width > 0.0);
             }
         }

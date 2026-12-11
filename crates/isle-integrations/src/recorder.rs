@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone)]
-enum RecorderCmd {
+pub(crate) enum RecorderCmd {
     Action(RecorderAction),
     UpdateConfig(RecorderConfig),
 }
@@ -25,6 +25,11 @@ pub struct RecorderController {
 }
 
 impl RecorderController {
+    pub(crate) fn new_channel() -> (Self, UnboundedReceiver<RecorderCmd>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx }, rx)
+    }
+
     pub fn send_action(&self, action: RecorderAction) {
         let _ = self.tx.send(RecorderCmd::Action(action));
     }
@@ -82,7 +87,7 @@ fn find_bin(name: &str) -> Option<PathBuf> {
     None
 }
 
-async fn run_recorder_loop(
+pub(crate) async fn run_recorder_loop(
     mut cfg: RecorderConfig,
     sink: EventSink,
     mut rx: UnboundedReceiver<RecorderCmd>,
@@ -102,7 +107,8 @@ async fn run_recorder_loop(
     let mut obs_started_at: Option<Instant> = None;
     let mut obs_mic_inputs: HashSet<String> = HashSet::new();
     let mut req_counter: u64 = 1;
-    let mut last_obs_attempt = Instant::now() - Duration::from_secs(10);
+    let mut obs_backoff_secs: u64 = 3;
+    let mut next_obs_attempt = Instant::now();
 
     let emit_status = |sink: &EventSink,
                        local_proc: &Option<LocalProcess>,
@@ -160,17 +166,16 @@ async fn run_recorder_loop(
         None,
     );
 
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-
     loop {
-        // Attempt passive OBS WebSocket connection every 3s when enabled and disconnected.
+        // Attempt passive OBS WebSocket connection with exponential backoff (3s -> 6s -> 12s -> 20s)
+        // when OBS is closed, so idle wakeups stay near zero while still reconnecting quickly.
         let want_obs = cfg.enabled
             && matches!(cfg.backend, RecorderBackend::Auto | RecorderBackend::Obs);
-        if want_obs && obs_ws.is_none() && last_obs_attempt.elapsed() >= Duration::from_secs(3) {
-            last_obs_attempt = Instant::now();
+        if want_obs && obs_ws.is_none() && Instant::now() >= next_obs_attempt {
             if let Ok(mut client) = connect_obs_ws(&cfg.obs_url, cfg.obs_password.as_deref()).await {
                 info!(url = %cfg.obs_url, "connected to OBS WebSocket v5");
                 obs_connected = true;
+                obs_backoff_secs = 3;
                 obs_mic_inputs.clear();
                 // Ask OBS for current recording status, replay status, and audio input list
                 for req_type in ["GetRecordStatus", "GetStreamStatus", "GetReplayBufferStatus", "GetInputList"] {
@@ -194,8 +199,25 @@ async fn run_recorder_loop(
                     obs_elapsed_base,
                     obs_started_at,
                 );
+            } else {
+                next_obs_attempt = Instant::now() + Duration::from_secs(obs_backoff_secs);
+                obs_backoff_secs = (obs_backoff_secs * 2).min(20);
             }
         }
+
+        let need_recording_tick = local_proc.is_some()
+            || (obs_connected && (obs_recording || obs_streaming) && !obs_paused);
+        let timer_dur: Option<Duration> = if need_recording_tick {
+            Some(Duration::from_secs(1))
+        } else if want_obs && obs_ws.is_none() {
+            Some(
+                next_obs_attempt
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(50)),
+            )
+        } else {
+            None
+        };
 
         tokio::select! {
             maybe_cmd = rx.recv() => {
@@ -204,6 +226,8 @@ async fn run_recorder_loop(
                     RecorderCmd::UpdateConfig(next_cfg) => {
                         let url_changed = cfg.obs_url != next_cfg.obs_url || cfg.obs_password != next_cfg.obs_password;
                         cfg = next_cfg;
+                        obs_backoff_secs = 3;
+                        next_obs_attempt = Instant::now();
                         if url_changed || !cfg.enabled {
                             obs_ws = None;
                             obs_connected = false;
@@ -216,6 +240,25 @@ async fn run_recorder_loop(
                     RecorderCmd::Action(action) => {
                         if !cfg.enabled {
                             continue;
+                        }
+                        if obs_ws.is_none() && want_obs {
+                            // Try one immediate OBS connection in case the user just opened OBS.
+                            if let Ok(mut client) = connect_obs_ws(&cfg.obs_url, cfg.obs_password.as_deref()).await {
+                                info!(url = %cfg.obs_url, "connected to OBS WebSocket v5");
+                                obs_connected = true;
+                                obs_backoff_secs = 3;
+                                obs_mic_inputs.clear();
+                                for req_type in ["GetRecordStatus", "GetStreamStatus", "GetReplayBufferStatus", "GetInputList"] {
+                                    req_counter += 1;
+                                    let _ = client
+                                        .send_json(&json!({
+                                            "op": 6,
+                                            "d": { "requestType": req_type, "requestId": format!("init-{req_counter}") }
+                                        }))
+                                        .await;
+                                }
+                                obs_ws = Some(client);
+                            }
                         }
                         if let Some(ws) = obs_ws.as_mut() {
                             let req_type = match action {
@@ -231,6 +274,8 @@ async fn run_recorder_loop(
                                 obs_ws = None;
                                 obs_connected = false;
                                 obs_recording = false;
+                                obs_backoff_secs = 3;
+                                next_obs_attempt = Instant::now() + Duration::from_secs(3);
                                 emit_status(&sink, &local_proc, false, false, false, false, false, 0, None);
                             }
                         } else {
@@ -241,7 +286,8 @@ async fn run_recorder_loop(
                                 spectacle_bin.as_ref(),
                                 &mut local_proc,
                                 &sink,
-                            );
+                            )
+                            .await;
                             emit_status(
                                 &sink,
                                 &local_proc,
@@ -425,12 +471,20 @@ async fn run_recorder_loop(
                         obs_replay_active = false;
                         obs_elapsed_base = 0;
                         obs_started_at = None;
+                        obs_backoff_secs = 3;
+                        next_obs_attempt = Instant::now() + Duration::from_secs(3);
                         emit_status(&sink, &local_proc, false, false, false, false, false, 0, None);
                     }
                 }
             }
 
-            _ = tick.tick() => {
+            _ = async {
+                if let Some(dur) = timer_dur {
+                    tokio::time::sleep(dur).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
                 // Check if a local recording child exited on its own
                 if let Some(lp) = local_proc.as_mut() {
                     match lp.child.try_wait() {
@@ -491,7 +545,7 @@ fn resolve_output_dir(cfg: &RecorderConfig) -> PathBuf {
     dir
 }
 
-fn handle_local_action(
+async fn handle_local_action(
     action: RecorderAction,
     cfg: &RecorderConfig,
     gsr_bin: Option<&PathBuf>,
@@ -514,7 +568,7 @@ fn handle_local_action(
                     if let Ok(Some(_)) = lp.child.try_wait() {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(50));
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 let _ = lp.child.kill();
                 let _ = lp.child.wait();

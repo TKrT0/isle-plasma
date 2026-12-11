@@ -2,13 +2,19 @@ use crate::events::{EventSink, SystemEvent};
 use libpulse_binding::callbacks::ListResult;
 use libpulse_binding::context::subscribe::{Facility, InterestMaskSet, Operation};
 use libpulse_binding::context::{Context, FlagSet, State};
+use libpulse_binding::mainloop::api::Mainloop as MainloopApiTrait;
+use libpulse_binding::mainloop::events::io::FlagSet as IoFlagSet;
 use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
 use libpulse_binding::proplist::properties;
 use libpulse_binding::volume::{ChannelVolumes, Volume};
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -23,19 +29,29 @@ pub enum AudioCommand {
 #[derive(Clone)]
 pub struct AudioController {
     tx: Sender<AudioCommand>,
+    wake_tx: Option<Arc<Mutex<UnixStream>>>,
 }
 
 impl AudioController {
+    fn send_cmd(&self, cmd: AudioCommand) {
+        if self.tx.send(cmd).is_ok()
+            && let Some(wake) = &self.wake_tx
+            && let Ok(mut sock) = wake.lock()
+        {
+            let _ = sock.write(&[1u8]);
+        }
+    }
+
     pub fn adjust_volume(&self, delta_percent: i32) {
-        let _ = self.tx.send(AudioCommand::AdjustVolume(delta_percent));
+        self.send_cmd(AudioCommand::AdjustVolume(delta_percent));
     }
 
     pub fn toggle_mute(&self) {
-        let _ = self.tx.send(AudioCommand::ToggleMute);
+        self.send_cmd(AudioCommand::ToggleMute);
     }
 
     pub fn toggle_mic_mute(&self) {
-        let _ = self.tx.send(AudioCommand::ToggleMicMute);
+        self.send_cmd(AudioCommand::ToggleMicMute);
     }
 }
 
@@ -59,20 +75,32 @@ struct AudioSnapshot {
 /// Emits Volume/Mute OSD events, microphone mute OSD events, and real microphone activity updates.
 pub fn spawn_audio_monitor(sink: EventSink) -> AudioController {
     let (tx, rx) = mpsc::channel::<AudioCommand>();
+    let (wake_rx, wake_tx) = match UnixStream::pair() {
+        Ok((r, w)) => {
+            let _ = r.set_nonblocking(true);
+            let _ = w.set_nonblocking(true);
+            (Some(r), Some(Arc::new(Mutex::new(w))))
+        }
+        Err(_) => (None, None),
+    };
 
     thread::Builder::new()
         .name("isle-audio".to_string())
         .spawn(move || {
-            run_audio_loop(sink, rx);
+            run_audio_loop(sink, rx, wake_rx);
         })
         .expect("failed to spawn isle-audio thread");
 
-    AudioController { tx }
+    AudioController { tx, wake_tx }
 }
 
-fn run_audio_loop(sink: EventSink, cmd_rx: Receiver<AudioCommand>) {
+fn run_audio_loop(
+    sink: EventSink,
+    cmd_rx: Receiver<AudioCommand>,
+    mut wake_rx: Option<UnixStream>,
+) {
     loop {
-        if let Err(err) = run_single_connection(&sink, &cmd_rx) {
+        if let Err(err) = run_single_connection(&sink, &cmd_rx, wake_rx.as_mut()) {
             warn!("audio monitor disconnected ({err}); retrying in 3s");
         }
         thread::sleep(Duration::from_secs(3));
@@ -82,12 +110,31 @@ fn run_audio_loop(sink: EventSink, cmd_rx: Receiver<AudioCommand>) {
 fn run_single_connection(
     sink: &EventSink,
     cmd_rx: &Receiver<AudioCommand>,
+    wake_rx: Option<&mut UnixStream>,
 ) -> Result<(), String> {
     let mut mainloop = Mainloop::new().ok_or("failed to create pulse mainloop")?;
     let mut context = Context::new(&mainloop, "isle").ok_or("failed to create pulse context")?;
     context
         .connect(None, FlagSet::NOFLAGS, None)
         .map_err(|e| format!("pulse connect failed: {e}"))?;
+
+    // Register non-blocking wakeup socket on the PulseAudio mainloop so `iterate(true)`
+    // sleeps with 0 wakeups/sec when idle and still wakes immediately on AudioCommand.
+    let _wake_io = wake_rx.and_then(|sock| {
+        let fd = sock.as_raw_fd();
+        let reader = sock.try_clone().ok()?;
+        let _ = reader.set_nonblocking(true);
+        let reader_cell = RefCell::new(reader);
+        mainloop.new_io_event(
+            fd,
+            IoFlagSet::INPUT,
+            Box::new(move |_, _, _| {
+                let mut buf = [0u8; 64];
+                let mut r = reader_cell.borrow_mut();
+                while matches!(r.read(&mut buf), Ok(n) if n > 0) {}
+            }),
+        )
+    });
 
     // Wait for Ready state
     loop {
@@ -185,13 +232,11 @@ fn run_single_connection(
             query_mic_streams(&context, Rc::clone(&state), sink.clone());
         }
 
-        match mainloop.iterate(false) {
-            IterateResult::Success(n) => {
-                if n == 0
-                    && let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_millis(35))
-                {
-                    apply_audio_command(&context, &state, sink, cmd);
-                }
+        // True event-driven blocking poll (0 wakeups/s when idle); wakes on PipeWire events or wakeup socket.
+        match mainloop.iterate(true) {
+            IterateResult::Success(_) => {
+                // Coalesce burst events already queued in the socket before issuing introspection queries.
+                while matches!(mainloop.iterate(false), IterateResult::Success(n) if n > 0) {}
             }
             IterateResult::Quit(_) | IterateResult::Err(_) => {
                 return Err("pulse mainloop exited".to_string());

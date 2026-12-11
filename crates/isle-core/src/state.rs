@@ -3,7 +3,7 @@ use crate::geometry::PillRect;
 use crate::motion::Spring1D;
 use crate::storage::TaskItem;
 use crate::theme::ResolvedTheme;
-use chrono::Datelike;
+use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -352,6 +352,8 @@ pub struct IslandState {
     pub opacity_spring: Spring1D,
 
     pub hit_targets: Vec<HitTarget>,
+    pub hover_cards: Vec<(f32, f32, f32, f32)>,
+    last_hover_sig: (Option<usize>, Option<usize>),
     last_second_tick: Instant,
 }
 
@@ -403,6 +405,8 @@ impl IslandState {
             radius_spring: Spring1D::gentle(16.0),
             opacity_spring: Spring1D::new(1.0, 260.0, 28.0),
             hit_targets: Vec::new(),
+            hover_cards: Vec::new(),
+            last_hover_sig: (None, None),
             last_second_tick: Instant::now(),
         };
         let (w, h, r, op) = state.target_metrics();
@@ -488,6 +492,71 @@ impl IslandState {
             || !self.opacity_spring.is_settled()
     }
 
+    fn hover_signature(&self, x: f32, y: f32) -> (Option<usize>, Option<usize>) {
+        let hit = self.hit_targets.iter().position(|t| t.contains(x, y));
+        let card = self
+            .hover_cards
+            .iter()
+            .position(|&(cx, cy, cw, ch)| x >= cx && x <= cx + cw && y >= cy && y <= cy + ch);
+        (hit, card)
+    }
+
+    /// Computes the exact optimal duration until the next maintenance event
+    /// (breathing pulse, transient expiry, hover-expand dwell, Pomodoro 1Hz, or clock tick).
+    pub fn next_maintenance_delay(&self, now: Instant) -> Duration {
+        if self.has_ambient_pulse() {
+            // ~20 Hz breathing pulse for charging / live mic / recording orbs
+            return Duration::from_millis(50);
+        }
+
+        let local = chrono::Local::now();
+        let subsec_ms = u64::from(local.timestamp_subsec_millis()).min(999);
+
+        let mut next = if self.mode == IslandMode::Expanded {
+            Duration::from_millis((1000 - subsec_ms + 15).max(20))
+        } else {
+            let secs_left = u64::from(60u32.saturating_sub(local.second().min(59)));
+            let ms = secs_left.saturating_mul(1000).saturating_sub(subsec_ms) + 25;
+            Duration::from_millis(ms.clamp(50, 60_050))
+        };
+
+        if let Some((_, expires_at)) = &self.transient {
+            let rem = expires_at
+                .saturating_duration_since(now)
+                .saturating_add(Duration::from_millis(5));
+            next = next.min(rem.max(Duration::from_millis(16)));
+        }
+
+        if let Some(until) = self.clear_confirm_until {
+            let rem = until
+                .saturating_duration_since(now)
+                .saturating_add(Duration::from_millis(5));
+            next = next.min(rem.max(Duration::from_millis(16)));
+        }
+
+        if self.config.general.expand_on_hover
+            && self.hovered
+            && self.mode != IslandMode::Expanded
+            && let Some(since) = self.hover_since
+        {
+            let target = since + Duration::from_millis(self.config.general.hover_expand_ms);
+            let rem = target
+                .saturating_duration_since(now)
+                .saturating_add(Duration::from_millis(5));
+            next = next.min(rem.max(Duration::from_millis(16)));
+        }
+
+        if self.pomodoro.running {
+            let target = self.last_second_tick + Duration::from_secs(1);
+            let rem = target
+                .saturating_duration_since(now)
+                .saturating_add(Duration::from_millis(5));
+            next = next.min(rem.max(Duration::from_millis(16)));
+        }
+
+        next
+    }
+
     /// Recomputes target `(width, height, radius, visibility_opacity)` from priority rules.
     pub fn target_metrics(&self) -> (f32, f32, f32, f32) {
         if self.fullscreen_hidden && self.config.general.hide_on_fullscreen {
@@ -567,6 +636,9 @@ impl IslandState {
         match cmd {
             IslandCommand::PointerEnter(x, y) => {
                 self.pointer_pos = Some((x, y));
+                let sig = self.hover_signature(x, y);
+                let sig_changed = sig != self.last_hover_sig;
+                self.last_hover_sig = sig;
                 let pill = self.current_pill();
                 let inside = pill.contains(x, y)
                     || (self.config.general.idle_mode == IdleMode::Autohide && y <= 8.0);
@@ -576,10 +648,13 @@ impl IslandState {
                     self.sync_mode_and_targets();
                     return true;
                 }
-                false
+                sig_changed
             }
             IslandCommand::PointerMove(x, y) => {
                 self.pointer_pos = Some((x, y));
+                let sig = self.hover_signature(x, y);
+                let sig_changed = sig != self.last_hover_sig;
+                self.last_hover_sig = sig;
                 let pill = self.current_pill();
                 let inside = pill.contains(x, y)
                     || (self.config.general.idle_mode == IdleMode::Autohide && y <= 8.0);
@@ -589,17 +664,19 @@ impl IslandState {
                     self.sync_mode_and_targets();
                     return true;
                 }
-                self.mode == IslandMode::Expanded
+                sig_changed
             }
             IslandCommand::PointerLeave => {
                 self.pointer_pos = None;
+                let had_sig = self.last_hover_sig != (None, None);
+                self.last_hover_sig = (None, None);
                 let changed = self.hovered;
                 self.hovered = false;
                 self.hover_since = None;
                 if changed {
                     self.sync_mode_and_targets();
                 }
-                changed
+                changed || had_sig
             }
             IslandCommand::LeftClick(x, y) => {
                 let pill = self.current_pill();

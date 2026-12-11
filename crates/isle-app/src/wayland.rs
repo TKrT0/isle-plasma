@@ -8,14 +8,13 @@ use isle_core::{
 };
 use isle_integrations::{
     AgyUsageController, ClipboardController, ConfigWatcher, EventSink, RecorderController,
-    SystemEvent, spawn_agy_usage_monitor, spawn_audio_monitor, spawn_dbus_monitors,
-    spawn_recorder_monitor,
+    SystemEvent, spawn_agy_usage_monitor, spawn_audio_monitor, spawn_runtime_monitors,
 };
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Event as ChannelEvent};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers};
@@ -124,6 +123,10 @@ pub struct IsleApp {
     last_input_rect: Option<isle_core::RectI32>,
     last_kbd_interactivity: KeyboardInteractivity,
     last_clock_key: (u32, u32),
+    loop_handle: LoopHandle<'static, IsleApp>,
+    timer_token: Option<RegistrationToken>,
+    next_timer_deadline: Option<Instant>,
+    pending_config_reload_at: Option<Instant>,
 
     pub state: IslandState,
     renderer: Renderer,
@@ -223,8 +226,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     let config_watcher = ConfigWatcher::start(event_sink.clone());
     let _audio = spawn_audio_monitor(event_sink.clone());
     let agy_usage = spawn_agy_usage_monitor(event_sink.clone());
-    let recorder = spawn_recorder_monitor(config.recorder.clone(), event_sink.clone());
-    let clipboard = spawn_dbus_monitors(event_sink);
+    let (clipboard, recorder) = spawn_runtime_monitors(config.recorder.clone(), event_sink);
 
     let renderer = Renderer::new(&theme.font_family);
     let mut state = IslandState::new(config, theme);
@@ -233,6 +235,9 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         state.tasks = store.list();
     }
     state.calendar_event_days = load_local_ics_event_days();
+
+    let mut event_loop: EventLoop<'static, IsleApp> = EventLoop::try_new()?;
+    let loop_handle: LoopHandle<'static, IsleApp> = event_loop.handle();
 
     let mut app = IsleApp {
         registry_state: RegistryState::new(&globals),
@@ -269,6 +274,10 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         last_input_rect: None,
         last_kbd_interactivity: KeyboardInteractivity::None,
         last_clock_key: (99, 99),
+        loop_handle: loop_handle.clone(),
+        timer_token: None,
+        next_timer_deadline: None,
+        pending_config_reload_at: None,
         state,
         renderer,
         clipboard,
@@ -282,9 +291,6 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         app.ensure_data_control_device(&seat, &qh);
     }
 
-    let mut event_loop: EventLoop<IsleApp> = EventLoop::try_new()?;
-    let loop_handle: LoopHandle<IsleApp> = event_loop.handle();
-    let qh_timer = qh.clone();
     let qh_sys = qh.clone();
     let qh_clip = qh.clone();
 
@@ -313,32 +319,15 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         })
         .map_err(|e| format!("failed to insert system event channel: {e}"))?;
 
-    // Low-frequency maintenance timer for clock minute ticks, Pomodoro 1Hz, and transient TTL expiry.
-    loop_handle
-        .insert_source(
-            Timer::from_duration(Duration::from_millis(250)),
-            move |_, _, app| {
-                app.on_maintenance_tick(&qh_timer);
-                let next = if app.state.has_ambient_pulse() {
-                    // ~24 Hz silky breathing pulse for charging / live mic / recording indicators
-                    Duration::from_millis(42)
-                } else if app.state.transient.is_some()
-                    || (app.state.config.general.expand_on_hover && app.state.hovered)
-                    || app.release_focus_pending
-                {
-                    Duration::from_millis(60)
-                } else {
-                    Duration::from_millis(500)
-                };
-                TimeoutAction::ToDuration(next)
-            },
-        )
-        .map_err(|e| format!("failed to insert timer: {e}"))?;
+    // Exact-deadline adaptive maintenance timer: sleeps until the next minute when idle,
+    // or tightens automatically for breathing pulse / transient expiry / Pomodoro 1Hz.
+    let initial_delay = app.desired_maintenance_delay(Instant::now());
+    app.arm_maintenance_timer(initial_delay, &qh);
 
     info!("isle event loop running on KWin Wayland");
 
     while !app.exit {
-        event_loop.dispatch(Duration::from_millis(500), &mut app)?;
+        event_loop.dispatch(None, &mut app)?;
     }
 
     Ok(())
@@ -372,23 +361,82 @@ fn apply_layer_position(layer: &LayerSurface, pos: &PositionConfig, configured_e
 }
 
 impl IsleApp {
+    fn desired_maintenance_delay(&self, now: Instant) -> Duration {
+        let mut delay = self.state.next_maintenance_delay(now);
+        if self.release_focus_pending {
+            delay = delay.min(Duration::from_millis(50));
+        }
+        if let Some(reload_at) = self.pending_config_reload_at {
+            let rem = reload_at
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(10));
+            delay = delay.min(rem);
+        }
+        delay
+    }
+
+    fn arm_maintenance_timer(&mut self, delay: Duration, qh: &QueueHandle<Self>) {
+        if let Some(tok) = self.timer_token.take() {
+            self.loop_handle.remove(tok);
+        }
+        let qh_cb = qh.clone();
+        self.next_timer_deadline = Some(Instant::now() + delay);
+        match self
+            .loop_handle
+            .insert_source(Timer::from_duration(delay), move |_, _, app| {
+                let now = Instant::now();
+                app.on_maintenance_tick(now, &qh_cb);
+                let next = app.desired_maintenance_delay(now);
+                app.next_timer_deadline = Some(now + next);
+                TimeoutAction::ToDuration(next)
+            }) {
+            Ok(tok) => self.timer_token = Some(tok),
+            Err(err) => warn!("failed to arm maintenance timer: {err}"),
+        }
+    }
+
+    fn ensure_timer_within(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        let needed = self.desired_maintenance_delay(now);
+        let desired_deadline = now + needed;
+        let need_reschedule = match self.next_timer_deadline {
+            Some(cur) => desired_deadline + Duration::from_millis(10) < cur,
+            None => true,
+        };
+        if need_reschedule {
+            self.arm_maintenance_timer(needed, qh);
+        }
+    }
+
+    fn reload_config_and_theme(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        let new_cfg = Config::load_or_create();
+        let new_theme = ResolvedTheme::resolve(&new_cfg);
+        if new_cfg == self.state.config && new_theme == self.state.theme {
+            debug!("watched config/theme file changed with no effective delta; skipping reload");
+            return;
+        }
+        info!("reloading isle config & theme");
+        apply_layer_position(&self.layer, &new_cfg.position, new_cfg.general.exclusive_zone);
+        if new_cfg.recorder != self.state.config.recorder {
+            self.recorder.update_config(new_cfg.recorder.clone());
+        }
+        self.renderer.set_font_family(&new_theme.font_family);
+        self.state.apply(
+            IslandCommand::ReloadConfig(Box::new(new_cfg), Box::new(new_theme)),
+            now,
+        );
+        self.last_blur_pill = None;
+        self.last_input_rect = None;
+        self.schedule_draw(qh);
+        self.ensure_timer_within(now, qh);
+    }
+
     fn handle_system_event(&mut self, event: SystemEvent, qh: &QueueHandle<Self>) {
         let now = Instant::now();
         match event {
             SystemEvent::ConfigOrThemeChanged => {
-                info!("reloading isle config & theme");
-                let new_cfg = Config::load_or_create();
-                let new_theme = ResolvedTheme::resolve(&new_cfg);
-                apply_layer_position(&self.layer, &new_cfg.position, new_cfg.general.exclusive_zone);
-                self.recorder.update_config(new_cfg.recorder.clone());
-                self.renderer.set_font_family(&new_theme.font_family);
-                self.state.apply(
-                    IslandCommand::ReloadConfig(Box::new(new_cfg), Box::new(new_theme)),
-                    now,
-                );
-                self.last_blur_pill = None;
-                self.last_input_rect = None;
-                self.schedule_draw(qh);
+                // Trailing-edge 300ms debounce so Plasma/editor write bursts settle before reading.
+                self.pending_config_reload_at = Some(now + Duration::from_millis(300));
+                self.ensure_timer_within(now, qh);
             }
             SystemEvent::Volume {
                 percent,
@@ -460,8 +508,13 @@ impl IsleApp {
         }
     }
 
-    fn on_maintenance_tick(&mut self, qh: &QueueHandle<Self>) {
-        let now = Instant::now();
+    fn on_maintenance_tick(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        if let Some(reload_at) = self.pending_config_reload_at
+            && now >= reload_at
+        {
+            self.pending_config_reload_at = None;
+            self.reload_config_and_theme(now, qh);
+        }
 
         // After releasing keyboard focus on Esc/collapse, restore OnDemand so the next click grabs focus cleanly.
         if self.release_focus_pending && !self.has_keyboard_focus {
@@ -471,6 +524,7 @@ impl IsleApp {
         }
 
         let dt = now.duration_since(self.last_frame_instant).as_secs_f32();
+        self.last_frame_instant = now;
         let dirty = self.state.tick(dt, now);
         let pulsing = self.state.has_ambient_pulse();
 
@@ -539,6 +593,7 @@ impl IsleApp {
             }
 
             self.schedule_draw(qh);
+            self.ensure_timer_within(now, qh);
         }
     }
 
@@ -680,7 +735,7 @@ impl IsleApp {
             }
         };
 
-        let pill = self.renderer.render(&mut self.state, canvas, buf_w, buf_h, scale);
+        let (pill, damage) = self.renderer.render(&mut self.state, canvas, buf_w, buf_h, scale);
         self.update_regions(pill);
 
         let wl_surface = self.layer.wl_surface();
@@ -690,7 +745,9 @@ impl IsleApp {
             wl_surface.set_buffer_scale(scale.round().max(1.0) as i32);
         }
 
-        wl_surface.damage_buffer(0, 0, buf_w as i32, buf_h as i32);
+        if let Some(d) = damage {
+            wl_surface.damage_buffer(d.x0 as i32, d.y0 as i32, d.width(), d.height());
+        }
 
         // Request next compositor frame callback ONLY while springs are actively moving.
         if self.state.is_animating() {
