@@ -1,0 +1,573 @@
+use crate::icons;
+use chrono::{Datelike, NaiveDate};
+use cosmic_text::{
+    Attrs, Buffer, Color as CosmicColor, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
+};
+use isle_core::clock;
+use isle_core::state::{HitAction, HitTarget};
+use isle_core::{
+    BatteryChargeState, ClipboardFilter, ClipboardKind, ExpandedTab, IslandMode, IslandState,
+    PillRect, ResolvedTheme, Rgba, TransientEvent,
+};
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::{FRAC_PI_2, TAU};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use tiny_skia::{
+    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, Rect,
+    SpreadMode, Transform,
+};
+
+mod compact;
+mod expanded;
+mod format;
+mod pages;
+mod paint;
+mod text;
+
+use format::*;
+use paint::*;
+use text::*;
+
+struct UiHits {
+    targets: Vec<HitTarget>,
+    cards: Vec<(f32, f32, f32, f32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CachedIconId {
+    Sun,
+    Mic,
+    MicMuted,
+    Play,
+    Pause,
+    Reset,
+    Timer,
+    Clipboard,
+    Calendar,
+    Usage,
+    AgyMark,
+    Bell,
+    Check,
+    Bolt,
+    Trash,
+    Shelf,
+    Reminders,
+    Image,
+    File,
+    TextLines,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CapsuleCacheKey {
+    w_tenths: u32,
+    h_tenths: u32,
+    r_tenths: u32,
+    vis_u8: u8,
+    hovered_rim: bool,
+    scale_centis: u32,
+    surface: [u8; 4],
+    expanded_surface: [u8; 4],
+    shadow: [u8; 4],
+    edge_top: [u8; 4],
+    edge_bottom: [u8; 4],
+}
+
+struct CapsuleCache {
+    key: CapsuleCacheKey,
+    pixmap: Pixmap,
+    pad_px: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+impl PixelRect {
+    pub fn is_empty(self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    pub fn width(self) -> i32 {
+        self.x1.saturating_sub(self.x0) as i32
+    }
+
+    pub fn height(self) -> i32 {
+        self.y1.saturating_sub(self.y0) as i32
+    }
+}
+
+enum CachedPixels {
+    Alpha(Vec<u8>),
+    Rgba(Vec<u8>),
+}
+
+struct CachedText {
+    min_x: i32,
+    min_y: i32,
+    width: i32,
+    height: i32,
+    pixels: CachedPixels,
+    last_used: u64,
+}
+
+pub struct Renderer {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    font_family: String,
+    pixmap: Option<Pixmap>,
+    capsule_cache: Option<CapsuleCache>,
+    last_buf_dims: (u32, u32),
+    pixmap_dirty: Option<PixelRect>,
+    last_committed_dirty: Option<PixelRect>,
+    slot_dirty: HashMap<usize, PixelRect>,
+    text_cache: HashMap<u32, HashMap<String, CachedText>>,
+    text_cache_count: usize,
+    text_cache_gen: u64,
+    icon_cache: HashMap<(CachedIconId, u32), CachedText>,
+}
+
+impl Renderer {
+    pub fn new(font_family: &str) -> Self {
+        Self {
+            font_system: build_slim_font_system(font_family),
+            swash_cache: SwashCache::new(),
+            font_family: font_family.to_string(),
+            pixmap: None,
+            capsule_cache: None,
+            last_buf_dims: (0, 0),
+            pixmap_dirty: None,
+            last_committed_dirty: None,
+            slot_dirty: HashMap::new(),
+            text_cache: HashMap::new(),
+            text_cache_count: 0,
+            text_cache_gen: 0,
+            icon_cache: HashMap::new(),
+        }
+    }
+
+    pub fn set_font_family(&mut self, font_family: &str) {
+        if self.font_family != font_family {
+            self.font_family = font_family.to_string();
+            self.font_system = build_slim_font_system(font_family);
+            self.text_cache.clear();
+            self.text_cache_count = 0;
+        }
+    }
+
+    /// Renders the current island frame into `dst_argb8888` (Wayland premultiplied BGRA little-endian)
+    /// and returns `(PillRect, Option<PixelRect>)` for input/blur region sync and minimal buffer damage.
+    pub fn render(
+        &mut self,
+        state: &mut IslandState,
+        dst_argb8888: &mut [u8],
+        buf_w: u32,
+        buf_h: u32,
+        scale: f32,
+    ) -> (PillRect, Option<PixelRect>) {
+        let mut hits = UiHits {
+            targets: std::mem::take(&mut state.hit_targets),
+            cards: std::mem::take(&mut state.hover_cards),
+        };
+        hits.targets.clear();
+        hits.cards.clear();
+
+        if self.last_buf_dims != (buf_w, buf_h) {
+            self.last_buf_dims = (buf_w, buf_h);
+            self.slot_dirty.clear();
+            self.pixmap_dirty = None;
+            self.last_committed_dirty = None;
+        }
+
+        let reuse = self
+            .pixmap
+            .as_ref()
+            .is_some_and(|p| p.width() == buf_w && p.height() == buf_h);
+        if !reuse {
+            self.pixmap = Pixmap::new(buf_w, buf_h);
+            self.pixmap_dirty = None;
+        }
+        let Some(mut pixmap) = self.pixmap.take() else {
+            state.hit_targets = hits.targets;
+            state.hover_cards = hits.cards;
+            dst_argb8888.fill(0);
+            return (
+                PillRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                    radius: 0.0,
+                },
+                None,
+            );
+        };
+
+        let row_stride = (buf_w * 4) as usize;
+        if let Some(prev) = self.pixmap_dirty.take() {
+            clear_rgba_rect(pixmap.data_mut(), row_stride, prev);
+        }
+
+        let pill = state.current_pill();
+        let vis = state.opacity_spring.value.clamp(0.0, 1.0);
+
+        let cur_dirty = if !pill.is_empty() && vis > 0.01 {
+            self.draw_island(&mut pixmap, state, &mut hits, pill, vis, scale);
+            let pad = 14.0 * scale;
+            let x0 = ((pill.x * scale - pad).floor().max(0.0) as u32).min(buf_w);
+            let y0 = ((pill.y * scale - pad).floor().max(0.0) as u32).min(buf_h);
+            let x1 = (((pill.x + pill.width) * scale + pad).ceil().max(0.0) as u32).min(buf_w);
+            let y1 = (((pill.y + pill.height) * scale + pad).ceil().max(0.0) as u32).min(buf_h);
+            let r = PixelRect { x0, y0, x1, y1 };
+            if r.is_empty() { None } else { Some(r) }
+        } else {
+            None
+        };
+        self.pixmap_dirty = cur_dirty;
+
+        state.hit_targets = hits.targets;
+        state.hover_cards = hits.cards;
+
+        // Per-SHM-slot incremental clear + RGBA->BGRA conversion (avoids zeroing untouched megabytes).
+        let slot_key = dst_argb8888.as_ptr() as usize;
+        if let Some(prev_slot) = self.slot_dirty.get(&slot_key).copied() {
+            clear_rgba_rect(dst_argb8888, row_stride, prev_slot);
+        } else {
+            dst_argb8888.fill(0);
+        }
+
+        if let Some(cur) = cur_dirty {
+            let src = pixmap.data();
+            let bx0 = (cur.x0 * 4) as usize;
+            let bx1 = (cur.x1 * 4) as usize;
+            for row in cur.y0..cur.y1 {
+                let off = (row as usize) * row_stride;
+                let s_row = &src[off + bx0..off + bx1];
+                let d_row = &mut dst_argb8888[off + bx0..off + bx1];
+                for (s, d) in s_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(d_row.as_chunks_mut::<4>().0)
+                {
+                    d[0] = s[2]; // B
+                    d[1] = s[1]; // G
+                    d[2] = s[0]; // R
+                    d[3] = s[3]; // A
+                }
+            }
+            self.slot_dirty.insert(slot_key, cur);
+        } else {
+            self.slot_dirty.insert(
+                slot_key,
+                PixelRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 0,
+                    y1: 0,
+                },
+            );
+        }
+
+        let damage = match (self.last_committed_dirty, cur_dirty) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.last_committed_dirty = cur_dirty;
+
+        self.pixmap = Some(pixmap);
+        (pill, damage)
+    }
+
+    fn draw_island(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        pill: PillRect,
+        vis: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let hovered_rim = state.hovered && state.mode != IslandMode::Expanded;
+        let rgba4 = |c: Rgba| [c.r, c.g, c.b, c.a];
+        let capsule_key = CapsuleCacheKey {
+            w_tenths: (pill.width * 10.0).round().max(0.0) as u32,
+            h_tenths: (pill.height * 10.0).round().max(0.0) as u32,
+            r_tenths: (pill.radius * 10.0).round().max(0.0) as u32,
+            vis_u8: (vis * 255.0).round().clamp(0.0, 255.0) as u8,
+            hovered_rim,
+            scale_centis: (scale * 100.0).round().max(1.0) as u32,
+            surface: rgba4(theme.surface),
+            expanded_surface: rgba4(theme.expanded_surface),
+            shadow: rgba4(theme.shadow),
+            edge_top: rgba4(theme.edge_top),
+            edge_bottom: rgba4(theme.edge_bottom),
+        };
+
+        // Cached capsule background (shadows + body + specular glass rim): avoids re-rasterizing
+        // 4 Bezier paths + EvenOdd LinearGradient on every ambient pulse, hover, or typing frame.
+        let need_rebuild = self
+            .capsule_cache
+            .as_ref()
+            .is_none_or(|c| c.key != capsule_key);
+        if need_rebuild {
+            let pad_px = (12.0 * scale).ceil() as i32;
+            let cw = ((pill.width * scale).ceil() as u32)
+                .saturating_add((pad_px * 2) as u32)
+                .max(1);
+            let ch = ((pill.height * scale).ceil() as u32)
+                .saturating_add((pad_px * 2) as u32)
+                .max(1);
+            if let Some(mut cap_pm) = Pixmap::new(cw, ch) {
+                let ox = pad_px as f32;
+                let oy = pad_px as f32;
+                let expand_t = ((pill.height - 46.0) / 150.0).clamp(0.0, 1.0);
+                let fill_rgba = theme.surface.lerp(theme.expanded_surface, expand_t);
+
+                // 1. Soft floating drop shadow beneath the capsule.
+                let shadow_layers = [(0.0, 5.0, 8.0, 0.24), (0.0, 2.0, 3.0, 0.40)];
+                for (dx, dy, spread, weight) in shadow_layers {
+                    let shadow_alpha = (theme.shadow.a as f32 / 255.0) * weight * vis;
+                    if let Some(path) = rounded_rect_path(
+                        ox + (-spread * 0.5 + dx) * scale,
+                        oy + (dy - spread * 0.25) * scale,
+                        (pill.width + spread) * scale,
+                        (pill.height + spread * 0.75) * scale,
+                        (pill.radius + spread * 0.5) * scale,
+                    ) {
+                        fill_path(
+                            &mut cap_pm,
+                            &path,
+                            Rgba::rgb(theme.shadow.r, theme.shadow.g, theme.shadow.b)
+                                .with_alpha(shadow_alpha),
+                        );
+                    }
+                }
+
+                // 2. Main island surface (zickrian/isle smoked glass or solid black).
+                if let Some(body_path) = rounded_rect_path(
+                    ox,
+                    oy,
+                    pill.width * scale,
+                    pill.height * scale,
+                    pill.radius * scale,
+                ) {
+                    let mut body_color = fill_rgba;
+                    body_color.a = ((body_color.a as f32) * vis).round() as u8;
+                    fill_path(&mut cap_pm, &body_path, body_color);
+                }
+
+                // 3. zickrian/isle signature specular glass rim: brighter along top edge, gentler along bottom.
+                let top_rim = if hovered_rim {
+                    Rgba::new(
+                        255,
+                        255,
+                        255,
+                        ((theme.edge_top.a as f32 * 1.25).min(80.0) * vis) as u8,
+                    )
+                } else {
+                    Rgba::new(255, 255, 255, ((theme.edge_top.a as f32) * vis) as u8)
+                };
+                let bot_rim = Rgba::new(255, 255, 255, ((theme.edge_bottom.a as f32) * vis) as u8);
+                draw_glass_rim_gradient(
+                    &mut cap_pm,
+                    ox,
+                    oy,
+                    pill.width * scale,
+                    pill.height * scale,
+                    pill.radius * scale,
+                    1.1 * scale,
+                    top_rim,
+                    bot_rim,
+                );
+
+                self.capsule_cache = Some(CapsuleCache {
+                    key: capsule_key,
+                    pixmap: cap_pm,
+                    pad_px,
+                });
+            }
+        }
+
+        if let Some(cap) = &self.capsule_cache {
+            let dst_x = (pill.x * scale).round() as i32 - cap.pad_px;
+            let dst_y = (pill.y * scale).round() as i32 - cap.pad_px;
+            copy_pixmap_opaque(pixmap, &cap.pixmap, dst_x, dst_y);
+        }
+
+        if vis < 0.25 {
+            return;
+        }
+
+        match state.mode {
+            IslandMode::Expanded if pill.height > 125.0 => {
+                let content_alpha = smoothstep((pill.height - 125.0) / 72.0) * vis;
+                self.draw_expanded(pixmap, state, hits, pill, content_alpha, scale);
+            }
+            IslandMode::Transient if pill.width > 180.0 && pill.height > 36.0 => {
+                let content_alpha = smoothstep((pill.height - 36.0) / 12.0) * vis;
+                self.draw_peek_alert(pixmap, state, pill, content_alpha, scale);
+            }
+            IslandMode::Compact if pill.width > 155.0 && pill.height < 64.0 => {
+                let content_alpha = smoothstep((64.0 - pill.height) / 22.0) * vis;
+                self.draw_compact(pixmap, state, hits, pill, content_alpha, scale);
+            }
+            _ if pill.height < 68.0 => {
+                let content_alpha = smoothstep((68.0 - pill.height) / 26.0) * vis;
+                self.draw_idle(pixmap, state, pill, content_alpha, scale);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isle_core::{CANVAS_HEIGHT, CANVAS_WIDTH, Config, IslandCommand, ResolvedTheme};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn spring_animation_frames_render_without_panicking() {
+        let cfg = Config::default();
+        let theme = ResolvedTheme::resolve(&cfg);
+        let mut state = IslandState::new(cfg, theme.clone());
+        let mut renderer = Renderer::new(&theme.font_family);
+        let mut now = Instant::now();
+
+        for scale in [1.0_f32, 1.25_f32] {
+            let bw = ((CANVAS_WIDTH as f32) * scale).round() as u32;
+            let bh = ((CANVAS_HEIGHT as f32) * scale).round() as u32;
+            let mut buf = vec![0u8; (bw * bh * 4) as usize];
+
+            state.apply(IslandCommand::PointerEnter(320.0, 14.0), now);
+
+            for i in 0..100 {
+                match i {
+                    10 => {
+                        state.apply(IslandCommand::ToggleExpand, now);
+                    }
+                    25 => {
+                        state.apply(IslandCommand::SelectTab(ExpandedTab::Tasks), now);
+                    }
+                    40 => {
+                        state.apply(IslandCommand::SelectTab(ExpandedTab::Clipboard), now);
+                    }
+                    55 => {
+                        state.apply(IslandCommand::SelectTab(ExpandedTab::Calendar), now);
+                    }
+                    70 => {
+                        state.apply(IslandCommand::SelectTab(ExpandedTab::Notifications), now);
+                    }
+                    76 => {
+                        state.apply(
+                            IslandCommand::UpdateAgyUsage(isle_core::AgyUsageState {
+                                pools: vec![
+                                    isle_core::UsagePool {
+                                        id: "agy-gemini".to_string(),
+                                        name: "Gemini".to_string(),
+                                        plan: "Antigravity".to_string(),
+                                        windows: vec![
+                                            isle_core::UsageWindow {
+                                                label: "Sesión (5 h)".to_string(),
+                                                used_percent: 61.0,
+                                                reset_time_rfc3339: None,
+                                            },
+                                            isle_core::UsageWindow {
+                                                label: "Semanal".to_string(),
+                                                used_percent: 77.0,
+                                                reset_time_rfc3339: None,
+                                            },
+                                        ],
+                                    },
+                                    isle_core::UsagePool {
+                                        id: "agy-claude-gpt".to_string(),
+                                        name: "Claude & GPT".to_string(),
+                                        plan: "Antigravity".to_string(),
+                                        windows: vec![isle_core::UsageWindow {
+                                            label: "Sesión (5 h)".to_string(),
+                                            used_percent: 12.0,
+                                            reset_time_rfc3339: None,
+                                        }],
+                                    },
+                                ],
+                                updated_label: "11:32".to_string(),
+                                updated_epoch_secs: 1,
+                                loading: false,
+                                note: None,
+                            }),
+                            now,
+                        );
+                        state.apply(IslandCommand::SelectTab(ExpandedTab::Usage), now);
+                    }
+                    82 => {
+                        state.apply(IslandCommand::Escape, now);
+                        state.apply(
+                            IslandCommand::TriggerTransient(
+                                TransientEvent::Battery {
+                                    percent: 64,
+                                    state: BatteryChargeState::Charging,
+                                },
+                                Duration::from_millis(400),
+                            ),
+                            now,
+                        );
+                    }
+                    92 => {
+                        state.apply(
+                            IslandCommand::TriggerTransient(
+                                TransientEvent::MicMute { muted: true },
+                                Duration::from_millis(400),
+                            ),
+                            now,
+                        );
+                    }
+                    96 => {
+                        state.apply(
+                            IslandCommand::UpdateRecorderInfo {
+                                recording: Some(isle_core::RecordingStatus {
+                                    backend: "OBS".to_string(),
+                                    label: "OBS".to_string(),
+                                    elapsed_secs: 42,
+                                    paused: false,
+                                    can_pause: true,
+                                    replay_active: true,
+                                }),
+                                obs_connected: true,
+                                gsr_available: true,
+                            },
+                            now,
+                        );
+                    }
+                    _ => {}
+                }
+                now += Duration::from_millis(16);
+                state.tick(0.016, now);
+                let (pill, _) = renderer.render(&mut state, &mut buf, bw, bh, scale);
+                assert!(pill.width > 0.0);
+            }
+        }
+    }
+}

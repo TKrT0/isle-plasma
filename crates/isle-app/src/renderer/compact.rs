@@ -1,0 +1,779 @@
+//! Idle pill, compact activity pill and transient peek alerts.
+
+use super::*;
+
+impl Renderer {
+    /// zickrian/isle closed idle pill (32 px tall, centered bold clock + quiet date + subtle side dot).
+    pub(in crate::renderer) fn draw_idle(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        pill: PillRect,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let now = clock::now();
+        let time_str = now.format("%H:%M").to_string();
+        let date_str = format!("{} {}", spanish_weekday_short(now.weekday()), now.day());
+
+        let theme = &state.theme;
+        let cy = pill.y + pill.height * 0.5;
+
+        // Unseen notification white dot on left (exact .isle-unseen-dot: 6px white)
+        if state.unread_notifications > 0 {
+            draw_circle(
+                pixmap,
+                (pill.x + 15.0) * scale,
+                cy * scale,
+                3.0 * scale,
+                Rgba::rgb(255, 255, 255).with_alpha(0.95 * alpha),
+            );
+        }
+
+        // Date + Time centered cleanly like zickrian/isle's .isle-compact-date + .isle-compact-clock
+        let content_x = pill.x + 24.0;
+        self.draw_text(
+            pixmap,
+            &date_str,
+            content_x,
+            cy - 7.5,
+            12.2,
+            false,
+            theme.text_secondary.with_alpha(0.84 * alpha),
+            scale,
+        );
+        self.draw_text(
+            pixmap,
+            &time_str,
+            content_x + 54.0,
+            cy - 8.2,
+            13.5,
+            true,
+            theme.text_primary.with_alpha(alpha),
+            scale,
+        );
+
+        // Soft breathing emerald charging orb on the right edge while plugged in.
+        if state.is_charging() {
+            draw_breathing_dot(
+                pixmap,
+                pill.x + pill.width - 14.5,
+                cy,
+                3.2,
+                theme.signal_green,
+                state.anim_time,
+                2.6,
+                alpha,
+                scale,
+                state.pulse_amp(),
+            );
+        }
+    }
+
+    /// Compact pill while Recording, Microphone, or Pomodoro is active.
+    pub(in crate::renderer) fn draw_compact(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        pill: PillRect,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let pointer = state.pointer_pos;
+        let cy = pill.y + pill.height * 0.5;
+        let charging_pad = if state.is_charging() { 16.0 } else { 0.0 };
+
+        if state.is_charging() {
+            draw_breathing_dot(
+                pixmap,
+                pill.x + pill.width - 14.5,
+                cy,
+                3.0,
+                theme.signal_green,
+                state.anim_time,
+                2.6,
+                alpha,
+                scale,
+                state.pulse_amp(),
+            );
+        }
+
+        if let Some(rec) = &state.recording_active {
+            let dot_col = if rec.paused {
+                theme.reminders_orange
+            } else {
+                theme.calendar_today_bg
+            };
+            draw_breathing_dot(
+                pixmap,
+                pill.x + 16.0,
+                cy,
+                3.6,
+                dot_col,
+                state.anim_time,
+                1.5,
+                alpha,
+                scale,
+                if rec.paused { 0.0 } else { state.pulse_amp() },
+            );
+            let mins = rec.elapsed_secs / 60;
+            let secs = rec.elapsed_secs % 60;
+            let elapsed = format!("{mins:02}:{secs:02}");
+            let lbl = truncate(&rec.label, 9);
+            self.draw_text(
+                pixmap,
+                &lbl,
+                pill.x + 28.0,
+                cy - 7.0,
+                11.6,
+                true,
+                theme.text_primary.with_alpha(alpha),
+                scale,
+            );
+
+            // Live / muted microphone status icon beside the recording label (e.g. OBS + mic)
+            let label_end_x = pill.x + 28.0 + (lbl.chars().count() as f32) * 7.6 + 10.0;
+            if state.mic_active.is_some() || rec.backend == "OBS" {
+                if state.mic_muted {
+                    self.draw_cached_icon(
+                        pixmap,
+                        CachedIconId::MicMuted,
+                        label_end_x * scale,
+                        cy * scale,
+                        12.0 * scale,
+                        theme.negative.with_alpha(0.96 * alpha),
+                    );
+                } else {
+                    self.draw_cached_icon(
+                        pixmap,
+                        CachedIconId::Mic,
+                        label_end_x * scale,
+                        cy * scale,
+                        12.0 * scale,
+                        theme.reminders_orange.with_alpha(0.95 * alpha),
+                    );
+                }
+            }
+
+            // Right-aligned interactive Stop button (+ Pause button when OBS supports it)
+            let btn_d = 20.0;
+            let stop_x = pill.x + pill.width - btn_d - 8.0 - charging_pad;
+            let btn_y = cy - btn_d * 0.5;
+            let stop_hov = pointer.is_some_and(|(px, py)| {
+                px >= stop_x && px <= stop_x + btn_d && py >= btn_y && py <= btn_y + btn_d
+            });
+            if let Some(sb) = rounded_rect_path(
+                stop_x * scale,
+                btn_y * scale,
+                btn_d * scale,
+                btn_d * scale,
+                (btn_d * 0.5) * scale,
+            ) {
+                fill_path(
+                    pixmap,
+                    &sb,
+                    theme
+                        .calendar_today_bg
+                        .with_alpha(if stop_hov { 0.44 } else { 0.28 } * alpha),
+                );
+            }
+            if let Some(sq) = rounded_rect_path(
+                (stop_x + 6.5) * scale,
+                (btn_y + 6.5) * scale,
+                7.0 * scale,
+                7.0 * scale,
+                1.8 * scale,
+            ) {
+                fill_path(
+                    pixmap,
+                    &sq,
+                    Rgba::rgb(255, 255, 255).with_alpha(0.96 * alpha),
+                );
+            }
+            hits.targets.push(HitTarget {
+                x: stop_x - 2.0,
+                y: btn_y - 2.0,
+                width: btn_d + 4.0,
+                height: btn_d + 4.0,
+                action: HitAction::RecordingToggle,
+            });
+
+            let mut controls_left = stop_x - 6.0;
+            if rec.can_pause {
+                let pause_x = stop_x - btn_d - 5.0;
+                let pause_hov = pointer.is_some_and(|(px, py)| {
+                    px >= pause_x && px <= pause_x + btn_d && py >= btn_y && py <= btn_y + btn_d
+                });
+                draw_frosted_button(
+                    pixmap, pause_x, btn_y, btn_d, btn_d, pause_hov, theme, alpha, scale,
+                );
+                self.draw_cached_icon(
+                    pixmap,
+                    if !rec.paused {
+                        CachedIconId::Pause
+                    } else {
+                        CachedIconId::Play
+                    },
+                    (pause_x + btn_d * 0.5) * scale,
+                    cy * scale,
+                    9.5 * scale,
+                    theme.text_primary.with_alpha(0.94 * alpha),
+                );
+                hits.targets.push(HitTarget {
+                    x: pause_x - 1.0,
+                    y: btn_y - 2.0,
+                    width: btn_d + 2.0,
+                    height: btn_d + 4.0,
+                    action: HitAction::RecordingPause,
+                });
+                controls_left = pause_x - 6.0;
+            }
+
+            self.draw_text(
+                pixmap,
+                &elapsed,
+                (controls_left - 40.0).max(pill.x + 88.0),
+                cy - 7.0,
+                12.0,
+                true,
+                dot_col.with_alpha(0.96 * alpha),
+                scale,
+            );
+            return;
+        }
+
+        if let Some(app) = state.visible_mic_active().map(str::to_string) {
+            if state.mic_muted {
+                // Muted microphone: calm red indicator + crossed mic icon + dimmed app + Mute badge
+                draw_circle(
+                    pixmap,
+                    (pill.x + 16.0) * scale,
+                    cy * scale,
+                    3.2 * scale,
+                    theme.negative.with_alpha(0.92 * alpha),
+                );
+                self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::MicMuted,
+                    (pill.x + 30.0) * scale,
+                    cy * scale,
+                    12.5 * scale,
+                    theme.negative.with_alpha(0.96 * alpha),
+                );
+                self.draw_text(
+                    pixmap,
+                    &truncate(&app, 10),
+                    pill.x + 42.0,
+                    cy - 6.8,
+                    11.5,
+                    true,
+                    theme.text_secondary.with_alpha(0.86 * alpha),
+                    scale,
+                );
+                let pill_w = 42.0;
+                let pill_x = pill.x + pill.width - pill_w - 10.0 - charging_pad;
+                if let Some(badge) = rounded_rect_path(
+                    pill_x * scale,
+                    (cy - 8.5) * scale,
+                    pill_w * scale,
+                    17.0 * scale,
+                    8.5 * scale,
+                ) {
+                    fill_path(pixmap, &badge, theme.negative.with_alpha(0.22 * alpha));
+                }
+                self.draw_text(
+                    pixmap,
+                    "Mute",
+                    pill_x + 7.5,
+                    cy - 6.2,
+                    10.2,
+                    true,
+                    theme.negative.with_alpha(0.98 * alpha),
+                    scale,
+                );
+            } else {
+                // Live microphone: softly breathing orange privacy dot + mic icon + app name
+                draw_breathing_dot(
+                    pixmap,
+                    pill.x + 16.0,
+                    cy,
+                    3.5,
+                    theme.reminders_orange,
+                    state.anim_time,
+                    2.0,
+                    alpha,
+                    scale,
+                    state.pulse_amp(),
+                );
+                self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::Mic,
+                    (pill.x + 30.0) * scale,
+                    cy * scale,
+                    12.5 * scale,
+                    theme.text_primary.with_alpha(0.92 * alpha),
+                );
+                self.draw_text(
+                    pixmap,
+                    &truncate(&app, 14),
+                    pill.x + 42.0,
+                    cy - 6.8,
+                    11.5,
+                    true,
+                    theme.text_primary.with_alpha(alpha),
+                    scale,
+                );
+            }
+            return;
+        }
+
+        // Active Pomodoro compact pill: mini circular ring + tabular countdown + clock
+        let ring_color = if state.pomodoro.is_break {
+            theme.signal_blue
+        } else {
+            theme.signal_green
+        };
+        icons::draw_progress_ring(
+            pixmap,
+            (pill.x + 17.0) * scale,
+            cy * scale,
+            7.0 * scale,
+            2.0 * scale,
+            state.pomodoro.progress(),
+            Rgba::rgb(255, 255, 255).with_alpha(0.20 * alpha),
+            ring_color.with_alpha(alpha),
+        );
+
+        let timer_str = state.pomodoro.formatted();
+        self.draw_text(
+            pixmap,
+            &timer_str,
+            pill.x + 32.0,
+            cy - 7.5,
+            13.0,
+            true,
+            theme.text_primary.with_alpha(alpha),
+            scale,
+        );
+
+        let time_str = clock::now().format("%H:%M").to_string();
+        self.draw_text(
+            pixmap,
+            &time_str,
+            pill.x + pill.width - 52.0 - charging_pad,
+            cy - 7.0,
+            12.0,
+            false,
+            theme.text_secondary.with_alpha(0.84 * alpha),
+            scale,
+        );
+    }
+
+    /// Exact zickrian/isle Peek Alerts (`pill-charging.webp`, `pill-notification.webp`, Volume/Brightness).
+    pub(in crate::renderer) fn draw_peek_alert(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        pill: PillRect,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let Some((event, _)) = &state.transient else {
+            return;
+        };
+        let theme = &state.theme;
+        let cy = pill.y + pill.height * 0.5;
+        let badge_cx = pill.x + 9.0 + 16.0; // PADDING (9) + badge radius (16)
+
+        match event {
+            TransientEvent::Battery {
+                percent,
+                state: charge_state,
+            } => {
+                // 1:1 replica of pill-charging.webp: 32px ring around 22px lit green badge + lightning bolt,
+                // bold title + muted subtitle, and large 18px right-aligned percentage!
+                let charging = *charge_state == BatteryChargeState::Charging;
+                let ring_col = match charge_state {
+                    BatteryChargeState::Charging | BatteryChargeState::Full => theme.signal_green,
+                    BatteryChargeState::Discharging if *percent <= 20 => theme.negative,
+                    _ => theme.text_primary,
+                };
+
+                // 32px ring (radius 14.5, stroke 2.8)
+                icons::draw_progress_ring(
+                    pixmap,
+                    badge_cx * scale,
+                    cy * scale,
+                    14.5 * scale,
+                    2.8 * scale,
+                    (*percent as f32 / 100.0).clamp(0.05, 1.0),
+                    Rgba::rgb(255, 255, 255).with_alpha(0.18 * alpha),
+                    ring_col.with_alpha(alpha),
+                );
+                // 22px inner lit badge (gently pulses when actively charging)
+                let badge_amp = if charging { state.pulse_amp() } else { 0.0 };
+                let badge_pulse = 0.24
+                    + (0.20 + 0.14 * (0.5 - 0.5 * (state.anim_time * TAU / 2.2).cos()) - 0.24)
+                        * badge_amp;
+                draw_circle(
+                    pixmap,
+                    badge_cx * scale,
+                    cy * scale,
+                    10.5 * scale,
+                    ring_col.with_alpha(badge_pulse * alpha),
+                );
+                if charging {
+                    self.draw_cached_icon(
+                        pixmap,
+                        CachedIconId::Bolt,
+                        badge_cx * scale,
+                        cy * scale,
+                        11.5 * scale,
+                        Rgba::rgb(255, 255, 255).with_alpha(alpha),
+                    );
+                } else {
+                    icons::draw_battery(
+                        pixmap,
+                        badge_cx * scale,
+                        cy * scale,
+                        11.5 * scale,
+                        *percent,
+                        false,
+                        Rgba::rgb(255, 255, 255).with_alpha(alpha),
+                    );
+                }
+
+                let (title, sub) = match charge_state {
+                    BatteryChargeState::Charging => ("Cargando", "Cargador conectado"),
+                    BatteryChargeState::Full => ("Carga completa", "Batería al máximo"),
+                    BatteryChargeState::Discharging if *percent <= 20 => {
+                        ("Batería baja", "Conecta el cargador")
+                    }
+                    _ => ("Batería", "Con batería"),
+                };
+                self.draw_text(
+                    pixmap,
+                    title,
+                    pill.x + 51.0,
+                    cy - 15.0,
+                    13.5,
+                    true,
+                    theme.text_primary.with_alpha(alpha),
+                    scale,
+                );
+                self.draw_text(
+                    pixmap,
+                    sub,
+                    pill.x + 51.0,
+                    cy + 1.5,
+                    11.2,
+                    false,
+                    theme.text_secondary.with_alpha(0.84 * alpha),
+                    scale,
+                );
+
+                // Large 18px right-aligned percentage (exact .isle-peek-value)
+                let pct = format!("{percent}%");
+                let pct_x = pill.x + pill.width - if *percent >= 100 { 64.0 } else { 54.0 };
+                self.draw_text(
+                    pixmap,
+                    &pct,
+                    pct_x,
+                    cy - 10.5,
+                    17.5,
+                    true,
+                    theme.text_primary.with_alpha(alpha),
+                    scale,
+                );
+            }
+            TransientEvent::Volume { percent, muted } => {
+                let tone = if *muted || *percent == 0 {
+                    theme.negative
+                } else {
+                    Rgba::rgb(255, 255, 255)
+                };
+                draw_top_lit_badge(
+                    pixmap,
+                    badge_cx,
+                    cy,
+                    16.0,
+                    tone,
+                    *muted || *percent == 0,
+                    alpha,
+                    scale,
+                );
+                icons::draw_speaker(
+                    pixmap,
+                    badge_cx * scale,
+                    cy * scale,
+                    14.5 * scale,
+                    *percent,
+                    *muted,
+                    if *muted {
+                        theme.negative
+                    } else {
+                        theme.text_primary
+                    }
+                    .with_alpha(alpha),
+                );
+
+                let title = if *muted { "Silencio" } else { "Volumen" };
+                self.draw_text(
+                    pixmap,
+                    title,
+                    pill.x + 51.0,
+                    cy - 14.5,
+                    12.5,
+                    true,
+                    theme.text_primary.with_alpha(alpha),
+                    scale,
+                );
+
+                // Exact zickrian/isle .isle-level (5px tall, white fill #ffffff on 0.22 track)
+                let bar_x = pill.x + 51.0;
+                let bar_w = (pill.width - 106.0).max(76.0);
+                let ratio = if *muted {
+                    0.0
+                } else {
+                    (*percent as f32 / 100.0).clamp(0.0, 1.0)
+                };
+                draw_isle_level_bar(
+                    pixmap,
+                    bar_x,
+                    cy + 5.0,
+                    bar_w,
+                    5.0,
+                    ratio,
+                    if *muted {
+                        theme.negative
+                    } else {
+                        Rgba::rgb(255, 255, 255)
+                    },
+                    alpha,
+                    scale,
+                );
+
+                let right_lbl = if *muted {
+                    "0%".to_string()
+                } else {
+                    format!("{percent}%")
+                };
+                self.draw_text(
+                    pixmap,
+                    &right_lbl,
+                    pill.x + pill.width - 46.0,
+                    cy - 6.5,
+                    12.0,
+                    true,
+                    theme.text_primary.with_alpha(0.95 * alpha),
+                    scale,
+                );
+            }
+            TransientEvent::Brightness { percent } => {
+                draw_top_lit_badge(
+                    pixmap,
+                    badge_cx,
+                    cy,
+                    16.0,
+                    theme.reminders_orange,
+                    true,
+                    alpha,
+                    scale,
+                );
+                self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::Sun,
+                    badge_cx * scale,
+                    cy * scale,
+                    14.5 * scale,
+                    theme.reminders_orange.with_alpha(alpha),
+                );
+
+                self.draw_text(
+                    pixmap,
+                    "Brillo",
+                    pill.x + 51.0,
+                    cy - 14.5,
+                    12.5,
+                    true,
+                    theme.text_primary.with_alpha(alpha),
+                    scale,
+                );
+
+                let bar_x = pill.x + 51.0;
+                let bar_w = (pill.width - 106.0).max(76.0);
+                draw_isle_level_bar(
+                    pixmap,
+                    bar_x,
+                    cy + 5.0,
+                    bar_w,
+                    5.0,
+                    (*percent as f32 / 100.0).clamp(0.0, 1.0),
+                    Rgba::rgb(255, 255, 255),
+                    alpha,
+                    scale,
+                );
+
+                let pct = format!("{percent}%");
+                self.draw_text(
+                    pixmap,
+                    &pct,
+                    pill.x + pill.width - 46.0,
+                    cy - 6.5,
+                    12.0,
+                    true,
+                    theme.text_primary.with_alpha(0.95 * alpha),
+                    scale,
+                );
+            }
+            TransientEvent::MicMute { muted } => {
+                let tone = if *muted {
+                    theme.negative
+                } else {
+                    theme.signal_green
+                };
+                draw_top_lit_badge(pixmap, badge_cx, cy, 16.0, tone, true, alpha, scale);
+                if *muted {
+                    self.draw_cached_icon(
+                        pixmap,
+                        CachedIconId::MicMuted,
+                        badge_cx * scale,
+                        cy * scale,
+                        14.5 * scale,
+                        tone.with_alpha(alpha),
+                    );
+                } else {
+                    self.draw_cached_icon(
+                        pixmap,
+                        CachedIconId::Mic,
+                        badge_cx * scale,
+                        cy * scale,
+                        14.5 * scale,
+                        tone.with_alpha(alpha),
+                    );
+                }
+
+                let (title, sub) = if *muted {
+                    ("Micrófono silenciado", "Entrada desactivada")
+                } else {
+                    ("Micrófono activo", "Entrada habilitada")
+                };
+                self.draw_text(
+                    pixmap,
+                    title,
+                    pill.x + 51.0,
+                    cy - 15.0,
+                    13.2,
+                    true,
+                    theme.text_primary.with_alpha(alpha),
+                    scale,
+                );
+                self.draw_text(
+                    pixmap,
+                    sub,
+                    pill.x + 51.0,
+                    cy + 1.5,
+                    11.2,
+                    false,
+                    theme.text_secondary.with_alpha(0.84 * alpha),
+                    scale,
+                );
+            }
+            TransientEvent::Notification { app, summary, body } => {
+                // 1:1 replica of pill-notification.webp: 32px rounded icon badge + bold sender/summary + muted body
+                draw_top_lit_badge(
+                    pixmap,
+                    badge_cx,
+                    cy,
+                    16.0,
+                    theme.signal_blue,
+                    true,
+                    alpha,
+                    scale,
+                );
+                self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::Bell,
+                    badge_cx * scale,
+                    cy * scale,
+                    14.5 * scale,
+                    Rgba::rgb(255, 255, 255).with_alpha(alpha),
+                );
+
+                let title = if summary.trim().is_empty() {
+                    truncate(app, 30)
+                } else {
+                    truncate(summary, 30)
+                };
+                let subtitle = if body.trim().is_empty() {
+                    truncate(app, 36)
+                } else {
+                    truncate(body, 38)
+                };
+
+                self.draw_text(
+                    pixmap,
+                    &title,
+                    pill.x + 51.0,
+                    cy - 15.0,
+                    13.5,
+                    true,
+                    theme.text_primary.with_alpha(alpha),
+                    scale,
+                );
+                self.draw_text(
+                    pixmap,
+                    &subtitle,
+                    pill.x + 51.0,
+                    cy + 1.5,
+                    11.5,
+                    false,
+                    theme.text_secondary.with_alpha(0.84 * alpha),
+                    scale,
+                );
+            }
+            TransientEvent::Info { title, subtitle } => {
+                draw_top_lit_badge(
+                    pixmap,
+                    badge_cx,
+                    cy,
+                    16.0,
+                    theme.signal_green,
+                    true,
+                    alpha,
+                    scale,
+                );
+                self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::Check,
+                    badge_cx * scale,
+                    cy * scale,
+                    13.5 * scale,
+                    theme.signal_green.with_alpha(alpha),
+                );
+                self.draw_text(
+                    pixmap,
+                    &truncate(title, 26),
+                    pill.x + 51.0,
+                    cy - 14.5,
+                    13.0,
+                    true,
+                    theme.text_primary.with_alpha(alpha),
+                    scale,
+                );
+                self.draw_text(
+                    pixmap,
+                    &truncate(subtitle, 32),
+                    pill.x + 51.0,
+                    cy + 1.5,
+                    11.2,
+                    false,
+                    theme.text_secondary.with_alpha(0.84 * alpha),
+                    scale,
+                );
+            }
+        }
+    }
+}
