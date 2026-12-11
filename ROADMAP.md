@@ -53,5 +53,7 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 
 ## Próximas fases (ver detalle completo en [`PLAN_V2.md`](./PLAN_V2.md))
 
-- **Fase 8 — Sustituir el panel de Plasma** (plan detallado en [`PLAN_FASE8.md`](./PLAN_FASE8.md); 8.0 ✅ `scripts/panel.sh`). Resumen original — **Panel de Control + Mini-Pill de Actividades y Escritorios KDE:** Pestaña `Control` en la pill central (Wi-Fi, Bluetooth, DND, Luz Nocturna, Perfil de Energía, Mic, Grabación) + segunda superficie `layer-shell` lateral para Actividades nativas (`org.kde.ActivityManager`) y Escritorios Virtuales, permitiendo retirar el panel de barra de tareas de Plasma.
+- **Fase 8 — Sustituir el panel de Plasma ✅** (detalle en [`PLAN_FASE8.md`](./PLAN_FASE8.md)): píldora de estado (red, volumen, batería, No molestar), pestaña Control, bandeja del sistema con menús, píldora de escritorios/actividades, USB, distribución de teclado, batería del móvil (KDE Connect), punto de cámara. El panel de Plasma ya está retirado.
+  - Pendiente opcional: `StatusNotifierWatcher` propio si `kded6` no está.
+
 - **Pulido final de animaciones:** Ajustes finos de curvas, velocidades de pulso y micro-transiciones.
