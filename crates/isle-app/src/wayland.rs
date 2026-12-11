@@ -1351,7 +1351,7 @@ impl IsleApp {
         }
         let stored = self.notification_store.as_ref().and_then(|store| {
             store
-                .insert(&app, &summary, &body, desktop_entry.as_deref())
+                .insert(&app, &summary, &body, desktop_entry.as_deref(), &[])
                 .map_err(|err| warn!("SQLite notification insert failed: {err}"))
                 .ok()
         });
@@ -1365,6 +1365,7 @@ impl IsleApp {
                 body,
                 time_label: isle_core::clock::now().format("%H:%M").to_string(),
                 desktop_entry,
+                ..Default::default()
             }
         });
         self.apply_command(IslandCommand::PushNotification(record), qh);

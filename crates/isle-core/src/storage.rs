@@ -173,6 +173,14 @@ impl NotificationStore {
                 value TEXT NOT NULL
             );",
         )?;
+        let has_urls = conn
+            .prepare("SELECT 1 FROM pragma_table_info('notifications') WHERE name = 'urls'")?
+            .exists([])?;
+        if !has_urls {
+            conn.execute_batch(
+                "ALTER TABLE notifications ADD COLUMN urls TEXT NOT NULL DEFAULT ''",
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -184,14 +192,22 @@ impl NotificationStore {
         summary: &str,
         body: &str,
         desktop_entry: Option<&str>,
+        urls: &[String],
     ) -> rusqlite::Result<NotificationRecord> {
         let now = crate::clock::now();
         self.conn
             .prepare_cached(
-                "INSERT INTO notifications (app, summary, body, desktop_entry, received_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO notifications (app, summary, body, desktop_entry, received_at, urls)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?
-            .execute(params![app, summary, body, desktop_entry, now.timestamp()])?;
+            .execute(params![
+                app,
+                summary,
+                body,
+                desktop_entry,
+                now.timestamp(),
+                urls.join("\n")
+            ])?;
         let id = self.conn.last_insert_rowid();
         self.conn
             .prepare_cached(
@@ -206,13 +222,15 @@ impl NotificationStore {
             body: body.to_string(),
             time_label: time_label(now.timestamp()),
             desktop_entry: desktop_entry.map(str::to_string),
+            urls: urls.to_vec(),
+            ..Default::default()
         })
     }
 
     /// Newest first.
     pub fn list(&self) -> Vec<NotificationRecord> {
         let Ok(mut stmt) = self.conn.prepare_cached(
-            "SELECT id, app, summary, body, desktop_entry, received_at
+            "SELECT id, app, summary, body, desktop_entry, received_at, urls
              FROM notifications ORDER BY id DESC LIMIT ?1",
         ) else {
             return Vec::new();
@@ -225,6 +243,8 @@ impl NotificationStore {
                 body: row.get(3)?,
                 desktop_entry: row.get(4)?,
                 time_label: time_label(row.get(5)?),
+                urls: split_urls(&row.get::<_, String>(6)?),
+                ..Default::default()
             })
         }) else {
             return Vec::new();
@@ -326,9 +346,41 @@ pub fn parse_ics_dates_into(content: &str, out: &mut HashSet<(i32, u32, u32)>) {
     }
 }
 
+fn split_urls(joined: &str) -> Vec<String> {
+    joined
+        .split('\n')
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urls_round_trip() {
+        let s = NotificationStore::open_in_memory().unwrap();
+        let urls = vec!["file:///tmp/a.png".to_string()];
+        let r = s.insert("Spectacle", "Captura", "", None, &urls).unwrap();
+        assert_eq!(r.urls, urls);
+        assert_eq!(s.list()[0].urls, urls);
+    }
+
+    #[test]
+    fn migrates_table_without_urls() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notifications (id INTEGER PRIMARY KEY AUTOINCREMENT,
+             app TEXT NOT NULL, summary TEXT NOT NULL, body TEXT NOT NULL,
+             desktop_entry TEXT, received_at INTEGER NOT NULL);
+             INSERT INTO notifications (app, summary, body, received_at) VALUES ('a','s','b',0);",
+        )
+        .unwrap();
+        let s = NotificationStore::init(conn).unwrap();
+        assert_eq!(s.list().len(), 1);
+        assert!(s.list()[0].urls.is_empty());
+    }
 
     #[test]
     fn sqlite_task_crud_works() {
@@ -367,7 +419,7 @@ mod tests {
         let store = NotificationStore::open_in_memory().unwrap();
         for i in 0..(NOTIFICATION_HISTORY + 5) {
             store
-                .insert("App", &format!("n{i}"), "", Some("org.app"))
+                .insert("App", &format!("n{i}"), "", Some("org.app"), &[])
                 .unwrap();
         }
         let list = store.list();

@@ -160,7 +160,7 @@ pub struct ClipboardEntry {
     pub preview: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NotificationRecord {
     /// SQLite row id (negative for records that were not persisted).
     pub id: i64,
@@ -170,6 +170,12 @@ pub struct NotificationRecord {
     pub time_label: String,
     /// `desktop-entry` hint or app id, used to focus the app's window on click.
     pub desktop_entry: Option<String>,
+    /// Attached files (`x-kde-urls`, `file://` only); persisted.
+    pub urls: Vec<String>,
+    /// App actions as (key, label); in memory only, live while the sender is.
+    pub actions: Vec<(String, String)>,
+    /// Id isle's notification server gave it; `None` once the app is gone.
+    pub server_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2193,6 +2199,7 @@ mod tests {
             body: String::new(),
             time_label: "09:41".to_string(),
             desktop_entry: Some(format!("org.{app}")),
+            ..Default::default()
         }
     }
 

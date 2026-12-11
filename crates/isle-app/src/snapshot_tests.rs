@@ -259,6 +259,7 @@ fn push_sample_notifications(st: &mut IslandState, t0: Instant, count: usize) {
                 body: (*body).into(),
                 time_label: "09:41".into(),
                 desktop_entry: None,
+                ..Default::default()
             }),
             t0,
         );
