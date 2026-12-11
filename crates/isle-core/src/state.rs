@@ -3,6 +3,7 @@ use crate::control::{
     AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PhoneStatus,
     PowerProfileStatus, Slider, UsbDrive, next_audio_output, slider_percent,
 };
+use crate::dodge::Dodge;
 use crate::geometry::PillRect;
 use crate::motion::Spring1D;
 use crate::storage::TaskItem;
@@ -20,6 +21,8 @@ const PULSE_SETTLE: Duration = Duration::from_secs(8);
 /// Seconds the breathing amplitude takes to ease in or out.
 const PULSE_FADE_SECS: f32 = 1.2;
 /// Notifications kept in memory and in the SQLite history.
+/// How long the expanded content takes to fade out before the island shrinks.
+pub const CLOSE_FADE: Duration = Duration::from_millis(110);
 pub const NOTIFICATION_HISTORY: usize = 50;
 /// Notification cards visible at once on the Notifications page (the rest scroll).
 pub const NOTIFICATION_PAGE_ROWS: usize = 2;
@@ -131,6 +134,12 @@ pub struct StatusView {
     pub dnd: bool,
     pub hovered: bool,
     pub hidden: bool,
+    /// Window dodging: tuck progress in ‰ (0 shown, 1000 a line) and how far down the
+    /// line sits while the surface is flush with the screen edge.
+    pub tuck: i32,
+    pub lift: i32,
+    /// Tray menu entrance progress in ‰.
+    pub menu_in: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +447,12 @@ pub struct IslandState {
     /// highlight can slide and the page cross in.
     pub prev_tab: ExpandedTab,
     pub tab_anim: Spring1D,
+    /// Closing the expanded island: its content fades out (1 → 0) before the pill shrinks.
+    pub close_fade: f32,
+    close_fade_since: Option<Instant>,
+    shown_mode: IslandMode,
+    /// Latest `now` seen by `apply`/`tick`, for code paths without one.
+    last_now: Instant,
     pub hovered: bool,
     pub hover_since: Option<Instant>,
     pub pointer_pos: Option<(f32, f32)>,
@@ -457,6 +472,14 @@ pub struct IslandState {
     pub battery: Option<BatteryStatus>,
     pub network: Option<NetworkStatus>,
     pub status_hovered: bool,
+    /// Window dodging for each pill (see `dodge`).
+    pub island_dodge: Dodge,
+    pub status_dodge: Dodge,
+    pub workspace_dodge: Dodge,
+    /// Tray menu entrance, 0 → 100 (fade and a short drop).
+    pub menu_anim: Spring1D,
+    /// `island_tucked()` as of the last target sync, to notice when it flips.
+    island_tucked_applied: bool,
     pub status_pointer: Option<(f32, f32)>,
     pub tray_items: Vec<TrayItem>,
     /// Desktops and activities (the workspace pill reads them with `fullscreen_hidden`).
@@ -537,6 +560,10 @@ impl IslandState {
             prev_tab: ExpandedTab::Overview,
             // Critically damped, settles in ~0.2 s.
             tab_anim: Spring1D::new(100.0, 400.0, 40.0),
+            close_fade: 0.0,
+            close_fade_since: None,
+            shown_mode: IslandMode::Idle,
+            last_now: Instant::now(),
             hovered: false,
             hover_since: None,
             pointer_pos: None,
@@ -555,6 +582,11 @@ impl IslandState {
             battery: None,
             network: None,
             status_hovered: false,
+            island_dodge: Dodge::default(),
+            status_dodge: Dodge::default(),
+            workspace_dodge: Dodge::default(),
+            menu_anim: Spring1D::new(100.0, 500.0, 44.7),
+            island_tucked_applied: false,
             status_pointer: None,
             tray_items: Vec::new(),
             workspaces: WorkspaceView::default(),
@@ -767,12 +799,17 @@ impl IslandState {
             dnd: self.dnd,
             hovered: self.status_hovered,
             hidden: self.fullscreen_hidden,
+            tuck: (self.status_dodge.amount() * 1000.0).round() as i32,
+            lift: self.side_lift(self.status_dodge.covered && self.tray_menu.is_none()),
+            menu_in: (self.menu_anim.value * 10.0).round() as i32,
         }
     }
 
     pub fn workspace_view(&self) -> WorkspaceView {
         WorkspaceView {
             hidden: self.fullscreen_hidden,
+            tuck: (self.workspace_dodge.amount() * 1000.0).round() as i32,
+            lift: self.side_lift(self.workspace_dodge.covered),
             ..self.workspaces.clone()
         }
     }
@@ -787,12 +824,72 @@ impl IslandState {
                 radius: 0.0,
             };
         }
-        PillRect::positioned(
+        let mut pill = PillRect::positioned(
             self.width_spring.value,
             self.height_spring.value,
             self.radius_spring.value,
             &self.config.position,
-        )
+        );
+        pill.y += self.island_lift();
+        pill
+    }
+
+    fn dodge_enabled(&self) -> bool {
+        self.config.general.dodge_windows && !self.fullscreen_hidden
+    }
+
+    /// The island is (becoming) a line: only when idle or showing a live activity, never over
+    /// an alert, the open island or a recording.
+    pub fn island_tucked(&self) -> bool {
+        self.island_dodge
+            .wants_tuck(self.island_dodge_enabled(), self.island_held())
+    }
+
+    fn island_dodge_enabled(&self) -> bool {
+        self.dodge_enabled() && !self.config.position.anchor.is_bottom()
+    }
+
+    fn island_held(&self) -> bool {
+        !matches!(self.mode, IslandMode::Idle | IslandMode::Compact)
+            || self.recording_active.is_some()
+    }
+
+    /// While a window covers a pill (tucked or peeking), its surface sits flush with the
+    /// screen edge, so the pointer reaches it by hitting the edge and stays on it while it
+    /// peeks, and draws everything this far down instead.
+    pub fn island_lift(&self) -> f32 {
+        if self.island_dodge_enabled() && self.island_dodge.covered && !self.island_held() {
+            self.config.position.offset_y.max(0) as f32
+        } else {
+            0.0
+        }
+    }
+
+    fn side_lift(&self, covered: bool) -> i32 {
+        if covered && self.dodge_enabled() {
+            self.config.position.offset_y.max(0)
+        } else {
+            0
+        }
+    }
+
+    /// The status or workspace pill is mid tuck/peek.
+    pub fn side_pills_animating(&self) -> bool {
+        self.status_dodge.is_animating()
+            || self.workspace_dodge.is_animating()
+            || !self.menu_anim.is_settled()
+    }
+
+    /// Starts the tray menu's entrance animation.
+    pub fn animate_menu_in(&mut self) {
+        self.menu_anim.snap(0.0);
+        self.menu_anim.set_target(100.0, self.theme.reduced_motion);
+    }
+
+    /// Pointer over the island's line (or the pill itself), counted from the screen edge.
+    fn island_dodge_zone(&self, x: f32, y: f32) -> bool {
+        let pill = self.current_pill();
+        x >= pill.x - 12.0 && x <= pill.x + pill.width + 12.0 && y <= pill.y + pill.height + 6.0
     }
 
     pub fn is_animating(&self) -> bool {
@@ -801,6 +898,7 @@ impl IslandState {
             || !self.radius_spring.is_settled()
             || !self.opacity_spring.is_settled()
             || !self.tab_anim.is_settled()
+            || self.close_fade_since.is_some()
     }
 
     /// Progress of the last tab switch, 0.0 → 1.0.
@@ -860,6 +958,20 @@ impl IslandState {
             next = next.min(rem.max(Duration::from_millis(16)));
         }
 
+        for deadline in [
+            self.island_dodge.deadline(),
+            self.status_dodge.deadline(),
+            self.workspace_dodge.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let rem = deadline
+                .saturating_duration_since(now)
+                .saturating_add(Duration::from_millis(5));
+            next = next.min(rem.max(Duration::from_millis(16)));
+        }
+
         if self.pomodoro.running {
             let target = self.last_second_tick + Duration::from_secs(1);
             let rem = target
@@ -875,6 +987,18 @@ impl IslandState {
     pub fn target_metrics(&self) -> (f32, f32, f32, f32) {
         if self.fullscreen_hidden && self.config.general.hide_on_fullscreen {
             return (120.0, 8.0, 4.0, 0.0);
+        }
+        if self.close_fade_since.is_some() {
+            // Hold the open size while the content fades out.
+            return (600.0, 216.0, self.theme.expanded_radius, 1.0);
+        }
+        if self.island_tucked() {
+            return (
+                crate::dodge::SLIVER_W * 1.5,
+                crate::dodge::SLIVER_H,
+                crate::dodge::SLIVER_H * 0.5,
+                1.0,
+            );
         }
 
         match self.mode {
@@ -938,8 +1062,18 @@ impl IslandState {
             }
         }
 
-        let (w, h, r, op) = self.target_metrics();
         let reduced = self.theme.reduced_motion;
+        if self.mode == IslandMode::Expanded {
+            self.close_fade = 0.0;
+            self.close_fade_since = None;
+        } else if self.shown_mode == IslandMode::Expanded && !reduced {
+            self.close_fade = 1.0;
+            self.close_fade_since = Some(self.last_now);
+        }
+        self.shown_mode = self.mode;
+
+        self.island_tucked_applied = self.island_tucked();
+        let (w, h, r, op) = self.target_metrics();
         self.width_spring.set_target(w, reduced);
         self.height_spring.set_target(h, reduced);
         self.radius_spring.set_target(r, reduced);
@@ -947,14 +1081,18 @@ impl IslandState {
     }
 
     pub fn apply(&mut self, cmd: IslandCommand, now: Instant) -> bool {
+        self.last_now = now;
         match cmd {
             IslandCommand::PointerEnter(x, y) => {
                 self.pointer_pos = Some((x, y));
                 let sig = self.hover_signature(x, y);
                 let sig_changed = sig != self.last_hover_sig;
                 self.last_hover_sig = sig;
+                let zone = self.island_dodge_zone(x, y);
+                self.island_dodge.set_hovered(zone, now);
                 let pill = self.current_pill();
                 let inside = pill.contains(x, y)
+                    || (self.island_tucked() && zone)
                     || (self.config.general.idle_mode == IdleMode::Autohide && y <= 8.0);
                 if inside && !self.hovered {
                     self.hovered = true;
@@ -973,8 +1111,11 @@ impl IslandState {
                 let sig = self.hover_signature(x, y);
                 let sig_changed = sig != self.last_hover_sig;
                 self.last_hover_sig = sig;
+                let zone = self.island_dodge_zone(x, y);
+                self.island_dodge.set_hovered(zone, now);
                 let pill = self.current_pill();
                 let inside = pill.contains(x, y)
+                    || (self.island_tucked() && zone)
                     || (self.config.general.idle_mode == IdleMode::Autohide && y <= 8.0);
                 if inside != self.hovered {
                     self.hovered = inside;
@@ -990,6 +1131,7 @@ impl IslandState {
                 self.last_hover_sig = (None, None);
                 let changed = self.hovered;
                 self.hovered = false;
+                self.island_dodge.set_hovered(false, now);
                 self.hover_since = None;
                 if changed {
                     self.sync_mode_and_targets();
@@ -1658,6 +1800,17 @@ impl IslandState {
     /// Returns `true` if a redraw is needed.
     pub fn tick(&mut self, dt_secs: f32, now: Instant) -> bool {
         let mut dirty = false;
+        self.last_now = now;
+
+        if let Some(since) = self.close_fade_since {
+            let p = now.duration_since(since).as_secs_f32() / CLOSE_FADE.as_secs_f32();
+            self.close_fade = (1.0 - p).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                self.close_fade_since = None;
+                self.sync_mode_and_targets();
+            }
+            dirty = true;
+        }
 
         // 1. Transient timeout & clear-confirm expiry
         if let Some(until) = self.clear_confirm_until
@@ -1759,6 +1912,20 @@ impl IslandState {
         let r_moving = self.radius_spring.step(dt_secs, reduced);
         let o_moving = self.opacity_spring.step(dt_secs, reduced);
         let t_moving = self.tab_anim.step(dt_secs, reduced);
+
+        let enabled = self.dodge_enabled();
+        let tray_open = self.tray_menu.is_some();
+        // The island's own springs morph it; its Dodge only keeps the timers.
+        self.island_dodge.tick(now, dt_secs, enabled, false, true);
+        self.status_dodge
+            .tick(now, dt_secs, enabled, tray_open, reduced);
+        self.workspace_dodge
+            .tick(now, dt_secs, enabled, false, reduced);
+        self.menu_anim.step(dt_secs, reduced);
+        if self.island_tucked() != self.island_tucked_applied {
+            self.sync_mode_and_targets();
+            dirty = true;
+        }
 
         dirty || w_moving || h_moving || r_moving || o_moving || t_moving
     }

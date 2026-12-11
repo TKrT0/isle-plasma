@@ -64,6 +64,8 @@ pub async fn run_tray(sink: EventSink, mut rx: mpsc::UnboundedReceiver<TrayActio
             return;
         }
     };
+    // Without kded6 nobody serves the watcher: serve our own so apps can still register.
+    tokio::spawn(crate::sn_watcher::serve_if_missing());
     let host_name = format!("org.kde.StatusNotifierHost-{}", std::process::id());
     // Plain RequestName: zbus's `request_name` would set up an object server, which spins
     // up a multi-threaded runtime we do not need (the host serves no methods).

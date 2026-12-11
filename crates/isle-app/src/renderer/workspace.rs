@@ -48,6 +48,32 @@ fn activity_label(view: &WorkspaceView) -> Option<String> {
         .then(|| truncate(view.current_activity_name().unwrap_or("Actividad"), 16))
 }
 
+/// The workspace pill at rest (untucked), in surface coordinates; None when hidden.
+pub fn workspace_pill_rect(view: &WorkspaceView) -> Option<PillRect> {
+    if !view.worth_showing() || view.hidden {
+        return None;
+    }
+    let chips: f32 = if view.desktops.len() > 1 {
+        (0..view.desktops.len()).map(chip_w).sum::<f32>() + 2.0 * (view.desktops.len() - 1) as f32
+    } else {
+        0.0
+    };
+    let activity_w = activity_label(view).map_or(0.0, |a| text_w(&a, FONT) + 20.0);
+    let sep = if chips > 0.0 && activity_w > 0.0 {
+        9.0
+    } else {
+        0.0
+    };
+    let width = (SIDE * 2.0 + chips + sep + activity_w).round();
+    Some(PillRect {
+        x: LEFT_PAD,
+        y: 0.0,
+        width,
+        height: PILL_H,
+        radius: PILL_H * 0.5,
+    })
+}
+
 impl Renderer {
     pub fn render_workspace(
         &mut self,
@@ -64,40 +90,42 @@ impl Renderer {
             return (frame, None);
         };
         let mut dirty = None;
-        if view.worth_showing() && !view.hidden {
+        if let Some(full) = workspace_pill_rect(view) {
+            let activity = activity_label(view);
             let chips: f32 = if view.desktops.len() > 1 {
                 (0..view.desktops.len()).map(chip_w).sum::<f32>()
                     + 2.0 * (view.desktops.len() - 1) as f32
             } else {
                 0.0
             };
-            let activity = activity_label(view);
-            let activity_w = activity.as_ref().map_or(0.0, |a| text_w(a, FONT) + 20.0);
-            let sep = if chips > 0.0 && activity_w > 0.0 {
+            let sep = if chips > 0.0 && activity.is_some() {
                 9.0
             } else {
                 0.0
             };
-            let width = (SIDE * 2.0 + chips + sep + activity_w).round();
-            let pill = PillRect {
-                x: LEFT_PAD,
-                y: 0.0,
-                width,
-                height: PILL_H,
-                radius: PILL_H * 0.5,
-            };
+            let (pill, t) = tuck_rect(full, view.tuck, view.lift, false);
             frame.pill = Some(pill);
-            self.draw_workspace(
-                &mut pixmap,
-                view,
-                theme,
-                pill,
-                activity,
-                chips,
-                sep,
-                scale,
-                &mut frame,
-            );
+            if t >= TUCK_CONTENT_MAX {
+                ensure_capsule(&mut self.workspace_capsule, theme, pill, 1.0, false, scale);
+                if let Some(cap) = &self.workspace_capsule {
+                    let dst_x = (pill.x * scale).round() as i32 - cap.pad_px;
+                    let dst_y = (pill.y * scale).round() as i32 - cap.pad_px;
+                    copy_pixmap_opaque(&mut pixmap, &cap.pixmap, dst_x, dst_y);
+                }
+                draw_sliver_tint(&mut pixmap, pill, 1.0, scale);
+            } else {
+                self.draw_workspace(
+                    &mut pixmap,
+                    view,
+                    theme,
+                    pill,
+                    activity,
+                    chips,
+                    sep,
+                    scale,
+                    &mut frame,
+                );
+            }
             dirty = pill_dirty_rect(pill, scale, buf_w, buf_h);
         }
         let damage = self

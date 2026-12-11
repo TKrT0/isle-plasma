@@ -1,6 +1,7 @@
 pub mod clock;
 pub mod config;
 pub mod control;
+pub mod dodge;
 pub mod geometry;
 pub mod motion;
 pub mod state;

@@ -407,6 +407,9 @@ fn snapshot_status_pill() {
         dnd: false,
         hovered: false,
         hidden: false,
+        tuck: 0,
+        lift: 0,
+        menu_in: 1000,
     };
     assert_snapshot("status-wifi", &render_status(&view, &st.theme, 1.0));
 
@@ -501,6 +504,9 @@ fn snapshot_status_tray_menu() {
         dnd: false,
         hovered: true,
         hidden: false,
+        tuck: 0,
+        lift: 0,
+        menu_in: 1000,
     };
     assert_snapshot("status-tray-menu", &render_status(&view, &st.theme, 1.0));
 }
@@ -535,6 +541,8 @@ fn snapshot_workspace_pill() {
         ],
         current_activity: "a".into(),
         hidden: false,
+        tuck: 0,
+        lift: 0,
         pointer: Some((60, 16)),
     };
     let scale = 1.25;
@@ -572,6 +580,9 @@ fn snapshot_status_devices() {
         dnd: false,
         hovered: false,
         hidden: false,
+        tuck: 0,
+        lift: 0,
+        menu_in: 1000,
     };
     assert_snapshot("status-devices", &render_status(&view, &st.theme, 1.0));
 }
@@ -633,4 +644,32 @@ fn filmstrip() {
         now,
     );
     frame(&mut st, &mut now, "e-osd", 14);
+
+    // Window dodging: a window covers the island, the pointer rests on the line, then leaves.
+    let (mut st, mut now) = frozen_state();
+    frame(&mut st, &mut now, "f-rest", 1);
+    st.island_dodge.covered = true;
+    frame(&mut st, &mut now, "g-tuck", 12);
+    let pill = st.current_pill();
+    st.apply(IslandCommand::PointerEnter(pill.x + 10.0, 2.0), now);
+    frame(&mut st, &mut now, "h-peek", 14);
+    st.apply(IslandCommand::PointerLeave, now);
+    frame(&mut st, &mut now, "i-back", 20);
+
+    // The status pill's morph, by tuck amount.
+    let mut view = st.status_view();
+    view.network = Some(NetworkStatus {
+        kind: NetworkKind::Wifi,
+        bars: 3,
+        name: "casa".into(),
+        wifi_enabled: true,
+    });
+    view.volume = Some((45, false));
+    for (i, t) in [0, 100, 300, 600, 1000].into_iter().enumerate() {
+        view.tuck = t;
+        view.lift = if t == 1000 { 3 } else { 0 };
+        render_status(&view, &st.theme, 1.0)
+            .save_png(dir.join(format!("j-status-{i}.png")))
+            .unwrap();
+    }
 }

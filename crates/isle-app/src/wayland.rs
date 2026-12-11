@@ -1,6 +1,6 @@
 use crate::clipboard_wl::{CapturedClip, WaylandClipboardStore};
 use crate::renderer::{
-    Renderer, WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH, WorkspaceFrame, WorkspaceHitKind, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
+    Renderer, WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH, WorkspaceFrame, WorkspaceHitKind, status_pill_rect, workspace_pill_rect, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
 use crate::surface::{IslandSurface, SurfaceGlobals, SurfaceKind};
 use chrono::Timelike;
 use isle_core::{
@@ -86,6 +86,7 @@ use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_w
 const PLASMA_STATE_ACTIVE: u32 = 1 << 0;
 const PLASMA_STATE_MINIMIZED: u32 = 1 << 1;
 const PLASMA_STATE_FULLSCREEN: u32 = 1 << 3;
+const PLASMA_STATE_ON_ALL_DESKTOPS: u32 = 1 << 6;
 const PLASMA_STATE_DEMANDS_ATTENTION: u32 = 1 << 7;
 /// One attention alert per window at most this often.
 const ATTENTION_DEBOUNCE: Duration = Duration::from_secs(30);
@@ -98,9 +99,14 @@ struct TrackedWindow {
     minimized: bool,
     fullscreen: bool,
     demands_attention: bool,
+    on_all_desktops: bool,
     app_id: String,
     title: String,
     last_attention_at: Option<Instant>,
+    /// Global logical geometry (x, y, w, h), for window dodging.
+    geometry: Option<(i32, i32, i32, i32)>,
+    desktops: Vec<String>,
+    activities: Vec<String>,
 }
 
 pub struct IsleApp {
@@ -147,6 +153,12 @@ pub struct IsleApp {
 
     _window_mgmt: Option<OrgKdePlasmaWindowManagement>,
     tracked_windows: HashMap<u32, (OrgKdePlasmaWindow, TrackedWindow)>,
+    /// Output the island is on (window dodging compares window geometry against it).
+    island_output: Option<wl_output::WlOutput>,
+    /// Surfaces currently flush with the screen edge because their pill is tucked.
+    island_flush: bool,
+    status_flush: bool,
+    workspace_flush: bool,
     next_window_key: u32,
 
     data_control_mgr: Option<ExtDataControlManagerV1>,
@@ -273,6 +285,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         &island.layer,
         &config.position,
         config.general.exclusive_zone,
+        false,
     );
     island.layer.commit();
 
@@ -360,6 +373,10 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         blur_capable: false,
         _window_mgmt: window_mgmt,
         tracked_windows: HashMap::new(),
+        island_output: None,
+        island_flush: false,
+        status_flush: false,
+        workspace_flush: false,
         next_window_key: 1,
         data_control_mgr,
         data_control_dev: None,
@@ -481,6 +498,7 @@ fn apply_layer_position(
     layer: &LayerSurface,
     pos: &PositionConfig,
     configured_exclusive_zone: i32,
+    flush_top: bool,
 ) {
     let anchor = match pos.anchor {
         PositionAnchor::TopCenter => Anchor::TOP,
@@ -501,7 +519,7 @@ fn apply_layer_position(
     };
     layer.set_exclusive_zone(zone);
 
-    let top = if pos.anchor.is_bottom() {
+    let top = if pos.anchor.is_bottom() || flush_top {
         0
     } else {
         pos.offset_y
@@ -586,6 +604,7 @@ impl IsleApp {
             &self.island.layer,
             &new_cfg.position,
             new_cfg.general.exclusive_zone,
+            self.island_flush,
         );
         if new_cfg.recorder != self.state.config.recorder {
             self.recorder.update_config(new_cfg.recorder.clone());
@@ -681,6 +700,7 @@ impl IsleApp {
                     .map(|(id, name)| KdeActivity { id, name })
                     .collect();
                 self.state.workspaces.current_activity = current;
+                self.recompute_coverage(qh);
                 self.sync_workspace_surface(qh);
                 self.redraw_workspace_if_changed(qh);
             }
@@ -705,6 +725,7 @@ impl IsleApp {
                             .map(|i| i.title.clone())
                             .unwrap_or_default();
                         self.state.tray_menu = Some(TrayMenu::new(key, title, root));
+                        self.state.animate_menu_in();
                     }
                     (None, _) => {
                         if self.state.tray_menu.as_ref().is_some_and(|m| m.key == key) {
@@ -848,9 +869,15 @@ impl IsleApp {
             self.last_clock_key = clock_key;
         }
 
-        if dirty || clock_changed || pulsing {
+        if dirty
+            || clock_changed
+            || pulsing
+            || (self.state.island_lift() > 0.0) != self.island_flush
+        {
             self.schedule_draw(qh);
         }
+        self.redraw_status_if_changed(qh);
+        self.redraw_workspace_if_changed(qh);
     }
 
     fn apply_command(&mut self, cmd: IslandCommand, qh: &QueueHandle<Self>) {
@@ -997,8 +1024,12 @@ impl IsleApp {
         ws.layer.set_anchor(Anchor::TOP | Anchor::LEFT);
         ws.layer
             .set_exclusive_zone(if cfg.position.ignore_panels { -1 } else { 0 });
-        ws.layer
-            .set_margin(cfg.position.offset_y, 0, 0, cfg.workspace_pill.offset_x);
+        let top = if self.workspace_flush {
+            0
+        } else {
+            cfg.position.offset_y
+        };
+        ws.layer.set_margin(top, 0, 0, cfg.workspace_pill.offset_x);
         ws.invalidate_regions();
         ws.layer.commit();
         self.workspace_drawn = None;
@@ -1036,14 +1067,16 @@ impl IsleApp {
         let shapes: Vec<PillRect> = frame.pill.into_iter().collect();
         let input: Vec<RectI32> = shapes
             .iter()
-            .map(|p| RectI32 {
-                x: p.x.floor() as i32,
-                y: p.y.floor() as i32,
-                width: p.width.ceil() as i32,
-                height: p.height.ceil() as i32,
-            })
+            .map(|p| dodge_input_rect(p, view.lift))
             .collect();
         ws.sync_input_region(&self.compositor_state, &input);
+        let flush = view.lift > 0;
+        if flush != self.workspace_flush {
+            self.workspace_flush = flush;
+            let cfg = &self.state.config;
+            let top = if flush { 0 } else { cfg.position.offset_y };
+            ws.layer.set_margin(top, 0, 0, cfg.workspace_pill.offset_x);
+        }
         let want_blur = self.blur_capable && self.state.theme.blur_enabled;
         ws.sync_blur_region(&self.compositor_state, &shapes, want_blur, false);
         ws.present(qh, buffer, damage, false);
@@ -1053,6 +1086,7 @@ impl IsleApp {
 
     fn sync_desktops(&mut self, qh: &QueueHandle<Self>) {
         self.state.workspaces.desktops = self.desktops.iter().map(|(_, d)| d.clone()).collect();
+        self.recompute_coverage(qh);
         self.sync_workspace_surface(qh);
         self.redraw_workspace_if_changed(qh);
     }
@@ -1062,12 +1096,18 @@ impl IsleApp {
         let hit = self.workspace_frame.hit(x, y);
         match event.kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                self.state.workspace_dodge.set_hovered(true, Instant::now());
+                self.ensure_timer_within(Instant::now(), qh);
                 if hit != self.workspace_hover || self.state.workspaces.pointer.is_none() {
                     self.workspace_hover = hit;
                     self.state.workspaces.pointer = Some((x as i32, y as i32));
                 }
             }
             PointerEventKind::Leave { .. } => {
+                self.state
+                    .workspace_dodge
+                    .set_hovered(false, Instant::now());
+                self.ensure_timer_within(Instant::now(), qh);
                 self.workspace_hover = None;
                 self.state.workspaces.pointer = None;
             }
@@ -1179,9 +1219,12 @@ impl IsleApp {
         status
             .layer
             .set_exclusive_zone(if cfg.position.ignore_panels { -1 } else { 0 });
-        status
-            .layer
-            .set_margin(cfg.position.offset_y, cfg.status_pill.offset_x, 0, 0);
+        let top = if self.status_flush {
+            0
+        } else {
+            cfg.position.offset_y
+        };
+        status.layer.set_margin(top, cfg.status_pill.offset_x, 0, 0);
         status.invalidate_regions();
         status.layer.commit();
         self.status_drawn = None;
@@ -1227,14 +1270,16 @@ impl IsleApp {
         let shapes: Vec<PillRect> = frame.pill.into_iter().chain(frame.menu).collect();
         let input: Vec<RectI32> = shapes
             .iter()
-            .map(|p| RectI32 {
-                x: p.x.floor() as i32,
-                y: p.y.floor() as i32,
-                width: p.width.ceil() as i32,
-                height: p.height.ceil() as i32,
-            })
+            .map(|p| dodge_input_rect(p, view.lift))
             .collect();
         status.sync_input_region(&self.compositor_state, &input);
+        let flush = view.lift > 0;
+        if flush != self.status_flush {
+            self.status_flush = flush;
+            let cfg = &self.state.config;
+            let top = if flush { 0 } else { cfg.position.offset_y };
+            status.layer.set_margin(top, cfg.status_pill.offset_x, 0, 0);
+        }
         let want_blur = self.blur_capable && self.state.theme.blur_enabled;
         status.sync_blur_region(&self.compositor_state, &shapes, want_blur, false);
         status.present(qh, buffer, damage, false);
@@ -1387,10 +1432,20 @@ impl IsleApp {
         // Clicks outside the pill pass through to KWin windows below.
         let autohide_strip = self.state.config.general.idle_mode == IdleMode::Autohide
             && !self.state.fullscreen_hidden;
-        let input_rect = pill.input_rect(
-            autohide_strip,
-            self.state.config.position.anchor.is_bottom(),
-        );
+        let input_rect = if self.state.island_lift() > 0.0 {
+            // The line plus the strip above it, so hitting the screen edge reaches it.
+            RectI32 {
+                x: (pill.x - 12.0).floor() as i32,
+                y: 0,
+                width: (pill.width + 24.0).ceil() as i32,
+                height: (pill.y + pill.height + 6.0).ceil() as i32,
+            }
+        } else {
+            pill.input_rect(
+                autohide_strip,
+                self.state.config.position.anchor.is_bottom(),
+            )
+        };
         self.island
             .sync_input_region(&self.compositor_state, &[input_rect]);
 
@@ -1406,6 +1461,121 @@ impl IsleApp {
             .values()
             .any(|(_, w)| w.active && w.fullscreen && !w.minimized);
         self.apply_command(IslandCommand::SetFullscreen(any_active_fs), qh);
+    }
+
+    /// Window dodging: which pills a visible window on this desktop and activity overlaps.
+    fn recompute_coverage(&mut self, qh: &QueueHandle<Self>) {
+        let Some(info) = self
+            .island_output
+            .as_ref()
+            .and_then(|o| self.output_state.info(o))
+        else {
+            return;
+        };
+        let (ox, oy) = info.logical_position.unwrap_or((0, 0));
+        let Some((ow, _)) = info.logical_size else {
+            return;
+        };
+        let active_desktop = self
+            .desktops
+            .iter()
+            .find(|(_, d)| d.active)
+            .map(|(_, d)| &d.id);
+        let activity = &self.state.workspaces.current_activity;
+        let windows: Vec<RectI32> = self
+            .tracked_windows
+            .values()
+            .filter(|(_, w)| {
+                !w.minimized
+                    && (w.on_all_desktops
+                        || w.desktops.is_empty()
+                        || active_desktop.is_none_or(|d| w.desktops.contains(d)))
+                    && (w.activities.is_empty()
+                        || activity.is_empty()
+                        || w.activities.contains(activity))
+            })
+            .filter_map(|(_, w)| w.geometry)
+            .map(|(x, y, width, height)| RectI32 {
+                x: x - ox,
+                y: y - oy,
+                width,
+                height,
+            })
+            .collect();
+        let overlaps = |r: Option<RectI32>| {
+            r.is_some_and(|r| {
+                windows.iter().any(|w| {
+                    w.x < r.x + r.width
+                        && r.x < w.x + w.width
+                        && w.y < r.y + r.height
+                        && r.y < w.y + w.height
+                })
+            })
+        };
+        let cfg = &self.state.config;
+        let top = cfg.position.offset_y.max(0);
+        // The island at rest: its idle size, plus a little room.
+        let island = {
+            let pill = PillRect::positioned(220.0, 40.0, 20.0, &cfg.position);
+            let canvas_x = match cfg.position.anchor {
+                PositionAnchor::TopLeft | PositionAnchor::BottomLeft => cfg.position.offset_x,
+                PositionAnchor::TopRight | PositionAnchor::BottomRight => {
+                    ow - CANVAS_WIDTH as i32 + cfg.position.offset_x
+                }
+                _ => (ow - CANVAS_WIDTH as i32) / 2,
+            };
+            RectI32 {
+                x: canvas_x + pill.x as i32,
+                y: top,
+                width: pill.width as i32,
+                height: pill.height as i32,
+            }
+        };
+        let to_screen = |p: PillRect, origin_x: i32| RectI32 {
+            x: origin_x + p.x as i32,
+            y: top,
+            width: p.width as i32,
+            height: p.height as i32,
+        };
+        let status = status_pill_rect(&self.state.status_view()).map(|p| {
+            to_screen(
+                p,
+                ow - cfg.status_pill.offset_x - STATUS_CANVAS_WIDTH as i32,
+            )
+        });
+        let workspace = workspace_pill_rect(&self.state.workspace_view())
+            .map(|p| to_screen(p, cfg.workspace_pill.offset_x));
+
+        let covered = (
+            overlaps(Some(island)),
+            overlaps(status),
+            overlaps(workspace),
+        );
+        let before = (
+            self.state.island_dodge.covered,
+            self.state.status_dodge.covered,
+            self.state.workspace_dodge.covered,
+        );
+        if covered != before {
+            self.state.island_dodge.covered = covered.0;
+            self.state.status_dodge.covered = covered.1;
+            self.state.workspace_dodge.covered = covered.2;
+            self.advance(qh);
+        }
+    }
+
+    /// Ticks the state outside the island's own frame loop (dodge timers and the side
+    /// pills' springs) and redraws whatever changed.
+    fn advance(&mut self, qh: &QueueHandle<Self>) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame_instant).as_secs_f32();
+        self.last_frame_instant = now;
+        if self.state.tick(dt, now) || (self.state.island_lift() > 0.0) != self.island_flush {
+            self.schedule_draw(qh);
+        }
+        self.redraw_status_if_changed(qh);
+        self.redraw_workspace_if_changed(qh);
+        self.ensure_timer_within(now, qh);
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>) {
@@ -1432,11 +1602,26 @@ impl IsleApp {
         let (pill, damage) = self
             .renderer
             .render(&mut self.state, canvas, buf_w, buf_h, scale);
+        let flush = self.state.island_lift() > 0.0;
+        if flush != self.island_flush {
+            // Applied with this frame's commit, so the line doesn't jump.
+            self.island_flush = flush;
+            apply_layer_position(
+                &self.island.layer,
+                &self.state.config.position,
+                self.state.config.general.exclusive_zone,
+                flush,
+            );
+        }
         self.update_regions(pill);
 
         // Request the next compositor frame callback ONLY while springs are actively moving.
         let animating = self.state.is_animating();
         self.island.present(qh, buffer, damage, animating);
+        if self.state.side_pills_animating() {
+            self.redraw_status_if_changed(qh);
+            self.redraw_workspace_if_changed(qh);
+        }
     }
 }
 
@@ -1494,6 +1679,8 @@ impl CompositorHandler for IsleApp {
             status.frame_pending = false;
             if status.needs_redraw {
                 self.draw_status(qh);
+            } else if self.state.side_pills_animating() {
+                self.advance(qh);
             }
             return;
         }
@@ -1503,6 +1690,8 @@ impl CompositorHandler for IsleApp {
             ws.frame_pending = false;
             if ws.needs_redraw {
                 self.draw_workspace(qh);
+            } else if self.state.side_pills_animating() {
+                self.advance(qh);
             }
             return;
         }
@@ -1518,10 +1707,14 @@ impl CompositorHandler for IsleApp {
     fn surface_enter(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        output: &wl_output::WlOutput,
     ) {
+        if self.island.is(surface) {
+            self.island_output = Some(output.clone());
+            self.recompute_coverage(qh);
+        }
     }
 
     fn surface_leave(
@@ -1733,12 +1926,16 @@ impl IsleApp {
                     status.wl_surface().commit();
                 }
                 self.state.status_hovered = true;
+                self.state.status_dodge.set_hovered(true, Instant::now());
+                self.ensure_timer_within(Instant::now(), qh);
                 if hit != self.status_hover {
                     self.status_hover = hit;
                     self.state.status_pointer = Some((x, y));
                 }
             }
             PointerEventKind::Leave { .. } => {
+                self.state.status_dodge.set_hovered(false, Instant::now());
+                self.ensure_timer_within(Instant::now(), qh);
                 self.state.status_hovered = false;
                 self.state.status_pointer = None;
                 self.status_hover = None;
@@ -2263,6 +2460,7 @@ impl Dispatch<OrgKdePlasmaWindow, u32> for IsleApp {
                     tracked.active = (flags & PLASMA_STATE_ACTIVE) != 0;
                     tracked.minimized = (flags & PLASMA_STATE_MINIMIZED) != 0;
                     tracked.fullscreen = (flags & PLASMA_STATE_FULLSCREEN) != 0;
+                    tracked.on_all_desktops = (flags & PLASMA_STATE_ON_ALL_DESKTOPS) != 0;
                     let demands = (flags & PLASMA_STATE_DEMANDS_ATTENTION) != 0;
                     let now = Instant::now();
                     if demands
@@ -2278,6 +2476,7 @@ impl Dispatch<OrgKdePlasmaWindow, u32> for IsleApp {
                     tracked.demands_attention = demands;
                 }
                 state.recompute_fullscreen(qh);
+                state.recompute_coverage(qh);
                 if let Some((app_id, title)) = attention {
                     state.on_window_attention(app_id, title, qh);
                 }
@@ -2297,6 +2496,42 @@ impl Dispatch<OrgKdePlasmaWindow, u32> for IsleApp {
                     win.destroy();
                 }
                 state.recompute_fullscreen(qh);
+                state.recompute_coverage(qh);
+            }
+            org_kde_plasma_window::Event::Geometry {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
+                    tracked.geometry = Some((x, y, width as i32, height as i32));
+                }
+                state.recompute_coverage(qh);
+            }
+            org_kde_plasma_window::Event::VirtualDesktopEntered { id } => {
+                if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
+                    tracked.desktops.push(id);
+                }
+                state.recompute_coverage(qh);
+            }
+            org_kde_plasma_window::Event::VirtualDesktopLeft { is: id } => {
+                if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
+                    tracked.desktops.retain(|d| *d != id);
+                }
+                state.recompute_coverage(qh);
+            }
+            org_kde_plasma_window::Event::ActivityEntered { id } => {
+                if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
+                    tracked.activities.push(id);
+                }
+                state.recompute_coverage(qh);
+            }
+            org_kde_plasma_window::Event::ActivityLeft { id } => {
+                if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
+                    tracked.activities.retain(|a| *a != id);
+                }
+                state.recompute_coverage(qh);
             }
             _ => {}
         }
@@ -2435,4 +2670,24 @@ fn usb_menu(drives: &[isle_core::UsbDrive]) -> Option<TrayMenu> {
         "Unidades USB".to_string(),
         root,
     ))
+}
+
+/// Input region for a side pill: while a window covers it (surface flush with the edge),
+/// the pill plus the strip above it, so the pointer reaches it by hitting the screen edge.
+fn dodge_input_rect(p: &PillRect, lift: i32) -> RectI32 {
+    if lift > 0 {
+        RectI32 {
+            x: (p.x - 8.0).floor() as i32,
+            y: 0,
+            width: (p.width + 16.0).ceil() as i32,
+            height: (p.y + p.height + 6.0).ceil() as i32,
+        }
+    } else {
+        RectI32 {
+            x: p.x.floor() as i32,
+            y: p.y.floor() as i32,
+            width: p.width.ceil() as i32,
+            height: p.height.ceil() as i32,
+        }
+    }
 }

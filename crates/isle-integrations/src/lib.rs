@@ -8,6 +8,7 @@ pub mod events;
 pub mod network;
 pub mod power;
 pub mod recorder;
+pub mod sn_watcher;
 pub mod tray;
 
 pub use agy_usage::{AgyUsageController, spawn_agy_usage_monitor};

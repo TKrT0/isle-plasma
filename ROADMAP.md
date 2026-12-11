@@ -54,7 +54,8 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 ## Próximas fases (ver detalle completo en [`PLAN_V2.md`](./PLAN_V2.md))
 
 - **Fase 8 — Sustituir el panel de Plasma ✅** (detalle en [`PLAN_FASE8.md`](./PLAN_FASE8.md)): píldora de estado (red, volumen, batería, No molestar), pestaña Control, bandeja del sistema con menús, píldora de escritorios/actividades, USB, distribución de teclado, batería del móvil (KDE Connect), punto de cámara. El panel de Plasma ya está retirado.
-  - Pendiente opcional: `StatusNotifierWatcher` propio si `kded6` no está.
 
-- **Pulido de animaciones (en curso):** cambio de pestaña con resaltado que se desliza y página que entra con fundido; el contenido de la isla espera a que alcance su ancho; `filmstrip` (test ignorado) vuelca fotogramas de las transiciones para revisarlas.
+- **Pulido de animaciones ✅:** cambio de pestaña con resaltado que se desliza y página que entra con fundido; el contenido espera a que la isla alcance su ancho; al cerrar, el contenido se desvanece antes de encoger; el menú de la bandeja entra con fundido; `filmstrip` (test ignorado) vuelca fotogramas de las transiciones.
+- **Esquivar ventanas ✅** (`general.dodge_windows`): una píldora tapada por una ventana del escritorio y actividad actuales se reduce a una línea pegada al borde; con el cursor encima 150 ms asoma, y vuelve a reducirse 400 ms después de salir. Avisos, isla abierta, grabación y menús la mantienen fuera.
+- **`StatusNotifierWatcher` propio ✅:** si `kded6` no lo ofrece, isle lo sirve para que las apps puedan registrar iconos de bandeja.
 - **Fase 9 — Función de `zickrian/isle` (por definir con el usuario).**

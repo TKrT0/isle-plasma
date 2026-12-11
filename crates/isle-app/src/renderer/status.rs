@@ -158,13 +158,37 @@ impl Renderer {
             dst_argb8888.fill(0);
             return (frame, None);
         };
-        frame.pill = status_pill_rect(view);
+        frame.pill =
+            status_pill_rect(view).map(|full| tuck_rect(full, view.tuck, view.lift, true).0);
+        let tucked = view.tuck as f32 / 1000.0 >= TUCK_CONTENT_MAX;
         let mut dirty = None;
         if let Some(pill) = frame.pill {
             if let Some(menu) = &view.tray_menu {
-                self.draw_tray_menu(&mut pixmap, view, menu, theme, pill, scale, &mut frame);
+                let p = (view.menu_in as f32 / 1000.0).clamp(0.0, 1.0);
+                if p >= 0.999 {
+                    self.draw_tray_menu(&mut pixmap, view, menu, theme, pill, scale, &mut frame);
+                } else if let Some(mut layer) = Pixmap::new(pixmap.width(), pixmap.height()) {
+                    // Entrance: fades in while dropping the last 6 px into place.
+                    self.draw_tray_menu(&mut layer, view, menu, theme, pill, scale, &mut frame);
+                    let dy = (-(1.0 - p) * 6.0 * scale).round() as i32;
+                    pixmap.draw_pixmap(
+                        0,
+                        dy,
+                        layer.as_ref(),
+                        &tiny_skia::PixmapPaint {
+                            opacity: p,
+                            ..Default::default()
+                        },
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                }
             }
-            self.draw_status(&mut pixmap, view, theme, pill, scale, &mut frame);
+            if tucked {
+                self.draw_tucked_capsule(&mut pixmap, theme, pill, view.hovered, scale);
+            } else {
+                self.draw_status(&mut pixmap, view, theme, pill, scale, &mut frame);
+            }
             dirty = pill_dirty_rect(pill, scale, buf_w, buf_h);
             if let Some(menu) = frame.menu
                 && let Some(m) = pill_dirty_rect(menu, scale, buf_w, buf_h)
@@ -392,6 +416,24 @@ impl Renderer {
         });
     }
 
+    /// Just the glass capsule: the status pill while tucked into a line.
+    fn draw_tucked_capsule(
+        &mut self,
+        pixmap: &mut Pixmap,
+        theme: &ResolvedTheme,
+        pill: PillRect,
+        hovered: bool,
+        scale: f32,
+    ) {
+        ensure_capsule(&mut self.status_capsule, theme, pill, 1.0, hovered, scale);
+        if let Some(cap) = &self.status_capsule {
+            let dst_x = (pill.x * scale).round() as i32 - cap.pad_px;
+            let dst_y = (pill.y * scale).round() as i32 - cap.pad_px;
+            copy_pixmap_opaque(pixmap, &cap.pixmap, dst_x, dst_y);
+        }
+        draw_sliver_tint(pixmap, pill, 1.0, scale);
+    }
+
     fn draw_status(
         &mut self,
         pixmap: &mut Pixmap,
@@ -613,6 +655,9 @@ mod tests {
             dnd: false,
             hovered: false,
             hidden: false,
+            tuck: 0,
+            lift: 0,
+            menu_in: 1000,
         }
     }
 
@@ -639,6 +684,9 @@ mod tests {
             dnd: false,
             hovered: false,
             hidden: false,
+            tuck: 0,
+            lift: 0,
+            menu_in: 1000,
         };
         assert!(status_pill_rect(&empty).is_none());
     }

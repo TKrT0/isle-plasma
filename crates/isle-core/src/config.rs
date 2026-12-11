@@ -103,6 +103,9 @@ pub struct GeneralConfig {
     pub expand_on_hover: bool,
     pub hover_expand_ms: u64,
     pub hide_on_fullscreen: bool,
+    /// Pills that a window covers tuck into a line at the top edge; resting the pointer on
+    /// the line brings them back.
+    pub dodge_windows: bool,
     /// None inherits Punchi's reducedMotion setting.
     pub reduced_motion: Option<bool>,
 }
@@ -118,6 +121,7 @@ impl Default for GeneralConfig {
             expand_on_hover: false,
             hover_expand_ms: 420,
             hide_on_fullscreen: true,
+            dodge_windows: true,
             reduced_motion: None,
         }
     }
@@ -319,6 +323,7 @@ idle_mode = "pill"         # "pill" | "autohide"
 expand_on_hover = false
 hover_expand_ms = 420
 hide_on_fullscreen = true
+dodge_windows = true           # Las píldoras tapadas por una ventana se reducen a una línea; el cursor encima las trae de vuelta
 # reduced_motion = false   # Comentado: hereda de Punchi Dock
 
 [position]

@@ -29,10 +29,11 @@ mod workspace;
 
 pub use status::{
     STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame,
-    StatusHitKind,
+    StatusHitKind, status_pill_rect,
 };
 pub use workspace::{
     WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH, WorkspaceFrame, WorkspaceHitKind,
+    workspace_pill_rect,
 };
 
 use format::*;
@@ -268,7 +269,20 @@ impl Renderer {
             copy_pixmap_opaque(pixmap, &cap.pixmap, dst_x, dst_y);
         }
 
+        draw_sliver_tint(pixmap, pill, vis, scale);
         if vis < 0.25 {
+            return;
+        }
+
+        if state.mode != IslandMode::Expanded && state.close_fade > 0.0 {
+            // Closing: the open content fades out before the pill shrinks. Its buttons are
+            // gone already, so it draws into throwaway hit lists.
+            let mut gone = UiHits {
+                targets: Vec::new(),
+                cards: Vec::new(),
+            };
+            let a = smoothstep(state.close_fade) * vis;
+            self.draw_expanded(pixmap, state, &mut gone, pill, a, scale);
             return;
         }
 
@@ -285,11 +299,16 @@ impl Renderer {
                 self.draw_peek_alert(pixmap, state, pill, content_alpha, scale);
             }
             IslandMode::Compact if pill.width > 155.0 && pill.height < 64.0 => {
-                let content_alpha = smoothstep((64.0 - pill.height) / 22.0) * vis;
+                let content_alpha = smoothstep((64.0 - pill.height) / 22.0)
+                    * smoothstep((pill.height - 18.0) / 10.0)
+                    * vis;
                 self.draw_compact(pixmap, state, hits, pill, content_alpha, scale);
             }
             _ if pill.height < 68.0 => {
-                let content_alpha = smoothstep((68.0 - pill.height) / 26.0) * vis;
+                // The lower bound fades it out as the pill tucks into a line.
+                let content_alpha = smoothstep((68.0 - pill.height) / 26.0)
+                    * smoothstep((pill.height - 18.0) / 10.0)
+                    * vis;
                 self.draw_idle(pixmap, state, pill, content_alpha, scale);
             }
             _ => {}
@@ -511,6 +530,62 @@ fn ensure_capsule(
                 pad_px,
             });
         }
+    }
+}
+
+/// Window dodging: the pill `full` morphed toward the line it tucks into (anchored on the
+/// side it hangs from), plus the progress 0 (shown) … 1 (line). Above `TUCK_CONTENT_MAX`
+/// only the capsule is drawn.
+pub(crate) fn tuck_rect(
+    full: PillRect,
+    tuck_permille: i32,
+    lift: i32,
+    align_right: bool,
+) -> (PillRect, f32) {
+    use isle_core::dodge::{SLIVER_H, SLIVER_W};
+    let t = (tuck_permille as f32 / 1000.0).clamp(-0.1, 1.0);
+    if t.abs() < 0.001 && lift == 0 {
+        return (full, 0.0);
+    }
+    let width = full.width + (full.width.min(SLIVER_W) - full.width) * t;
+    let height = full.height + (SLIVER_H - full.height) * t;
+    let x = if align_right {
+        full.x + full.width - width
+    } else {
+        full.x
+    };
+    (
+        PillRect {
+            x,
+            y: full.y + lift as f32,
+            width,
+            height,
+            radius: height * 0.5,
+        },
+        t,
+    )
+}
+
+pub(crate) const TUCK_CONTENT_MAX: f32 = 0.15;
+
+/// A tucked pill is a dark line; tint it light as it thins so it shows over dark windows too.
+fn draw_sliver_tint(pixmap: &mut Pixmap, pill: PillRect, vis: f32, scale: f32) {
+    let k = ((14.0 - pill.height) / 9.0).clamp(0.0, 1.0);
+    if k <= 0.0 {
+        return;
+    }
+    if let Some(p) = rounded_rect_path(
+        pill.x * scale,
+        pill.y * scale,
+        pill.width * scale,
+        pill.height * scale,
+        pill.radius * scale,
+    ) {
+        fill_path(
+            pixmap,
+            &p,
+            Rgba::rgb(255, 255, 255).with_alpha(0.34 * k * vis),
+        );
     }
 }
 
