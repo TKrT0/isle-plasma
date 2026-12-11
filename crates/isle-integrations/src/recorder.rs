@@ -97,12 +97,14 @@ fn announce_end(sink: &EventSink, lp: &LocalProcess) {
             .to_string();
         sink(SystemEvent::InfoToast {
             title: "Grabación guardada".to_string(),
+            failed: false,
             subtitle: file,
         });
     } else {
         let _ = std::fs::remove_file(&lp.output_path);
         sink(SystemEvent::InfoToast {
             title: "Grabación cancelada".to_string(),
+            failed: true,
             subtitle: "No se grabó nada".to_string(),
         });
     }
@@ -407,6 +409,7 @@ pub(crate) async fn run_recorder_loop(
                                                         .unwrap_or("Video guardado");
                                                     sink(SystemEvent::InfoToast {
                                                         title: "Grabación OBS guardada".to_string(),
+                                                        failed: false,
                                                         subtitle: path_hint.to_string(),
                                                     });
                                                 }
@@ -432,6 +435,7 @@ pub(crate) async fn run_recorder_loop(
                                         "ReplayBufferSaved" => {
                                             sink(SystemEvent::InfoToast {
                                                 title: "Replay guardado".to_string(),
+                                                failed: false,
                                                 subtitle: "OBS Replay Buffer".to_string(),
                                             });
                                         }
@@ -667,6 +671,7 @@ async fn handle_local_action(
                         warn!("failed to launch gpu-screen-recorder: {err}");
                         sink(SystemEvent::InfoToast {
                             title: "Error al grabar".to_string(),
+                            failed: true,
                             subtitle: "No se pudo abrir gpu-screen-recorder".to_string(),
                         });
                     }
@@ -701,6 +706,7 @@ async fn handle_local_action(
             } else {
                 sink(SystemEvent::InfoToast {
                     title: "Sin grabador disponible".to_string(),
+                    failed: true,
                     subtitle: "Abre OBS o instala gpu-screen-recorder".to_string(),
                 });
             }
@@ -716,6 +722,7 @@ async fn handle_local_action(
                     .status();
                 sink(SystemEvent::InfoToast {
                     title: "Replay guardado".to_string(),
+                    failed: false,
                     subtitle: "gpu-screen-recorder".to_string(),
                 });
             }

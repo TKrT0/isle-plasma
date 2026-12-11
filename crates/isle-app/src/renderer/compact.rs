@@ -734,24 +734,24 @@ impl Renderer {
                     scale,
                 );
             }
-            TransientEvent::Info { title, subtitle } => {
-                draw_top_lit_badge(
-                    pixmap,
-                    badge_cx,
-                    cy,
-                    16.0,
-                    theme.signal_green,
-                    true,
-                    alpha,
-                    scale,
-                );
+            TransientEvent::Info {
+                title,
+                failed,
+                subtitle,
+            } => {
+                let (tint, icon) = if *failed {
+                    (theme.reminders_orange, CachedIconId::Close)
+                } else {
+                    (theme.signal_green, CachedIconId::Check)
+                };
+                draw_top_lit_badge(pixmap, badge_cx, cy, 16.0, tint, true, alpha, scale);
                 self.draw_cached_icon(
                     pixmap,
-                    CachedIconId::Check,
+                    icon,
                     badge_cx * scale,
                     cy * scale,
                     13.5 * scale,
-                    theme.signal_green.with_alpha(alpha),
+                    tint.with_alpha(alpha),
                 );
                 self.draw_text(
                     pixmap,

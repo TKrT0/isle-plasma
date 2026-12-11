@@ -200,23 +200,36 @@ fn expanded(tab: ExpandedTab) -> Pixmap {
         ExpandedTab::Usage => {
             st.apply(
                 IslandCommand::UpdateAgyUsage(AgyUsageState {
-                    pools: vec![UsagePool {
-                        id: "agy-gemini".into(),
-                        name: "Gemini".into(),
-                        plan: "Pro".into(),
-                        windows: vec![
-                            UsageWindow {
-                                label: "5h".into(),
-                                used_percent: 42.0,
-                                reset_time_rfc3339: Some("2026-03-14T12:00:00Z".into()),
-                            },
-                            UsageWindow {
-                                label: "Semana".into(),
-                                used_percent: 71.0,
-                                reset_time_rfc3339: Some("2026-03-18T00:00:00Z".into()),
-                            },
-                        ],
-                    }],
+                    pools: vec![
+                        UsagePool {
+                            id: "claude".into(),
+                            name: "Claude".into(),
+                            plan: "Pro".into(),
+                            windows: vec![
+                                UsageWindow {
+                                    label: "Sesión (5 h)".into(),
+                                    used_percent: 42.0,
+                                    reset_time_rfc3339: Some("2026-03-14T12:00:00Z".into()),
+                                },
+                                UsageWindow {
+                                    label: "Semanal".into(),
+                                    used_percent: 71.0,
+                                    reset_time_rfc3339: Some("2026-03-18T00:00:00Z".into()),
+                                },
+                                UsageWindow {
+                                    label: "Semanal · Opus".into(),
+                                    used_percent: 96.0,
+                                    reset_time_rfc3339: None,
+                                },
+                            ],
+                        },
+                        UsagePool {
+                            id: "agy-gemini".into(),
+                            name: "Gemini".into(),
+                            plan: "Antigravity".into(),
+                            windows: Vec::new(),
+                        },
+                    ],
                     updated_label: "09:30".into(),
                     updated_epoch_secs: 0,
                     loading: false,

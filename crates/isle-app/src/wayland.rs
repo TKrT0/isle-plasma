@@ -84,6 +84,8 @@ use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_w
 
 // KDE plasma-window-management state bitflags
 const PLASMA_STATE_ACTIVE: u32 = 1 << 0;
+/// Shortest gap between two window-coverage passes while a window is dragged (~3 frames).
+const COVERAGE_EVERY: Duration = Duration::from_millis(50);
 const PLASMA_STATE_MINIMIZED: u32 = 1 << 1;
 const PLASMA_STATE_FULLSCREEN: u32 = 1 << 3;
 const PLASMA_STATE_ON_ALL_DESKTOPS: u32 = 1 << 6;
@@ -132,6 +134,10 @@ pub struct IsleApp {
     /// The status pill lost keyboard focus while the island was open without it: collapse
     /// at this time unless the click went into the island.
     collapse_check_at: Option<Instant>,
+    /// Window coverage: when it was last worked out, and whether a geometry change since
+    /// waits for the next slot (dragging a window sends dozens of changes a second).
+    coverage_at: Option<Instant>,
+    coverage_pending: bool,
     /// Set while a status pill click opens the island (its keyboard focus stays there).
     opening_from_status: bool,
     tray: TrayController,
@@ -364,6 +370,8 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         status_release_pending: false,
         island_grab_pending: false,
         collapse_check_at: None,
+        coverage_at: None,
+        coverage_pending: false,
         opening_from_status: false,
         tray,
         usb_seen: false,
@@ -469,6 +477,9 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
                                     }
                                     continue;
                                 }
+                                if req.quiet_if_terminal && app.terminal_in_front() {
+                                    continue;
+                                }
                                 app.push_notification(
                                     req.app.unwrap_or_else(|| "Terminal".to_string()),
                                     req.title,
@@ -559,6 +570,11 @@ impl IsleApp {
         }
         if let Some(at) = self.collapse_check_at {
             delay = delay.min(at.saturating_duration_since(now));
+        }
+        if self.coverage_pending
+            && let Some(at) = self.coverage_at
+        {
+            delay = delay.min((at + COVERAGE_EVERY).saturating_duration_since(now));
         }
         if let Some(reload_at) = self.pending_config_reload_at {
             let rem = reload_at
@@ -823,10 +839,18 @@ impl IsleApp {
             SystemEvent::AgyUsageUpdated(usage) => {
                 self.apply_command(IslandCommand::UpdateAgyUsage(usage), qh);
             }
-            SystemEvent::InfoToast { title, subtitle } => {
+            SystemEvent::InfoToast {
+                title,
+                failed,
+                subtitle,
+            } => {
                 self.apply_command(
                     IslandCommand::TriggerTransient(
-                        TransientEvent::Info { title, subtitle },
+                        TransientEvent::Info {
+                            title,
+                            failed,
+                            subtitle,
+                        },
                         Duration::from_millis(2400),
                     ),
                     qh,
@@ -850,6 +874,13 @@ impl IsleApp {
     }
 
     fn on_maintenance_tick(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        if self.coverage_pending
+            && self
+                .coverage_at
+                .is_none_or(|at| now.duration_since(at) >= COVERAGE_EVERY)
+        {
+            self.recompute_coverage(qh);
+        }
         if let Some(reload_at) = self.pending_config_reload_at
             && now >= reload_at
         {
@@ -1366,6 +1397,34 @@ impl IsleApp {
 
     /// A window started demanding attention: show it like a notification, unless the
     /// user excluded the app or the same app has just sent a real notification.
+    /// A terminal (or an editor with one) is the active window: an agent's alert would tell
+    /// you what you are already looking at.
+    fn terminal_in_front(&self) -> bool {
+        const TERMINALS: [&str; 12] = [
+            "kitty",
+            "konsole",
+            "alacritty",
+            "foot",
+            "wezterm",
+            "ghostty",
+            "yakuake",
+            "terminator",
+            "tilix",
+            "xterm",
+            "code",
+            "cursor",
+        ];
+        self.tracked_windows.values().any(|(_, w)| {
+            w.active && {
+                let id = w.app_id.to_ascii_lowercase();
+                let tail = id.rsplit('.').next().unwrap_or(&id);
+                TERMINALS
+                    .iter()
+                    .any(|t| tail == *t || tail.starts_with(&format!("{t}-")))
+            }
+        })
+    }
+
     fn on_window_attention(&mut self, app_id: String, title: String, qh: &QueueHandle<Self>) {
         let cfg = &self.state.config.notifications;
         if !cfg.window_attention
@@ -1485,7 +1544,24 @@ impl IsleApp {
     }
 
     /// Window dodging: which pills a visible window on this desktop and activity overlaps.
+    /// For window moves and resizes: at most one coverage pass per `COVERAGE_EVERY`, the
+    /// last change always applied (trailing pass from the maintenance timer).
+    fn recompute_coverage_throttled(&mut self, qh: &QueueHandle<Self>) {
+        let now = Instant::now();
+        if self
+            .coverage_at
+            .is_some_and(|at| now.duration_since(at) < COVERAGE_EVERY)
+        {
+            self.coverage_pending = true;
+            self.ensure_timer_within(now, qh);
+            return;
+        }
+        self.recompute_coverage(qh);
+    }
+
     fn recompute_coverage(&mut self, qh: &QueueHandle<Self>) {
+        self.coverage_at = Some(Instant::now());
+        self.coverage_pending = false;
         let Some(info) = self
             .island_output
             .as_ref()
@@ -2720,7 +2796,7 @@ impl Dispatch<OrgKdePlasmaWindow, u32> for IsleApp {
                 if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
                     tracked.geometry = Some((x, y, width as i32, height as i32));
                 }
-                state.recompute_coverage(qh);
+                state.recompute_coverage_throttled(qh);
             }
             org_kde_plasma_window::Event::VirtualDesktopEntered { id } => {
                 if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {

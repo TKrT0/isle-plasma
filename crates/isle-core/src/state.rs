@@ -236,6 +236,8 @@ pub enum TransientEvent {
     },
     Info {
         title: String,
+        /// Something didn't happen (cancelled, an error): drawn with ✕ instead of ✓.
+        failed: bool,
         subtitle: String,
     },
 }
@@ -1535,6 +1537,20 @@ impl IslandState {
                 self.set_slider(slider, (current + step).clamp(0, 100) as u8);
                 true
             }
+            IslandCommand::Scroll(dy) if self.active_tab == ExpandedTab::Usage => {
+                let n = self.agy_usage.pools.len();
+                if self.mode != IslandMode::Expanded || n < 2 || dy == 0.0 {
+                    return false;
+                }
+                let next = if dy > 0.0 {
+                    (self.usage_pool_index + 1).min(n - 1)
+                } else {
+                    self.usage_pool_index.saturating_sub(1)
+                };
+                let changed = next != self.usage_pool_index;
+                self.usage_pool_index = next;
+                changed
+            }
             IslandCommand::Scroll(dy) => {
                 if self.mode != IslandMode::Expanded
                     || self.active_tab != ExpandedTab::Notifications
@@ -1790,6 +1806,7 @@ impl IslandState {
                 self.transient = Some((
                     TransientEvent::Info {
                         title: "Copiado".to_string(),
+                        failed: false,
                         subtitle: "Portapapeles actualizado".to_string(),
                     },
                     now + Duration::from_millis(1400),
@@ -1906,6 +1923,7 @@ impl IslandState {
                 self.transient = Some((
                     TransientEvent::Info {
                         title: title.to_string(),
+                        failed: false,
                         subtitle: "Pomodoro listo".to_string(),
                     },
                     now + Duration::from_secs(4),
@@ -1991,6 +2009,27 @@ mod tests {
         let cfg = Config::default();
         let theme = ResolvedTheme::resolve(&cfg);
         IslandState::new(cfg, theme)
+    }
+
+    #[test]
+    fn scrolling_the_usage_page_switches_cards() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        let pool = |id: &str| UsagePool {
+            id: id.into(),
+            name: id.into(),
+            plan: String::new(),
+            windows: Vec::new(),
+        };
+        st.agy_usage.pools = vec![pool("claude"), pool("agy-gemini")];
+        st.mode = IslandMode::Expanded;
+        st.active_tab = ExpandedTab::Usage;
+        assert!(st.apply(IslandCommand::Scroll(1.0), t0));
+        assert_eq!(st.usage_pool_index, 1);
+        // Stops at the last card instead of wrapping.
+        assert!(!st.apply(IslandCommand::Scroll(1.0), t0));
+        assert!(st.apply(IslandCommand::Scroll(-1.0), t0));
+        assert_eq!(st.usage_pool_index, 0);
     }
 
     #[test]

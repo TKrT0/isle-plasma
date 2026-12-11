@@ -33,7 +33,7 @@ El lenguaje visual (*frosted glass* con borde especular, dimensiones `600×216` 
   - Lanzador integrado para **`gpu-screen-recorder`** (y fallback `spectacle`) cuando OBS no está abierto.
   - Cápsula compacta *Recording* con pulso rojo, icono de micrófono (activo/silenciado), cronómetro `MM:SS` y botones directos de **Pausa** y **Stop**.
 - **Productividad e IA (carga condicional según `[modules]`):**
-  - **Usage (Antigravity / `agy`)**: consulta `agy --print /usage` bajo demanda (0 consumo de cuota, caché de 30 min) con barras de sesión 5h y semanal por pool (`Gemini`, `Claude & GPT`).
+  - **Uso de IA**: Claude (con la sesión de Claude Code), ChatGPT (con la de Codex) y Antigravity (`agy --print /usage`, sin gastar cuota). Una tarjeta por plan con sus límites (sesión de 5 h, semana, semana por modelo) y cuándo se reinician; la rueda o el riel de la derecha cambia de tarjeta. Claude y ChatGPT se consultan al abrir la página como mucho cada 5 min, Antigravity cada 30; el token nunca aparece en la línea de órdenes (va a `curl` por stdin). Un plan sin sesión iniciada no aparece.
   - **Shelf (Portapapeles)**: captura nativa Wayland (`ext-data-control-v1`) con tope global de `24 MiB` en RAM, I/O asíncrono con timeout de 2 s (cero hilos extra), filtro de gestores de contraseñas y Klipper en modo `seed_only` (una sola lectura inicial).
   - **Timer (Pomodoro)** con anillo circular y steppers `Work`/`Break`.
   - **Reminders** con entrada inline y persistencia SQLite en modo **WAL** (`~/.local/share/isle/state.db`).
@@ -47,6 +47,10 @@ El lenguaje visual (*frosted glass* con borde especular, dimensiones `600×216` 
   - **Bandeja del sistema** en la píldora de estado: iconos de las apps (Discord, Steam, actualizadores…) con su menú; clic derecho abre el menú, clic izquierdo activa la app.
   - **Pestaña Control:** Wi-Fi, Bluetooth, No molestar, luz nocturna, perfil de energía y micrófono (clic derecho abre su página de Ajustes), deslizadores de volumen y brillo, y batería. `isle open control` la abre o cierra: asígnalo a un atajo global en Ajustes del sistema → Atajos.
   - **`isle notify`** para scripts, compilaciones y hooks: `isle notify --app cargo "Compilación terminada" "28 pruebas en verde"` (socket `$XDG_RUNTIME_DIR/isle.sock`, modo 0600).
+  - **Avisos de agentes de IA:** `isle hooks install` añade los hooks de isle a Claude Code (`~/.claude/settings.json`: permiso pedido y turno terminado), Codex (`~/.codex/hooks.json`) y Antigravity (`~/.gemini/config/hooks.json`, `Stop`), solo para los que estén instalados; `isle hooks remove` quita solo las entradas de isle. Cada hook ejecuta `isle agent-hook <agente>`, que avisa en la isla y sale al instante (si isle no corre, no pasa nada). Con una terminal como ventana activa no avisa: ya estás mirando al agente. Solo avisa; el permiso se sigue dando en la terminal.
+- **Ventanas (`[general]`):**
+  - `window_mode = "dodge"` (por defecto): una píldora tapada por una ventana se reduce a una línea pegada al borde; con el cursor encima asoma.
+  - `window_mode = "panel"`: reserva una franja de `panel_height` px arriba (las ventanas maximizadas empiezan debajo); cuando una ventana la alcanza, las píldoras se funden en un panel difuminado de lado a lado, y sin ventana vuelven las píldoras.
 
 ---
 

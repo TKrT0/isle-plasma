@@ -16,7 +16,7 @@ use std::time::Duration;
 /// Largest request accepted from a client.
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyRequest {
     #[serde(default)]
     pub title: String,
@@ -27,6 +27,10 @@ pub struct NotifyRequest {
     /// Tab to open instead of notifying (`isle open`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
+    /// Agent alerts: say nothing while a terminal is the active window (you are already
+    /// looking at the agent).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_if_terminal: bool,
 }
 
 pub fn socket_path() -> Option<PathBuf> {
@@ -120,6 +124,7 @@ pub fn parse_notify_args(args: &[String]) -> Result<NotifyRequest, String> {
         body,
         app,
         open: None,
+        ..Default::default()
     })
 }
 
@@ -139,6 +144,7 @@ pub fn parse_open_args(args: &[String]) -> Result<NotifyRequest, String> {
         body: String::new(),
         app: None,
         open: Some(tab.clone()),
+        ..Default::default()
     })
 }
 
@@ -176,6 +182,7 @@ mod tests {
                 body: "listo".into(),
                 app: None,
                 open: None,
+                ..Default::default()
             }
         );
         assert_eq!(
@@ -185,6 +192,7 @@ mod tests {
                 body: "ok".into(),
                 app: Some("cargo".into()),
                 open: None,
+                ..Default::default()
             }
         );
         assert!(parse_notify_args(&args(&[])).is_err());

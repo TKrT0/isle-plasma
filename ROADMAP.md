@@ -59,9 +59,11 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 - **Esquivar ventanas ✅** (`general.dodge_windows`): una píldora tapada por una ventana del escritorio y actividad actuales se reduce a una línea pegada al borde; con el cursor encima 150 ms asoma, y vuelve a reducirse 400 ms después de salir. Avisos, isla abierta, grabación y menús la mantienen fuera.
 - **Modo panel ✅** (`general.window_mode = "panel"`, `panel_height`): franja reservada arriba (las ventanas maximizadas empiezan debajo); cuando una ventana la alcanza, el cristal de las píldoras se estira hasta fundirse en un panel difuminado de lado a lado y sus fondos se desvanecen; sin ventana vuelven las píldoras. Píldoras a 28 px en todos los modos.
 - **`StatusNotifierWatcher` propio ✅:** si `kded6` no lo ofrece, isle lo sirve para que las apps puedan registrar iconos de bandeja.
-- **Fase 9 — Función de `zickrian/isle` (por definir con el usuario).**
+- **Fase 9 — Lo que se trae de `zickrian/isle` ✅:**
+  - Avisos de Claude Code, Codex y Antigravity por hooks (`isle hooks install|remove`, `isle agent-hook`), callados con una terminal delante. Solo aviso: el permiso se sigue respondiendo en la terminal.
+  - Uso de IA con Claude y ChatGPT/Codex además de Antigravity, hasta 3 límites por tarjeta y cambio de tarjeta con la rueda.
+  - Descartado por rendimiento: asistente de voz (Whisper), bandeja de archivos GTK, compartir por QR. Fuera por decisión: música/letras (Punchi Dock), atajos globales, enlaces de reunión, to-do.
 
 ### Pendientes menores
-- Limitar el recálculo de cobertura de ventanas mientras se arrastra una ventana (hoy se recalcula en cada evento de geometría).
-- Icono propio para el aviso «Grabación cancelada» (hoy usa la misma ✓ que «Grabación guardada»).
-- README: documentar `window_mode` y `panel_height`.
+- Avisos de agentes con respuesta (Permitir/Denegar desde la isla), como el original: hoy solo avisa.
+- Uso de ChatGPT desde los logs de Codex cuando no hay red (el original lo hace; hoy se queda con el último dato).

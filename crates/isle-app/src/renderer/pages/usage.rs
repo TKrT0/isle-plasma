@@ -1,4 +1,4 @@
-//! Usage tab (Antigravity quota pools).
+//! Usage tab (Claude, ChatGPT/Codex and Antigravity limits; scroll or the rail switches card).
 
 use super::*;
 
@@ -30,23 +30,39 @@ impl Renderer {
 
         // Top row: Antigravity spark + Pool name + frosted plan badge | Updated HH:MM + refresh btn
         let hdr_cy = y + 18.0;
-        self.draw_cached_icon(
-            pixmap,
-            CachedIconId::AgyMark,
-            (x + 9.0) * scale,
-            hdr_cy * scale,
-            16.5 * scale,
-            agy_blue.with_alpha(alpha),
-        );
-
         let active_idx = state
             .usage_pool_index
             .min(usage.pools.len().saturating_sub(1));
         let active_pool = usage.pools.get(active_idx);
+        // Antigravity keeps its mark; Claude and ChatGPT get a dot in their colour.
+        match active_pool.map(|p| p.id.as_str()) {
+            Some(id @ ("claude" | "codex")) => {
+                let dot = if id == "claude" {
+                    Rgba::rgb(217, 119, 87)
+                } else {
+                    theme.text_primary
+                };
+                if let Some(dp) = rounded_rect_path(
+                    (x + 4.0) * scale,
+                    (hdr_cy - 5.0) * scale,
+                    10.0 * scale,
+                    10.0 * scale,
+                    5.0 * scale,
+                ) {
+                    fill_path(pixmap, &dp, dot.with_alpha(alpha));
+                }
+            }
+            _ => self.draw_cached_icon(
+                pixmap,
+                CachedIconId::AgyMark,
+                (x + 9.0) * scale,
+                hdr_cy * scale,
+                16.5 * scale,
+                agy_blue.with_alpha(alpha),
+            ),
+        }
 
-        let title_str = active_pool
-            .map(|p| p.name.as_str())
-            .unwrap_or("Antigravity");
+        let title_str = active_pool.map(|p| p.name.as_str()).unwrap_or("Uso de IA");
         self.draw_text(
             pixmap,
             title_str,
@@ -60,7 +76,8 @@ impl Renderer {
 
         // Frosted plan badge ("Antigravity" / pool switcher hint)
         let badge_x = x + 25.0 + (title_str.chars().count() as f32) * 8.6 + 10.0;
-        let badge_w = 82.0;
+        let plan = active_pool.map_or("IA", |p| p.plan.as_str());
+        let badge_w = plan.chars().count() as f32 * 6.6 + 17.0;
         let badge_h = 20.0;
         let badge_y = hdr_cy - badge_h * 0.5;
         if let Some(bp) = rounded_rect_path(
@@ -78,7 +95,7 @@ impl Renderer {
         }
         self.draw_text(
             pixmap,
-            "Antigravity",
+            plan,
             badge_x + 8.5,
             badge_y + 3.8,
             10.5,
@@ -127,8 +144,13 @@ impl Renderer {
             action: HitAction::RefreshAgyUsage,
         });
 
+        let header_note = active_pool
+            .and(usage.note.as_ref())
+            .filter(|_| !usage.loading);
         let status_lbl = if usage.loading {
             "Actualizando…".to_string()
+        } else if let Some(note) = header_note {
+            truncate(note, 40)
         } else if !usage.updated_label.is_empty() {
             format!("Actualizado {}", usage.updated_label)
         } else {
@@ -143,7 +165,11 @@ impl Renderer {
                 hdr_cy - 6.5,
                 11.0,
                 false,
-                theme.text_secondary.with_alpha(0.76 * alpha),
+                if header_note.is_some() {
+                    theme.reminders_orange.with_alpha(0.88 * alpha)
+                } else {
+                    theme.text_secondary.with_alpha(0.76 * alpha)
+                },
                 scale,
             );
         }
@@ -151,11 +177,11 @@ impl Renderer {
         // Body: either usage bars for the selected pool, or clean status/empty card
         let Some(pool) = active_pool else {
             let msg = if usage.loading {
-                "Consultando límites de Antigravity (agy)…"
+                "Consultando límites de Claude, Codex y Antigravity…"
             } else if let Some(note) = &usage.note {
                 note.as_str()
             } else {
-                "Pulsa actualizar para leer tu cuota de Antigravity"
+                "Pulsa actualizar para leer tu uso de IA"
             };
             self.draw_text(
                 pixmap,
@@ -194,9 +220,14 @@ impl Renderer {
             return;
         };
 
-        let mut row_y = y + 48.0;
-        let row_step = 50.0;
-        for window in pool.windows.iter().take(2) {
+        // Up to three limits (Claude can add a week per model): tighter rows for three.
+        let rows = pool.windows.len().min(3);
+        let (mut row_y, row_step) = if rows > 2 {
+            (y + 42.0, 35.0)
+        } else {
+            (y + 48.0, 50.0)
+        };
+        for window in pool.windows.iter().take(rows) {
             let pct_rounded = window.used_percent.round().clamp(0.0, 100.0) as u32;
             let ratio = (window.used_percent / 100.0).clamp(0.0, 1.0);
             let bar_color = if pct_rounded >= 95 {
@@ -264,20 +295,6 @@ impl Renderer {
             );
 
             row_y += row_step;
-        }
-
-        // Subtle error note at bottom if a background refresh failed while showing cached pools
-        if let Some(note) = &usage.note {
-            self.draw_text(
-                pixmap,
-                &truncate(note, 54),
-                x,
-                y + h - 14.0,
-                10.5,
-                false,
-                theme.reminders_orange.with_alpha(0.88 * alpha),
-                scale,
-            );
         }
 
         // Right vertical pool indicator rail (exact usage.webp dots/pill on far right!)

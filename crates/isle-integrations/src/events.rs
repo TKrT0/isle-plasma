@@ -66,6 +66,7 @@ pub enum SystemEvent {
     },
     InfoToast {
         title: String,
+        failed: bool,
         subtitle: String,
     },
     ClipboardUpdated(Vec<ClipboardEntry>),

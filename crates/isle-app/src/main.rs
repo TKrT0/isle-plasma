@@ -1,3 +1,4 @@
+mod agents;
 mod clipboard_wl;
 mod icons;
 mod ipc;
@@ -16,6 +17,20 @@ use tracing_subscriber::EnvFilter;
 fn main() {
     // `isle notify ...` is a one-shot client: send to the running isle and exit.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("agent-hook") => {
+            agents::run_hook(args.get(1).map_or("", String::as_str));
+            return;
+        }
+        Some("hooks") => {
+            if let Err(msg) = agents::run_hooks_command(&args[1..]) {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
     let request = match args.first().map(String::as_str) {
         Some("notify") => Some(ipc::parse_notify_args(&args[1..])),
         Some("open") => Some(ipc::parse_open_args(&args[1..])),
