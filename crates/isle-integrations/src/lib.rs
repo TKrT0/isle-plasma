@@ -17,6 +17,7 @@ pub use audio::{AudioController, spawn_audio_monitor};
 pub use clipboard::ClipboardController;
 pub use control::ControlController;
 pub use events::{EventSink, SystemEvent};
+pub use notify_server::NotifyController;
 pub use power::{AsyncPipeIo, RuntimeMonitorOptions, spawn_dbus_monitors, spawn_runtime_monitors};
 pub use recorder::{RecorderController, spawn_recorder_monitor};
 pub use tray::TrayController;

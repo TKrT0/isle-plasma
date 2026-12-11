@@ -10,7 +10,7 @@ use isle_core::{
     TransientEvent, load_local_ics_event_days,
 };
 use isle_integrations::{
-    AgyUsageController, AsyncPipeIo, AudioController, ClipboardController, ControlController, TrayController, EventSink,
+    AgyUsageController, AsyncPipeIo, AudioController, ClipboardController, ControlController, TrayController, EventSink, NotifyController,
     RecorderController, RuntimeMonitorOptions, SystemEvent, spawn_agy_usage_monitor,
     spawn_audio_monitor, spawn_runtime_monitors,
 };
@@ -141,6 +141,8 @@ pub struct IsleApp {
     /// Set while a status pill click opens the island (its keyboard focus stays there).
     opening_from_status: bool,
     tray: TrayController,
+    /// Invokes actions on notifications isle's own server handed out.
+    notify: NotifyController,
     /// The first drive list arrived (later additions raise a notification).
     usb_seen: bool,
     /// Workspace pill at the top-left corner, only while there is something to switch.
@@ -314,7 +316,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     } else {
         None
     };
-    let (clipboard, recorder, pipe_io, control, tray) = spawn_runtime_monitors(
+    let (clipboard, recorder, pipe_io, control, tray, notify) = spawn_runtime_monitors(
         RuntimeMonitorOptions {
             osd_enabled: config.modules.osd,
             notifications_enabled: config.modules.notifications,
@@ -374,6 +376,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         coverage_pending: false,
         opening_from_status: false,
         tray,
+        notify,
         usb_seen: false,
         workspace: None,
         workspace_drawn: None,
@@ -820,9 +823,13 @@ impl IsleApp {
                 summary,
                 body,
                 desktop_entry,
+                ..
             } => {
                 self.last_notification = Some((Instant::now(), app.clone(), desktop_entry.clone()));
                 self.push_notification(app, summary, body, desktop_entry, qh);
+            }
+            SystemEvent::NotificationGone(server_id) => {
+                self.apply_command(IslandCommand::NotificationGone(server_id), qh);
             }
             SystemEvent::ClipboardUpdated(items) => {
                 // If native ext-data-control-v1 is active, only seed initial text from Klipper when empty

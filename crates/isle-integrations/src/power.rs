@@ -145,8 +145,10 @@ pub fn spawn_runtime_monitors(
     AsyncPipeIo,
     crate::control::ControlController,
     crate::tray::TrayController,
+    crate::notify_server::NotifyController,
 ) {
     let (clipboard_ctrl, clipboard_rx) = ClipboardController::new();
+    let (notify_ctrl, notify_rx) = crate::notify_server::NotifyController::new();
     let (control_ctrl, control_rx) = crate::control::ControlController::new();
     let (tray_ctrl, tray_rx) = crate::tray::TrayController::new();
     let (recorder_ctrl, recorder_rx) = RecorderController::new_channel();
@@ -164,6 +166,7 @@ pub fn spawn_runtime_monitors(
                 AsyncPipeIo { handle: None },
                 control_ctrl,
                 tray_ctrl,
+                notify_ctrl,
             );
         }
     };
@@ -203,7 +206,7 @@ pub fn spawn_runtime_monitors(
                             watch_kde_dbus_monitor(
                                 sink_m,
                                 opts.osd_enabled,
-                                opts.notifications_enabled,
+                                opts.notifications_enabled.then_some(notify_rx),
                             )
                             .await;
                         }
@@ -227,6 +230,7 @@ pub fn spawn_runtime_monitors(
         pipe_io,
         control_ctrl,
         tray_ctrl,
+        notify_ctrl,
     )
 }
 
@@ -255,7 +259,11 @@ pub fn spawn_dbus_monitors(sink: EventSink) -> ClipboardController {
                 let sink_c = sink;
                 tokio::join!(
                     watch_screen_brightness(sink_b),
-                    watch_kde_dbus_monitor(sink_m, true, true),
+                    watch_kde_dbus_monitor(
+                        sink_m,
+                        true,
+                        Some(crate::notify_server::NotifyController::new().1),
+                    ),
                     watch_upower_battery(sink_p),
                     watch_klipper_clipboard(sink_c, clipboard_rx, false),
                 );
@@ -269,7 +277,12 @@ pub fn spawn_dbus_monitors(sink: EventSink) -> ClipboardController {
 /// Monitors incoming D-Bus method calls on a dedicated `BecomeMonitor` connection:
 /// 1. `org.kde.osdService` -> guarantees Volume & Brightness OSD feedback even at 100% / 0%.
 /// 2. `org.freedesktop.Notifications::Notify` -> non-invasive Monitor Mode alongside Plasma.
-async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifications: bool) {
+async fn watch_kde_dbus_monitor(
+    sink: EventSink,
+    watch_osd: bool,
+    notify_rx: Option<tokio::sync::mpsc::UnboundedReceiver<crate::notify_server::NotifyCmd>>,
+) {
+    let watch_notifications = notify_rx.is_some();
     let conn = match Connection::session().await {
         Ok(c) => c,
         Err(err) => {
@@ -304,8 +317,8 @@ async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifica
     }
 
     info!("D-Bus monitor active (org.kde.osdService + org.freedesktop.Notifications)");
-    if watch_notifications {
-        tokio::spawn(crate::notify_server::serve_if_missing());
+    if let Some(rx) = notify_rx {
+        tokio::spawn(crate::notify_server::serve_if_missing(sink.clone(), rx));
     }
 
     let mut stream = MessageStream::from(&conn);
@@ -429,7 +442,9 @@ async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifica
                     };
                     let clean_summary = clean_notification_text(&summary);
                     let clean_body = clean_notification_text(&body_raw);
-                    if !clean_summary.is_empty() || !clean_body.is_empty() {
+                    if crate::notify_server::monitor_should_report()
+                        && (!clean_summary.is_empty() || !clean_body.is_empty())
+                    {
                         debug!(%app, summary = %clean_summary, "notification intercepted (monitor mode)");
                         let desktop_entry = hints
                             .get("desktop-entry")
@@ -442,6 +457,10 @@ async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifica
                             summary: clean_summary,
                             body: clean_body,
                             desktop_entry,
+                            urls: crate::notify_server::parse_urls(&hints),
+                            actions: Vec::new(),
+                            server_id: None,
+                            replaces: false,
                         });
                     }
                 }

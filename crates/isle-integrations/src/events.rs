@@ -63,7 +63,17 @@ pub enum SystemEvent {
         body: String,
         /// `desktop-entry` hint (e.g. `org.kde.dolphin`), used for click-to-focus.
         desktop_entry: Option<String>,
+        /// Attached local files (`x-kde-urls`).
+        urls: Vec<String>,
+        /// App actions (key, label); only when isle is the notification server.
+        actions: Vec<(String, String)>,
+        /// Id isle's server returned; `None` when another server got the call.
+        server_id: Option<u32>,
+        /// Updates the notification with this `server_id` instead of adding one.
+        replaces: bool,
     },
+    /// The app behind this server id left (or closed it): its actions are dead.
+    NotificationGone(u32),
     InfoToast {
         title: String,
         failed: bool,
