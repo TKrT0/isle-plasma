@@ -508,7 +508,9 @@ fn ensure_capsule(
             width: pill.width - extra as f32 / scale,
             ..pill
         };
-        let cw = ((pill.width * scale).ceil() as u32)
+        // From the full width, not the narrowed one: `(w - extra/scale) * scale` can land a
+        // hair above an integer and ceil one column wider than the stretched result.
+        let cw = (((full_w * scale).ceil() as i32 - extra) as u32)
             .saturating_add((pad_px * 2) as u32)
             .max(1);
         let ch = ((pill.height * scale).ceil() as u32)

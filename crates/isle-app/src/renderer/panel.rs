@@ -128,13 +128,16 @@ pub fn panel_blur_shapes(shapes: &[PillRect]) -> Vec<PillRect> {
     let mut out: Vec<PillRect> = (0..n)
         .map(|i| {
             let p = shapes[i];
-            let l = if i > 0 && touches(i - 1) { 0.0 } else { 1.0 };
-            let r = if touches(i) { 0.0 } else { 1.0 };
+            // A flat bar has no staircase to hide: inset it and its 1 px rim shows the
+            // desktop unblurred, as if the panel stood off the screen's edges.
+            let inset = if p.radius > 0.0 { 1.0 } else { 0.0 };
+            let l = if i > 0 && touches(i - 1) { 0.0 } else { inset };
+            let r = if touches(i) { 0.0 } else { inset };
             PillRect {
                 x: p.x + l,
-                y: p.y + 1.0,
+                y: p.y + inset,
                 width: (p.width - l - r).max(0.0),
-                height: (p.height - 2.0).max(0.0),
+                height: (p.height - 2.0 * inset).max(0.0),
                 radius: (p.radius - 1.0).max(0.0),
             }
         })
@@ -284,5 +287,11 @@ mod tests {
         let almost = panel_shapes(&pills, 1366.0, 34.0, 0.998);
         let total: f32 = almost.iter().map(|s| s.width).sum();
         assert!((total - 1366.0).abs() < 4.0);
+    }
+
+    #[test]
+    fn finished_bar_blurs_edge_to_edge() {
+        let bar = panel_shapes(&[pill(10.0, 100.0)], 1366.0, 34.0, 1.0);
+        assert_eq!(panel_blur_shapes(&bar), bar);
     }
 }
