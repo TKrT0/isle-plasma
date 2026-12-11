@@ -733,3 +733,48 @@ fn bench_open_close() {
         times[n - 1]
     );
 }
+
+fn note_with_buttons(id: i64) -> NotificationRecord {
+    NotificationRecord {
+        id,
+        app: "Spectacle".into(),
+        summary: "Captura guardada".into(),
+        body: "Captura_20260314.png".into(),
+        time_label: "09:41".into(),
+        urls: vec![format!("file://{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"))],
+        actions: vec![("annotate".into(), "Anotar".into())],
+        server_id: Some(3),
+        ..Default::default()
+    }
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_transient_notification_hover() {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::PushNotification(note_with_buttons(1)), t0);
+    let _ = render(&mut st, t0, 1.0);
+    let pill = st.current_pill();
+    st.apply(
+        IslandCommand::PointerMove(pill.x + pill.width * 0.5, pill.y + pill.height * 0.5),
+        t0,
+    );
+    assert_snapshot("transient-notification-hover", &render(&mut st, t0, 1.0));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_expanded_notifications_hover() {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::ToggleExpand, t0);
+    st.apply(IslandCommand::SelectTab(ExpandedTab::Notifications), t0);
+    push_sample_notifications(&mut st, t0, 2);
+    st.apply(IslandCommand::PushNotification(note_with_buttons(9)), t0);
+    let _ = render(&mut st, t0, 1.0);
+    let pill = st.current_pill();
+    st.apply(
+        IslandCommand::PointerMove(pill.x + pill.width * 0.5, pill.y + 100.0),
+        t0,
+    );
+    assert_snapshot("expanded-notifications-hover", &render(&mut st, t0, 1.0));
+}

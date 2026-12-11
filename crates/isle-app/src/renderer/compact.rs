@@ -372,10 +372,12 @@ impl Renderer {
     }
 
     /// Exact zickrian/isle Peek Alerts (`pill-charging.webp`, `pill-notification.webp`, Volume/Brightness).
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer) fn draw_peek_alert(
         &mut self,
         pixmap: &mut Pixmap,
         state: &IslandState,
+        hits: &mut UiHits,
         pill: PillRect,
         alpha: f32,
         scale: f32,
@@ -384,8 +386,36 @@ impl Renderer {
             return;
         };
         let theme = &state.theme;
-        let cy = pill.y + pill.height * 0.5;
+        // Notification alerts grow downwards for their buttons: content stays in the top 52.
+        let content_h = match event {
+            TransientEvent::Notification { .. } => pill.height.min(52.0),
+            _ => pill.height,
+        };
+        let cy = pill.y + content_h * 0.5;
         let badge_cx = pill.x + 9.0 + 16.0; // PADDING (9) + badge radius (16)
+
+        if matches!(event, TransientEvent::Notification { .. }) {
+            let buttons = state.transient_buttons();
+            // Fade the row in as the pill opens past its 52 px content.
+            let row_alpha = alpha * ((pill.height - 60.0) / 24.0).clamp(0.0, 1.0);
+            if !buttons.is_empty() && row_alpha > 0.01 {
+                let widths = self.notif_button_widths(&buttons, scale);
+                let row_w = Self::notif_row_width(&widths);
+                let x = pill.x + (pill.width - row_w) * 0.5;
+                self.draw_notif_buttons(
+                    pixmap,
+                    state,
+                    hits,
+                    &buttons,
+                    &widths,
+                    x,
+                    pill.y + 52.0,
+                    26.0,
+                    row_alpha,
+                    scale,
+                );
+            }
+        }
 
         match event {
             TransientEvent::Battery {

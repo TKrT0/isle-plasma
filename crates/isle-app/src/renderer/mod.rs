@@ -319,7 +319,7 @@ impl Renderer {
             }
             IslandMode::Transient if pill.width > 180.0 && pill.height > 36.0 => {
                 let content_alpha = smoothstep((pill.height - 36.0) / 12.0) * vis;
-                self.draw_peek_alert(pixmap, state, pill, content_alpha, scale);
+                self.draw_peek_alert(pixmap, state, hits, pill, content_alpha, scale);
             }
             IslandMode::Compact if pill.width > 155.0 && pill.height < 64.0 => {
                 let content_alpha = smoothstep((64.0 - pill.height) / 22.0)

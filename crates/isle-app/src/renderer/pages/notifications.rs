@@ -1,9 +1,73 @@
 //! Notifications tab (recent notification cards).
 
 use super::*;
-use isle_core::NOTIFICATION_PAGE_ROWS;
+use isle_core::{NOTIFICATION_PAGE_ROWS, NotifButton, notification_buttons};
+
+/// Horizontal padding inside a notification button and gap between buttons.
+const NOTIF_BTN_PAD: f32 = 10.0;
+const NOTIF_BTN_GAP: f32 = 8.0;
+const NOTIF_BTN_FONT: f32 = 11.5;
 
 impl Renderer {
+    /// Widths of a row of notification buttons (label + padding each).
+    pub(in crate::renderer) fn notif_button_widths(
+        &mut self,
+        buttons: &[NotifButton],
+        scale: f32,
+    ) -> Vec<f32> {
+        buttons
+            .iter()
+            .map(|b| self.text_width(&b.label, NOTIF_BTN_FONT, true, scale) + 2.0 * NOTIF_BTN_PAD)
+            .collect()
+    }
+
+    /// Total width of the row `notif_button_widths` measured.
+    pub(in crate::renderer) fn notif_row_width(widths: &[f32]) -> f32 {
+        widths.iter().sum::<f32>() + NOTIF_BTN_GAP * widths.len().saturating_sub(1) as f32
+    }
+
+    /// Frosted notification buttons from `x`, registered as hit targets.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::renderer) fn draw_notif_buttons(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        buttons: &[NotifButton],
+        widths: &[f32],
+        mut x: f32,
+        y: f32,
+        h: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        for (button, &bw) in buttons.iter().zip(widths) {
+            let hovered = state
+                .pointer_pos
+                .is_some_and(|(px, py)| px >= x && px <= x + bw && py >= y && py <= y + h);
+            draw_frosted_button(pixmap, x, y, bw, h, hovered, theme, alpha, scale);
+            self.draw_text(
+                pixmap,
+                &button.label,
+                x + NOTIF_BTN_PAD,
+                y + (h - NOTIF_BTN_FONT) * 0.5 - 1.5,
+                NOTIF_BTN_FONT,
+                true,
+                theme.text_primary.with_alpha(alpha),
+                scale,
+            );
+            hits.targets.push(HitTarget {
+                x,
+                y,
+                width: bw,
+                height: h,
+                action: button.action,
+            });
+            x += bw + NOTIF_BTN_GAP;
+        }
+    }
+
     /// 1:1 replica of `notifications.webp`:
     /// Header: "Notifications" + frosted "Clear" pill on right.
     /// Stacked glass notification cards (`radius = 12px`, `rgba(255,255,255,0.08)`).
@@ -176,6 +240,13 @@ impl Renderer {
             let close_size = 22.0;
             let close_x = x + w - close_size - 8.0;
             let close_y = cy + 8.0;
+            // Hovered card: its buttons replace the body line (registered before the card).
+            let buttons = if hov {
+                notification_buttons(n, |p| std::path::Path::new(p).exists())
+            } else {
+                Vec::new()
+            };
+            let row = (!buttons.is_empty()).then(|| self.notif_button_widths(&buttons, scale));
             if hov {
                 hits.targets.push(HitTarget {
                     x: close_x,
@@ -185,6 +256,11 @@ impl Renderer {
                     action: HitAction::DismissNotification(n.id),
                 });
             }
+            let mut button_hits = UiHits {
+                targets: Vec::new(),
+                cards: Vec::new(),
+            };
+            let card_target = hits.targets.len();
             hits.targets.push(HitTarget {
                 x,
                 y: cy,
@@ -243,7 +319,23 @@ impl Renderer {
                 theme.text_primary.with_alpha(alpha),
                 scale,
             );
-            if !n.body.is_empty() {
+            if let Some(widths) = &row {
+                self.draw_notif_buttons(
+                    pixmap,
+                    state,
+                    &mut button_hits,
+                    &buttons,
+                    widths,
+                    x + 42.0,
+                    cy + 27.0,
+                    20.0,
+                    alpha,
+                    scale,
+                );
+                // Buttons win over the card's own click.
+                hits.targets
+                    .splice(card_target..card_target, button_hits.targets.drain(..));
+            } else if !n.body.is_empty() {
                 self.draw_text(
                     pixmap,
                     &truncate(&n.body, 58),
