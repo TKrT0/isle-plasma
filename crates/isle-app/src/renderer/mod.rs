@@ -274,7 +274,10 @@ impl Renderer {
 
         match state.mode {
             IslandMode::Expanded if pill.height > 125.0 => {
-                let content_alpha = smoothstep((pill.height - 125.0) / 72.0) * vis;
+                // Wait for the width too: laid out narrow, the header items overlap.
+                let content_alpha = smoothstep((pill.height - 125.0) / 72.0)
+                    * smoothstep((pill.width - 500.0) / 80.0)
+                    * vis;
                 self.draw_expanded(pixmap, state, hits, pill, content_alpha, scale);
             }
             IslandMode::Transient if pill.width > 180.0 && pill.height > 36.0 => {

@@ -587,3 +587,50 @@ fn snapshot_expanded_header_busy() {
     st.apply(IslandCommand::SelectTab(ExpandedTab::Control), t0);
     assert_snapshot("expanded-header-busy", &render(&mut st, t0, 1.0));
 }
+
+/// Writes frame-by-frame PNGs of the main transitions to `$ISLE_FILMSTRIP_DIR`, for tuning
+/// motion by eye: `ISLE_FILMSTRIP_DIR=/tmp/f cargo test -p isle-app filmstrip -- --ignored`.
+#[test]
+#[ignore = "writes frames for manual review"]
+fn filmstrip() {
+    let Some(dir) = std::env::var_os("ISLE_FILMSTRIP_DIR").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
+    let mut frame = |st: &mut IslandState, now: &mut Instant, name: &str, n: usize| {
+        for i in 0..n {
+            for _ in 0..2 {
+                *now += Duration::from_millis(16);
+                st.tick(0.0166, *now);
+            }
+            let (bw, bh) = (CANVAS_WIDTH, CANVAS_HEIGHT);
+            let mut buf = vec![0u8; (bw * bh * 4) as usize];
+            renderer.render(st, &mut buf, bw, bh, 1.0);
+            for px in buf.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            let pm = Pixmap::from_vec(buf, IntSize::from_wh(bw, bh).unwrap()).unwrap();
+            pm.save_png(dir.join(format!("{name}-{i:02}.png"))).unwrap();
+        }
+    };
+    let (mut st, mut now) = frozen_state();
+    frame(&mut st, &mut now, "a-idle", 2);
+    st.apply(IslandCommand::ToggleExpand, now);
+    frame(&mut st, &mut now, "b-open", 18);
+    st.apply(IslandCommand::SelectTab(ExpandedTab::Calendar), now);
+    frame(&mut st, &mut now, "c-tab", 10);
+    st.apply(IslandCommand::Escape, now);
+    frame(&mut st, &mut now, "d-close", 16);
+    st.apply(
+        IslandCommand::TriggerTransient(
+            TransientEvent::Volume {
+                percent: 65,
+                muted: false,
+            },
+            Duration::from_secs(60),
+        ),
+        now,
+    );
+    frame(&mut st, &mut now, "e-osd", 14);
+}

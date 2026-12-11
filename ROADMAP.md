@@ -56,4 +56,5 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 - **Fase 8 — Sustituir el panel de Plasma ✅** (detalle en [`PLAN_FASE8.md`](./PLAN_FASE8.md)): píldora de estado (red, volumen, batería, No molestar), pestaña Control, bandeja del sistema con menús, píldora de escritorios/actividades, USB, distribución de teclado, batería del móvil (KDE Connect), punto de cámara. El panel de Plasma ya está retirado.
   - Pendiente opcional: `StatusNotifierWatcher` propio si `kded6` no está.
 
-- **Pulido final de animaciones:** Ajustes finos de curvas, velocidades de pulso y micro-transiciones.
+- **Pulido de animaciones (en curso):** cambio de pestaña con resaltado que se desliza y página que entra con fundido; el contenido de la isla espera a que alcance su ancho; `filmstrip` (test ignorado) vuelca fotogramas de las transiciones para revisarlas.
+- **Fase 9 — Función de `zickrian/isle` (por definir con el usuario).**

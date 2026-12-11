@@ -23,61 +23,88 @@ impl Renderer {
         // ── Top Header Row (zickrian/isle `.isle-header`: padding 0 16px 0 20px) ──
         let tab_h = 26.0;
         let tab_y = pill.y + 11.0;
+        // Tab geometry mid-switch: the new tab widens to `[icon Label]` while the old one shrinks
+        // back to an icon, and the highlight slides between them.
+        let p = state.tab_progress();
+        let full_w = |tab: ExpandedTab| 34.0 + (tab.label().chars().count() as f32) * 7.6 + 8.0;
+        let mut geo = [(0.0f32, 0.0f32, 0.0f32); ExpandedTab::ALL.len()];
         let mut tx = pill.x + pad_x;
+        for (i, tab) in ExpandedTab::ALL.into_iter().enumerate() {
+            let open = if tab == state.active_tab {
+                p
+            } else if tab == state.prev_tab {
+                1.0 - p
+            } else {
+                0.0
+            };
+            let tw = 32.0 + (full_w(tab) - 32.0) * open;
+            geo[i] = (tx, tw, open);
+            tx += tw + 3.0;
+        }
+        let idx = |tab: ExpandedTab| ExpandedTab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
+        let (ax, aw, _) = geo[idx(state.active_tab)];
+        let (bx, bw, _) = geo[idx(state.prev_tab)];
+        let (hx, hw) = (bx + (ax - bx) * p, bw + (aw - bw) * p);
+        if let Some(hp) = rounded_rect_path(
+            hx * scale,
+            tab_y * scale,
+            hw * scale,
+            tab_h * scale,
+            (tab_h * 0.5) * scale,
+        ) {
+            fill_path(
+                pixmap,
+                &hp,
+                theme
+                    .glass_tab_active
+                    .with_alpha((theme.glass_tab_active.a as f32 / 255.0) * alpha),
+            );
+        }
+        if theme.translucent {
+            draw_top_highlight_rim(
+                pixmap,
+                hx * scale,
+                tab_y * scale,
+                hw * scale,
+                tab_h * scale,
+                (tab_h * 0.5) * scale,
+                alpha,
+                scale,
+            );
+        }
 
-        for tab in ExpandedTab::ALL {
+        for (i, tab) in ExpandedTab::ALL.into_iter().enumerate() {
+            let (tx, tw, open) = geo[i];
             let active = state.active_tab == tab;
             let short_lbl = tab.label();
-            let tw = if active {
-                // Exact fit for icon + 6px gap + label + 10px side padding
-                34.0 + (short_lbl.chars().count() as f32) * 7.6 + 8.0
-            } else {
-                32.0
-            };
             let hovered = pointer.is_some_and(|(px, py)| {
                 px >= tx && px <= tx + tw && py >= tab_y && py <= tab_y + tab_h
             });
 
-            if active || hovered {
-                let bg = if active {
-                    theme
-                        .glass_tab_active
-                        .with_alpha((theme.glass_tab_active.a as f32 / 255.0) * alpha)
-                } else {
-                    Rgba::rgb(255, 255, 255).with_alpha(0.08 * alpha)
-                };
-                if let Some(p) = rounded_rect_path(
+            if hovered
+                && !active
+                && let Some(hp) = rounded_rect_path(
                     tx * scale,
                     tab_y * scale,
                     tw * scale,
                     tab_h * scale,
                     (tab_h * 0.5) * scale,
-                ) {
-                    fill_path(pixmap, &p, bg);
-                }
-                if active && theme.translucent {
-                    draw_top_highlight_rim(
-                        pixmap,
-                        tx * scale,
-                        tab_y * scale,
-                        tw * scale,
-                        tab_h * scale,
-                        (tab_h * 0.5) * scale,
-                        alpha,
-                        scale,
-                    );
-                }
+                )
+            {
+                fill_path(
+                    pixmap,
+                    &hp,
+                    Rgba::rgb(255, 255, 255).with_alpha(0.08 * alpha),
+                );
             }
 
-            let icon_alpha = if active {
-                1.0
-            } else if hovered {
-                0.82
+            let icon_alpha = if hovered {
+                0.82_f32.max(0.56 + 0.44 * open)
             } else {
-                0.56
+                0.56 + 0.44 * open
             };
             let icon_col = Rgba::rgb(255, 255, 255).with_alpha(icon_alpha * alpha);
-            let icon_cx = if active { tx + 16.0 } else { tx + tw * 0.5 };
+            let icon_cx = tx + 16.0;
             let icon_cy = tab_y + tab_h * 0.5;
 
             match tab {
@@ -162,7 +189,9 @@ impl Renderer {
                 }
             }
 
-            if active {
+            let label_alpha = smoothstep((open - 0.7) / 0.3);
+            if label_alpha > 0.0 {
+                // Only once nearly open, so a half-open tab's label doesn't spill over its neighbour.
                 self.draw_text(
                     pixmap,
                     short_lbl,
@@ -170,7 +199,7 @@ impl Renderer {
                     tab_y + 5.5,
                     12.2,
                     true,
-                    theme.text_primary.with_alpha(alpha),
+                    theme.text_primary.with_alpha(label_alpha * alpha),
                     scale,
                 );
             }
@@ -182,8 +211,6 @@ impl Renderer {
                 height: tab_h,
                 action: HitAction::SelectTab(tab),
             });
-
-            tx += tw + 3.0;
         }
 
         // ── Right side of header: [record button] [clock chip: (pomodoro ring) date · time] ──
@@ -351,7 +378,14 @@ impl Renderer {
         }
 
         // ── Page Area (y = pill.y + 46, height = 150, padding 20px sides & bottom) ──
-        let page_x = pill.x + pad_x;
+        // The new page slides 10 px in from the side of the tab it came from, fading in.
+        let dir = if idx(state.active_tab) >= idx(state.prev_tab) {
+            1.0
+        } else {
+            -1.0
+        };
+        let page_x = pill.x + pad_x + (1.0 - p) * 10.0 * dir;
+        let alpha = alpha * p;
         let page_y = pill.y + 46.0;
         let page_w = pill.width - pad_x * 2.0; // 560 px
         let page_h = pill.height - 46.0 - 20.0; // 150 px

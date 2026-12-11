@@ -434,6 +434,10 @@ pub struct IslandState {
     pub theme: ResolvedTheme,
     pub mode: IslandMode,
     pub active_tab: ExpandedTab,
+    /// Tab shown before the last switch and the switch's progress (0 → 100), so the tab
+    /// highlight can slide and the page cross in.
+    pub prev_tab: ExpandedTab,
+    pub tab_anim: Spring1D,
     pub hovered: bool,
     pub hover_since: Option<Instant>,
     pub pointer_pos: Option<(f32, f32)>,
@@ -530,6 +534,9 @@ impl IslandState {
             theme,
             mode: IslandMode::Idle,
             active_tab: ExpandedTab::Overview,
+            prev_tab: ExpandedTab::Overview,
+            // Critically damped, settles in ~0.2 s.
+            tab_anim: Spring1D::new(100.0, 400.0, 40.0),
             hovered: false,
             hover_since: None,
             pointer_pos: None,
@@ -793,6 +800,12 @@ impl IslandState {
             || !self.height_spring.is_settled()
             || !self.radius_spring.is_settled()
             || !self.opacity_spring.is_settled()
+            || !self.tab_anim.is_settled()
+    }
+
+    /// Progress of the last tab switch, 0.0 → 1.0.
+    pub fn tab_progress(&self) -> f32 {
+        (self.tab_anim.value / 100.0).clamp(0.0, 1.0)
     }
 
     fn hover_signature(&self, x: f32, y: f32) -> (Option<usize>, Option<usize>) {
@@ -1111,7 +1124,10 @@ impl IslandState {
             }
             IslandCommand::SelectTab(tab) => {
                 if self.active_tab != tab {
+                    self.prev_tab = self.active_tab;
                     self.active_tab = tab;
+                    self.tab_anim.snap(0.0);
+                    self.tab_anim.set_target(100.0, self.theme.reduced_motion);
                     self.task_input_focused = false;
                     if tab == ExpandedTab::Notifications {
                         self.unread_notifications = 0;
@@ -1742,8 +1758,9 @@ impl IslandState {
         let h_moving = self.height_spring.step(dt_secs, reduced);
         let r_moving = self.radius_spring.step(dt_secs, reduced);
         let o_moving = self.opacity_spring.step(dt_secs, reduced);
+        let t_moving = self.tab_anim.step(dt_secs, reduced);
 
-        dirty || w_moving || h_moving || r_moving || o_moving
+        dirty || w_moving || h_moving || r_moving || o_moving || t_moving
     }
 }
 
