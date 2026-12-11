@@ -681,7 +681,9 @@ impl Renderer {
                     scale,
                 );
             }
-            TransientEvent::Notification { app, summary, body } => {
+            TransientEvent::Notification {
+                app, summary, body, ..
+            } => {
                 // 1:1 replica of pill-notification.webp: 32px rounded icon badge + bold sender/summary + muted body
                 draw_top_lit_badge(
                     pixmap,

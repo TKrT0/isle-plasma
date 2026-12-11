@@ -6,9 +6,9 @@ pub mod control;
 pub mod devices;
 pub mod events;
 pub mod network;
+pub mod notify_server;
 pub mod power;
 pub mod recorder;
-pub mod notify_server;
 pub mod sn_watcher;
 pub mod tray;
 

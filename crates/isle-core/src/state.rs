@@ -178,6 +178,82 @@ pub struct NotificationRecord {
     pub server_id: Option<u32>,
 }
 
+/// What isle itself can do with a notification's attached file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileOp {
+    Copy,
+    Open,
+    Folder,
+}
+
+/// One button of a notification (on the alert or its history card).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotifButton {
+    pub label: String,
+    pub action: HitAction,
+}
+
+/// A notification button the user pressed, for the app to carry out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingNotifAction {
+    App { server_id: u32, key: String },
+    File { url: String, op: FileOp },
+}
+
+/// At most this many buttons on one notification.
+const MAX_NOTIF_BUTTONS: usize = 4;
+/// Time an alert stays up after the pointer leaves it, at least.
+const NOTIFICATION_HOVER_GRACE: Duration = Duration::from_millis(1500);
+
+/// The single attached local file, if any: file buttons need exactly one.
+fn single_file(record: &NotificationRecord) -> Option<&str> {
+    match record.urls.as_slice() {
+        [url] => url.strip_prefix("file://").map(|_| url.as_str()),
+        _ => None,
+    }
+}
+
+/// App actions (except `"default"`, which is the click on the body) and then the file
+/// buttons, capped at `MAX_NOTIF_BUTTONS` by dropping trailing app actions.
+/// `file_exists` gets the local path.
+pub fn notification_buttons(
+    record: &NotificationRecord,
+    file_exists: impl Fn(&str) -> bool,
+) -> Vec<NotifButton> {
+    let mut files = Vec::new();
+    if let Some(url) = single_file(record)
+        && file_exists(url.trim_start_matches("file://"))
+    {
+        for (label, op) in [
+            ("Copiar", FileOp::Copy),
+            ("Abrir", FileOp::Open),
+            ("Carpeta", FileOp::Folder),
+        ] {
+            files.push(NotifButton {
+                label: label.to_string(),
+                action: HitAction::NotificationFile(record.id, op),
+            });
+        }
+    }
+    let mut buttons: Vec<NotifButton> = if record.server_id.is_some() {
+        record
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, (key, _))| key != "default")
+            .map(|(i, (_, label))| NotifButton {
+                label: label.clone(),
+                action: HitAction::NotificationAction(record.id, i),
+            })
+            .take(MAX_NOTIF_BUTTONS.saturating_sub(files.len()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    buttons.extend(files);
+    buttons
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageWindow {
     pub label: String,
@@ -239,6 +315,8 @@ pub enum TransientEvent {
         app: String,
         summary: String,
         body: String,
+        /// History record the alert shows; `None` for folded summaries ("N nuevas").
+        record_id: Option<i64>,
     },
     Info {
         title: String,
@@ -377,6 +455,10 @@ pub enum IslandCommand {
         show_osd: bool,
     },
     PushNotification(NotificationRecord),
+    /// Same record id, new content (`replaces_id`): no new alert.
+    UpdateNotification(NotificationRecord),
+    /// The app behind this server id is gone: its action buttons no longer work.
+    NotificationGone(u32),
     SetNotifications(Vec<NotificationRecord>),
     /// Mouse wheel over the island (positive = down).
     Scroll(f32),
@@ -414,6 +496,9 @@ pub enum HitAction {
     ClearNotifications,
     DismissNotification(i64),
     FocusNotification(i64),
+    /// (record id, index into `record.actions`).
+    NotificationAction(i64, usize),
+    NotificationFile(i64, FileOp),
     ToggleDnd,
     FocusTaskInput,
     ToggleTask(i64),
@@ -529,6 +614,9 @@ pub struct IslandState {
     pub pending_notification_mutations: Vec<NotificationMutation>,
     /// Notification whose app window should be focused (resolved by the Wayland layer).
     pub pending_focus: Option<NotificationRecord>,
+    pub pending_notif_action: Option<(NotificationRecord, PendingNotifAction)>,
+    /// Time left on a notification alert while the pointer rests on it.
+    transient_paused: Option<Duration>,
     burst_count: u32,
     burst_until: Option<Instant>,
     queued_while_hidden: u32,
@@ -631,6 +719,8 @@ impl IslandState {
             notif_scroll: 0,
             pending_notification_mutations: Vec::new(),
             pending_focus: None,
+            pending_notif_action: None,
+            transient_paused: None,
             burst_count: 0,
             burst_until: None,
             queued_while_hidden: 0,
@@ -998,6 +1088,7 @@ impl IslandState {
         if self.config.general.expand_on_hover
             && self.hovered
             && self.mode != IslandMode::Expanded
+            && !self.notification_hovered()
             && let Some(since) = self.hover_since
         {
             let target = since + Duration::from_millis(self.config.general.hover_expand_ms);
@@ -1055,7 +1146,14 @@ impl IslandState {
             IslandMode::Expanded => (600.0, 216.0, self.theme.expanded_radius, 1.0),
             // Exact zickrian/isle Peek alerts: HEIGHT = 32 + 2*9 = 50, full pill radius = 25
             IslandMode::Transient => match self.transient.as_ref().map(|(e, _)| e) {
-                Some(TransientEvent::Notification { .. }) => (340.0, 52.0, 26.0, 1.0),
+                Some(TransientEvent::Notification { .. }) => {
+                    let h = if self.transient_buttons().is_empty() {
+                        52.0
+                    } else {
+                        88.0
+                    };
+                    (340.0, h, 26.0, 1.0)
+                }
                 Some(TransientEvent::Battery { .. }) => (286.0, 50.0, 25.0, 1.0),
                 Some(TransientEvent::MicMute { .. }) => (258.0, 50.0, 25.0, 1.0),
                 _ => (272.0, 50.0, 25.0, 1.0),
@@ -1100,7 +1198,73 @@ impl IslandState {
         }
     }
 
+    /// The pointer rests on a notification alert.
+    fn notification_hovered(&self) -> bool {
+        self.hovered
+            && self.mode == IslandMode::Transient
+            && matches!(
+                self.transient,
+                Some((TransientEvent::Notification { .. }, _))
+            )
+    }
+
+    /// Record behind the current alert, unless it is a folded summary.
+    fn transient_record(&self) -> Option<&NotificationRecord> {
+        let Some((
+            TransientEvent::Notification {
+                record_id: Some(id),
+                ..
+            },
+            _,
+        )) = &self.transient
+        else {
+            return None;
+        };
+        self.recent_notifications.iter().find(|n| n.id == *id)
+    }
+
+    /// Buttons of the alert under the pointer (none when not hovered or folded).
+    pub fn transient_buttons(&self) -> Vec<NotifButton> {
+        if !self.notification_hovered() {
+            return Vec::new();
+        }
+        self.transient_record()
+            .map(|r| notification_buttons(r, |p| std::path::Path::new(p).exists()))
+            .unwrap_or_default()
+    }
+
+    /// Freezes a notification alert's countdown while hovered and resumes it, with at
+    /// least `NOTIFICATION_HOVER_GRACE`, once the pointer leaves.
+    fn sync_notification_pause(&mut self) {
+        let now = self.last_now;
+        let hovered = self.notification_hovered();
+        let Some((_, expires_at)) = &mut self.transient else {
+            self.transient_paused = None;
+            return;
+        };
+        match (hovered, self.transient_paused) {
+            (true, None) => {
+                self.transient_paused = Some(expires_at.saturating_duration_since(now));
+                *expires_at = now + Duration::from_secs(24 * 3600);
+            }
+            (false, Some(left)) => {
+                *expires_at = now + left.max(NOTIFICATION_HOVER_GRACE);
+                self.transient_paused = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// The user acted on the alert or a card: close the alert and the island.
+    fn close_after_notification_action(&mut self) {
+        self.transient = None;
+        self.task_input_focused = false;
+        self.mode = IslandMode::Idle;
+        self.sync_mode_and_targets();
+    }
+
     fn sync_mode_and_targets(&mut self) {
+        self.sync_notification_pause();
         if self.mode != IslandMode::Expanded {
             if self.transient.is_some() {
                 self.mode = IslandMode::Transient;
@@ -1213,7 +1377,7 @@ impl IslandState {
                     return false;
                 } else if pill.contains(x, y) {
                     // Allow direct 1-click buttons on Compact pill (e.g. Recording Stop/Pause) without expanding!
-                    if self.mode == IslandMode::Compact
+                    if matches!(self.mode, IslandMode::Compact | IslandMode::Transient)
                         && let Some(action) = self
                             .hit_targets
                             .iter()
@@ -1221,6 +1385,12 @@ impl IslandState {
                             .map(|t| t.action)
                     {
                         return self.handle_hit_action(action, now);
+                    }
+                    // Click on a notification alert's body: its default action or its window.
+                    if self.mode == IslandMode::Transient
+                        && let Some(id) = self.transient_record().map(|r| r.id)
+                    {
+                        return self.handle_hit_action(HitAction::FocusNotification(id), now);
                     }
                     self.mode = IslandMode::Expanded;
                     self.unread_notifications = 0;
@@ -1466,10 +1636,11 @@ impl IslandState {
                 if !self.config.modules.notifications {
                     return false;
                 }
-                let (app, summary, body) = (
+                let (app, summary, body, record_id) = (
                     record.app.clone(),
                     record.summary.clone(),
                     record.body.clone(),
+                    record.id,
                 );
                 self.recent_notifications.retain(|n| n.id != record.id);
                 self.recent_notifications.insert(0, record);
@@ -1506,14 +1677,48 @@ impl IslandState {
                         } else {
                             format!("{app} · {summary}")
                         },
+                        record_id: None,
                     }
                 } else {
-                    TransientEvent::Notification { app, summary, body }
+                    TransientEvent::Notification {
+                        app,
+                        summary,
+                        body,
+                        record_id: Some(record_id),
+                    }
                 };
                 self.transient = Some((event, now + NOTIFICATION_PEEK));
+                // A new alert under a resting pointer pauses afresh.
+                self.transient_paused = None;
                 self.mode = IslandMode::Transient;
                 self.sync_mode_and_targets();
                 true
+            }
+            IslandCommand::UpdateNotification(record) => {
+                let Some(slot) = self
+                    .recent_notifications
+                    .iter_mut()
+                    .find(|n| n.id == record.id)
+                else {
+                    return false;
+                };
+                *slot = record;
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::NotificationGone(server_id) => {
+                let mut changed = false;
+                for n in &mut self.recent_notifications {
+                    if n.server_id == Some(server_id) {
+                        n.server_id = None;
+                        n.actions.clear();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.sync_mode_and_targets();
+                }
+                changed
             }
             IslandCommand::SetNotifications(list) => {
                 self.recent_notifications = list;
@@ -1686,6 +1891,7 @@ impl IslandState {
                                     },
                                     body: "Llegaron mientras estabas en pantalla completa"
                                         .to_string(),
+                                    record_id: None,
                                 },
                                 now + NOTIFICATION_PEEK,
                             ));
@@ -1747,12 +1953,58 @@ impl IslandState {
                 let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
                     return false;
                 };
-                self.pending_focus = Some(record.clone());
+                let default = record
+                    .server_id
+                    .filter(|_| record.actions.iter().any(|(k, _)| k == "default"));
+                if let Some(server_id) = default {
+                    self.pending_notif_action = Some((
+                        record.clone(),
+                        PendingNotifAction::App {
+                            server_id,
+                            key: "default".to_string(),
+                        },
+                    ));
+                } else {
+                    self.pending_focus = Some(record.clone());
+                }
                 // The user acted on it: do not let a stale alert reopen the pill.
-                self.transient = None;
-                self.task_input_focused = false;
-                self.mode = IslandMode::Idle;
-                self.sync_mode_and_targets();
+                self.close_after_notification_action();
+                true
+            }
+            HitAction::NotificationAction(id, index) => {
+                let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
+                    return false;
+                };
+                let (Some(server_id), Some((key, _))) =
+                    (record.server_id, record.actions.get(index))
+                else {
+                    return false;
+                };
+                self.pending_notif_action = Some((
+                    record.clone(),
+                    PendingNotifAction::App {
+                        server_id,
+                        key: key.clone(),
+                    },
+                ));
+                self.close_after_notification_action();
+                true
+            }
+            HitAction::NotificationFile(id, op) => {
+                let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
+                    return false;
+                };
+                let Some(url) = single_file(record) else {
+                    return false;
+                };
+                self.pending_notif_action = Some((
+                    record.clone(),
+                    PendingNotifAction::File {
+                        url: url.to_string(),
+                        op,
+                    },
+                ));
+                self.close_after_notification_action();
                 true
             }
             HitAction::ControlTile(tile) => {
@@ -2279,5 +2531,180 @@ mod tests {
             Some("org.app")
         );
         assert_eq!(st.mode, IslandMode::Idle);
+    }
+
+    fn existing_file_url() -> String {
+        format!("file://{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn pill_center(st: &IslandState) -> (f32, f32) {
+        let p = st.current_pill();
+        (p.x + p.width / 2.0, p.y + p.height / 2.0)
+    }
+
+    #[test]
+    fn buttons_order_and_cap() {
+        let mut r = note(1, "spectacle");
+        r.server_id = Some(7);
+        r.actions = vec![
+            ("default".into(), "Abrir".into()),
+            ("annotate".into(), "Anotar".into()),
+            ("a2".into(), "Dos".into()),
+            ("a3".into(), "Tres".into()),
+        ];
+        r.urls = vec!["file:///tmp/x.png".into()];
+        let labels: Vec<_> = notification_buttons(&r, |_| true)
+            .into_iter()
+            .map(|b| b.label)
+            .collect();
+        assert_eq!(labels, ["Anotar", "Copiar", "Abrir", "Carpeta"]);
+    }
+
+    #[test]
+    fn file_buttons_need_existing_single_file() {
+        let mut r = note(1, "x");
+        r.urls = vec!["file:///tmp/x.png".into()];
+        assert!(notification_buttons(&r, |_| false).is_empty());
+        r.urls.push("file:///tmp/y.png".into());
+        assert!(notification_buttons(&r, |_| true).is_empty());
+    }
+
+    #[test]
+    fn gone_drops_app_actions_keeps_files() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        let mut r = note(1, "spectacle");
+        r.server_id = Some(7);
+        r.actions = vec![("annotate".into(), "Anotar".into())];
+        r.urls = vec!["file:///tmp/x.png".into()];
+        st.apply(IslandCommand::PushNotification(r), t0);
+        st.apply(IslandCommand::NotificationGone(7), t0);
+        let rec = &st.recent_notifications[0];
+        assert!(rec.actions.is_empty() && rec.server_id.is_none());
+        assert_eq!(rec.urls.len(), 1);
+    }
+
+    #[test]
+    fn hover_pauses_notification_peek() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        st.apply(IslandCommand::PushNotification(note(1, "a")), t0);
+        let (cx, cy) = pill_center(&st);
+        st.apply(
+            IslandCommand::PointerMove(cx, cy),
+            t0 + Duration::from_secs(1),
+        );
+        st.tick(0.016, t0 + Duration::from_secs(30));
+        assert!(st.transient.is_some());
+        st.apply(IslandCommand::PointerLeave, t0 + Duration::from_secs(30));
+        st.tick(0.016, t0 + Duration::from_millis(33_400));
+        assert!(st.transient.is_some(), "remaining 3.5 s still pending");
+        st.tick(0.016, t0 + Duration::from_millis(33_600));
+        assert!(st.transient.is_none());
+    }
+
+    #[test]
+    fn leaving_late_gets_grace() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        st.apply(IslandCommand::PushNotification(note(1, "a")), t0);
+        let (cx, cy) = pill_center(&st);
+        st.apply(
+            IslandCommand::PointerMove(cx, cy),
+            t0 + Duration::from_millis(4400),
+        );
+        st.apply(IslandCommand::PointerLeave, t0 + Duration::from_secs(10));
+        st.tick(0.016, t0 + Duration::from_millis(11_400));
+        assert!(st.transient.is_some());
+        st.tick(0.016, t0 + Duration::from_millis(11_600));
+        assert!(st.transient.is_none());
+    }
+
+    #[test]
+    fn burst_transient_has_no_buttons() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        for i in 1..=3 {
+            let mut r = note(i, "chat");
+            r.urls = vec![existing_file_url()];
+            st.apply(IslandCommand::PushNotification(r), t0);
+        }
+        assert!(matches!(
+            st.transient,
+            Some((
+                TransientEvent::Notification {
+                    record_id: None,
+                    ..
+                },
+                _
+            ))
+        ));
+        let (cx, cy) = pill_center(&st);
+        st.apply(IslandCommand::PointerMove(cx, cy), t0);
+        assert!(st.transient_buttons().is_empty());
+        let (w, h, _, _) = st.target_metrics();
+        assert_eq!((w, h), (340.0, 52.0));
+    }
+
+    #[test]
+    fn hovered_alert_with_buttons_grows() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        let mut r = note(1, "spectacle");
+        r.urls = vec![existing_file_url()];
+        st.apply(IslandCommand::PushNotification(r), t0);
+        let (cx, cy) = pill_center(&st);
+        st.apply(IslandCommand::PointerMove(cx, cy), t0);
+        assert_eq!(st.transient_buttons().len(), 3);
+        let (w, h, _, _) = st.target_metrics();
+        assert_eq!((w, h), (340.0, 88.0));
+    }
+
+    #[test]
+    fn clicking_file_button_sets_pending() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        let url = existing_file_url();
+        let mut r = note(1, "spectacle");
+        r.urls = vec![url.clone()];
+        st.apply(IslandCommand::PushNotification(r), t0);
+        st.handle_hit_action(HitAction::NotificationFile(1, FileOp::Copy), t0);
+        match &st.pending_notif_action {
+            Some((rec, PendingNotifAction::File { url: u, op })) => {
+                assert_eq!((rec.id, u, *op), (1, &url, FileOp::Copy));
+            }
+            other => panic!("expected a file action, got {other:?}"),
+        }
+        assert!(st.transient.is_none());
+    }
+
+    #[test]
+    fn clicking_card_with_default_action_invokes_it() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        let mut r = note(1, "firefox");
+        r.server_id = Some(9);
+        r.actions = vec![("default".into(), "Abrir".into())];
+        st.apply(IslandCommand::PushNotification(r), t0);
+        st.handle_hit_action(HitAction::FocusNotification(1), t0);
+        assert!(matches!(
+            &st.pending_notif_action,
+            Some((_, PendingNotifAction::App { server_id: 9, key })) if key == "default"
+        ));
+        assert!(st.pending_focus.is_none());
+    }
+
+    #[test]
+    fn update_notification_replaces_without_alert() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        st.apply(IslandCommand::PushNotification(note(1, "dl")), t0);
+        st.transient = None;
+        let mut r = note(1, "dl");
+        r.summary = "50 %".into();
+        st.apply(IslandCommand::UpdateNotification(r), t0);
+        assert_eq!(st.recent_notifications.len(), 1);
+        assert_eq!(st.recent_notifications[0].summary, "50 %");
+        assert!(st.transient.is_none());
     }
 }
