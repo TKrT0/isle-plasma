@@ -304,6 +304,9 @@ async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifica
     }
 
     info!("D-Bus monitor active (org.kde.osdService + org.freedesktop.Notifications)");
+    if watch_notifications {
+        tokio::spawn(crate::notify_server::serve_if_missing());
+    }
 
     let mut stream = MessageStream::from(&conn);
     while let Some(msg_res) = stream.next().await {

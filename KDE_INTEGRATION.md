@@ -31,7 +31,7 @@ Resumen técnico actualizado de cómo **`isle-plasma`** se integra con **KDE Pla
 
 ## 3. Notificaciones (`org.freedesktop.Notifications`)
 
-- **Implementado (Modo Monitor):** `BecomeMonitor` sobre `org.freedesktop.Notifications::Notify`, conviviendo sin conflictos con Plasma.
+- **Implementado (Modo Monitor):** `BecomeMonitor` sobre `org.freedesktop.Notifications::Notify`, conviviendo sin conflictos con Plasma. Si no hay servidor de notificaciones (sin panel de Plasma), isle sirve uno mínimo (`notify_server.rs`) que cede el nombre si Plasma lo reclama.
 - **Planificado en Fase 7:**
   - Historial persistente en SQLite (`~/.local/share/isle/state.db`), botón DND propio y clic para enfocar ventana.
   - Captura de apps silenciosas vía `DEMANDS_ATTENTION` (KWin), `org.kde.StatusNotifierWatcher` y subcomando CLI `isle notify` sobre `$XDG_RUNTIME_DIR/isle.sock`.
