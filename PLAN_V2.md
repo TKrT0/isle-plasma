@@ -5,8 +5,8 @@ Plan arquitectónico y por fases para llevar **`isle-plasma`** (`https://github.
 > **Principio rector innegociable:** **Siempre va primero la optimización y el rendimiento sobre todas las cosas.** Ninguna funcionalidad de las Fases 7–8 puede romper el presupuesto de **0 wakeups / 0 % CPU en reposo**, introducir polling continuo ni disparar el consumo de RAM/hilos; toda integración nueva se alojará en el runtime unificado `isle-runtime`, condicionada a `config.modules` y reutilizando las cachés del `Renderer`.
 
 > **Estado para retomar la próxima sesión:**
-> - **Completado y desplegado en `isle.service`:** Fases 0–6 + **Fase 6.5 (Optimización profunda de rendimiento)** ✅ (19/19 pruebas en verde, 0 warnings, publicado en `https://github.com/TKrT0/isle-plasma`).
-> - **Métricas verificadas tras Fase 6.5:** **0 wakeups / 0 % CPU en reposo** (también en `Expanded` ocioso), **~0,3 % CPU** con interacción, arranque **6,5× más ligero** (`0,7 %` vs `4,6 %` en los primeros 18 s), **5 hilos**, **~12,6 MB PSS** (`~3,4 MB` RAM privada), binario **~7,6 MB** (`lto = "thin"`, `strip`, `panic = "abort"`, `-C target-cpu=native`), SQLite **WAL**, `Nice=5`, `RUST_LOG=warn` y `config.toml` en `0600`.
+> - **Completado y desplegado en `isle.service`:** Fases 0–6 + **Fase 6.5 (Optimización profunda de rendimiento)** + **Fase 6.6 (preparación: orbe que se asienta, CI, pruebas visuales, `renderer/` y `surface.rs`)** ✅ (21 pruebas + 8 visuales en verde, clippy sin avisos).
+> - **Métricas:** ver [métricas](./README.md#rendimiento) (medidas con `scripts/bench.sh`). SQLite **WAL**, `Nice=5`, `RUST_LOG=warn` y `config.toml` en `0600`.
 > - **Ajustes del sistema aplicados:** OSD nativo de Plasma desactivado en `~/.config/plasmarc` (`[OSD] Enabled=false`), OBS WebSocket configurado y pill ajustada para mostrar OBS + micro + pulso rojo únicamente al grabar activamente.
 > - **Pendiente (siguiente sesión):**
 >   1. **Fase 7** — Notificaciones v2 (SQLite WAL, DND propio, *click-to-focus* y captura de apps silenciosas).
@@ -18,7 +18,7 @@ Plan arquitectónico y por fases para llevar **`isle-plasma`** (`https://github.
 ## 1. Decisiones de Arquitectura Cerradas
 
 ### A. Un solo binario Rust con 2 superficies coordinadas (Opción A)
-En lugar de mezclar otro motor visual (Quickshell/Qt) con Rust, **`isle`** se mantiene como **un único binario y proceso** (`~/.local/bin/isle`, ~12,6 MB PSS, 5 hilos) que gestiona dos superficies `zwlr_layer_shell_v1` compartiendo el mismo `Renderer` (con cachés de cápsula, glifos e iconos y `FontSystem` ligero), `ResolvedTheme` (Punchi/Glass + borde especular), blur KWin (`ext_background_effect_manager_v1`) y `config.toml`:
+En lugar de mezclar otro motor visual (Quickshell/Qt) con Rust, **`isle`** se mantiene como **un único binario y proceso** (`~/.local/bin/isle`) que gestiona dos superficies `zwlr_layer_shell_v1` compartiendo el mismo `Renderer` (con cachés de cápsula, glifos e iconos y `FontSystem` ligero), `ResolvedTheme` (Punchi/Glass + borde especular), blur KWin (`ext_background_effect_manager_v1`) y `config.toml`:
 
 1. **Pill Central (actual — `600×216`, `r=32`)**:
    - **Estado en vivo (cápsula compacta)**: reloj, indicador de micrófono activo/silenciado, indicador de grabación en curso (OBS o `gpu-screen-recorder`) con cronómetro y Stop rápido, Pomodoro activo y alertas *Peek* (volumen, brillo, batería/carga, mic mute/unmute, notificaciones y `DemandsAttention`).
@@ -118,3 +118,4 @@ Cada fase se entrega con (respetando siempre **rendimiento y optimización prime
 1. Pruebas unitarias y de renderizado con escala fraccional (`cargo test`).
 2. Compilación `--release` con 0 warnings.
 3. Prueba en vivo sobre KWin Wayland + medición de wakeups/CPU/RAM en reposo y actividad (`0 wakeups` en reposo sin regresión), actualización de `~/.local/bin/isle` y reinicio limpio de `isle.service`.
+

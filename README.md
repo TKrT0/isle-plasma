@@ -2,7 +2,7 @@
 
 Isla dinámica tipo *notch* / píldora flotante nativa para **KDE Plasma 6 (Wayland)** escrita en **Rust puro**, inspirada visualmente en [`zickrian/isle`](https://github.com/zickrian/isle) (proyecto original para GNOME / Windows) y armonizada con [**Punchi Dock**](https://github.com/TKrT0/punchi-dock-quickshell-custom).
 
-> **Estado:** Fases 0–6 + Optimización integral de rendimiento completadas y verificadas en KDE Plasma 6.8 (KWin Wayland). Autoarranque vía `systemd --user` (`Nice=5`), **0 wakeups / 0 % CPU en reposo**, **~12,6 MB PSS** (~3,4 MB RAM privada) y binario de **~7,6 MB**.
+> **Estado:** Fases 0–6 + Optimización integral de rendimiento completadas y verificadas en KDE Plasma 6.8 (KWin Wayland). Autoarranque vía `systemd --user` (`Nice=5`) y **0 % CPU en reposo** (ver [Rendimiento](#rendimiento)).
 
 > **Principio rector:** **La optimización y el rendimiento van siempre primero sobre todas las cosas.** Cada nueva característica debe respetar 0 polling en reposo, mínimo uso de CPU/RAM/wakeups, cachés antes que recomputación y carga condicional bajo demanda.
 
@@ -62,6 +62,46 @@ kwriteconfig6 --file plasmarc --group OSD --key Enabled false
 ```
 
 ---
+
+## Rendimiento
+
+Única fuente de las cifras del proyecto: el resto de documentos enlaza aquí. Medido con `scripts/bench.sh` en reposo (ventana de 15 s, KDE Plasma 6.8, 2026-12-10):
+
+| Métrica | Valor |
+| :--- | :--- |
+| CPU en reposo | 0,00 % |
+| Wakeups en reposo | ~0,1 /s |
+| PSS | 13,2 MB |
+| RAM anónima | 2,9 MB |
+| RSS | 18,1 MB |
+| Hilos | 5 |
+| Binario release | 7,6 MB |
+
+El orbe de carga / micrófono respira 8 s al aparecer y luego queda quieto (vuelve a respirar al pasar el ratón; durante una grabación respira siempre), así que tampoco despierta la CPU con el portátil enchufado.
+
+```bash
+scripts/bench.sh            # 30 s en reposo
+scripts/bench.sh 20 hover   # etiqueta la medición mientras interactúas
+```
+
+## Desarrollo
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --release -- -D warnings
+cargo test --workspace --release
+```
+
+El CI de GitHub Actions (`.github/workflows/ci.yml`) ejecuta esos tres pasos en cada push y pull request.
+
+**Pruebas visuales:** cada estado de la isla se renderiza con un tema aislado y un reloj congelado y se compara con las imágenes de `crates/isle-app/tests/snapshots/`. Dependen de las fuentes del sistema, así que no corren en CI; ejecútalas antes y después de tocar el renderizador:
+
+```bash
+cargo test -p isle-app snapshot -- --ignored                           # comparar
+ISLE_UPDATE_SNAPSHOTS=1 cargo test -p isle-app snapshot -- --ignored   # regrabar tras un cambio visual intencionado
+```
+
+**Binarios:** `packaging/install.sh` compila con `-C target-cpu=native` (más rápido, solo válido en tu CPU). Para publicar un binario que funcione en otras máquinas usa el `PKGBUILD` o `cargo build --release` sin ese flag.
 
 ## Documentación del proyecto
 

@@ -48,8 +48,9 @@ flowchart TD
   - `config_watch.rs`: Hot-reload con `notify` filtrado a escrituras reales + debounce *trailing-edge* de 300 ms en el bucle principal y comparación `Config`/`ResolvedTheme`.
 - **`crates/isle-app`**: Cliente Wayland + renderizador 2D optimizado.
   - `wayland.rs`: Bucle `calloop` con `event_loop.dispatch(None)` y temporizador adaptativo exacto, `zwlr_layer_shell_v1`, `ext_background_effect_manager_v1` (blur cuantizado a pasos de 4 px en morph y exacto al asentarse), `wp_fractional_scale_v1` + `wp_viewport`, `org_kde_plasma_window_management` y `ext_data_control_manager_v1` (condicionado a `modules.clipboard`).
+  - `surface.rs`: `IslandSurface`, una superficie `layer-shell` con su pool SHM, `wp_viewport` + escala fraccional, región de blur y de input, interactividad de teclado y ritmo de frames; creada desde `SurfaceGlobals` compartidos (la mini-pill de la Fase 8 será una segunda instancia).
   - `clipboard_wl.rs`: Captura y re-emisión nativa Wayland para imágenes (`12 MiB` máx./item), archivos y texto con **tope global de `24 MiB` en RAM**, I/O asíncrono sobre `AsyncPipeIo` con timeout de 2 s (cero hilos por copia/pegado) y filtro `x-kde-passwordManagerHint`.
-  - `renderer.rs` + `icons.rs`: Renderizado 2D con `tiny-skia` + `cosmic-text` (`FontSystem` ligero vía `fc-match`), caché de cápsula base (`CapsuleCache`), caché de glifos rasterizados (`text_cache`, 256 entradas), caché de los 20 iconos vectoriales (`icon_cache`), cero clonaciones de `theme`/listas por frame (`UiHits`), limpieza y copia RGBA→BGRA por rectángulo sucio y por slot SHM, y `wl_surface.damage_buffer` mínimo exacto.
+  - `renderer/` + `icons.rs`: `mod.rs` (Renderer, cachés y entrada del frame), `compact.rs`, `expanded.rs`, `pages/` (una por pestaña), `text.rs`, `paint.rs` y `format.rs`. Renderizado 2D con `tiny-skia` + `cosmic-text` (`FontSystem` ligero vía `fc-match`), caché de cápsula base (`CapsuleCache`), caché de glifos rasterizados (`text_cache`, 256 entradas), caché de los 20 iconos vectoriales (`icon_cache`), cero clonaciones de `theme`/listas por frame (`UiHits`), limpieza y copia RGBA→BGRA por rectángulo sucio y por slot SHM, y `wl_surface.damage_buffer` mínimo exacto.
 
 ---
 
@@ -64,10 +65,10 @@ flowchart TD
    - Blur nativo KWin 6.8 vía `ext_background_effect_manager_v1` con `wl_region` redondeado por scanlines (cuantizado a pasos de 4 px durante morphs de resorte y exacto a 1 px al asentarse).
    - `wl_surface.damage_buffer` acotado estrictamente a la unión `(prev_dirty, cur_dirty)` de cada frame.
 3. **Ritmo de renderizado y presupuesto de recursos (verificados en vivo):**
-   - Resortes activos → `wl_surface.frame()` a frecuencia nativa del monitor (~0,3 % CPU en interacción típica gracias a cachés de cápsula/texto/iconos).
-   - Pulso ambiental activo (cargando / micro en uso / grabando) → timer exacto a ~20 Hz (50 ms) reutilizando cápsula, texto e iconos cacheados.
+   - Resortes activos → `wl_surface.frame()` a frecuencia nativa del monitor, reutilizando cachés de cápsula/texto/iconos.
+   - Pulso ambiental (cargando / micro en uso / grabando) → timer exacto a ~20 Hz (50 ms) solo mientras respira: 8 s tras aparecer la causa, al pasar el ratón o durante una grabación; después el orbe se funde a un brillo quieto (`PULSE_SETTLE` / `pulse_amp` en `state.rs`).
    - Reposo (tanto `Idle` como `Expanded` sin Pomodoro/grabación) → **0 FPS / 0 wakeups / 0 % CPU** (`event_loop.dispatch(None)`, despierta solo al cambio de minuto).
-   - Huella medida: **5 hilos**, **~12,6 MB PSS** (~3,4 MB RAM privada anónima), **~7,6 MB** binario release (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`, `-C target-cpu=native`).
+   - Huella: ver [métricas](./README.md#rendimiento) (`scripts/bench.sh`). Perfil release: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"` (+ `-C target-cpu=native` en `install.sh`).
 4. **Expansión planificada (Fase 8):**
    - Segunda superficie `zwlr_layer_shell_v1` opcional (`[workspace_pill]`) dentro del **mismo binario `isle`** para Actividades nativas de KDE y Escritorios Virtuales, compartiendo `Renderer` (y sus cachés) y `ResolvedTheme`.
 
