@@ -148,7 +148,9 @@ pub fn spawn_runtime_monitors(
                 let sink_m = sink.clone();
                 let sink_p = sink.clone();
                 let sink_c = sink.clone();
+                let sink_n = sink.clone();
                 tokio::join!(
+                    crate::network::watch_network(sink_n),
                     async move {
                         if opts.osd_enabled {
                             watch_screen_brightness(sink_b).await;

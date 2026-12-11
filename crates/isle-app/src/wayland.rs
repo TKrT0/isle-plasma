@@ -1,9 +1,9 @@
 use crate::clipboard_wl::{CapturedClip, WaylandClipboardStore};
-use crate::renderer::Renderer;
-use crate::surface::{IslandSurface, SurfaceGlobals};
+use crate::renderer::{Renderer, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH};
+use crate::surface::{IslandSurface, SurfaceGlobals, SurfaceKind};
 use chrono::Timelike;
 use isle_core::{
-    CANVAS_HEIGHT, CANVAS_WIDTH, Config, IdleMode, IslandCommand, IslandMode, IslandState,
+    CANVAS_HEIGHT, CANVAS_WIDTH, Config, ExpandedTab, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
     LayerKind, PillRect, PositionAnchor, PositionConfig, ResolvedTheme, NotificationMutation, NotificationRecord, NotificationStore, TaskMutation, TaskStore,
     TransientEvent, load_local_ics_event_days,
 };
@@ -104,7 +104,15 @@ pub struct IsleApp {
 
     /// The island pill surface (Phase 8 adds the workspace mini-pill beside it).
     island: IslandSurface,
-    _bg_effect_manager: Option<ExtBackgroundEffectManagerV1>,
+    /// Status pill at the top-right corner (`[status_pill]`), drawn only on change.
+    status: Option<IslandSurface>,
+    /// What the status pill shows now, to skip identical redraws.
+    status_drawn: Option<StatusView>,
+    status_pill: Option<PillRect>,
+    layer_shell: LayerShell,
+    viewporter: Option<WpViewporter>,
+    fractional_mgr: Option<WpFractionalScaleManagerV1>,
+    bg_effect_manager: Option<ExtBackgroundEffectManagerV1>,
     blur_capable: bool,
 
     _window_mgmt: Option<OrgKdePlasmaWindowManagement>,
@@ -219,6 +227,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     // grants focus immediately (Esc + click-outside collapse).
     let island = IslandSurface::create(
         &surface_globals,
+        SurfaceKind::Island,
         target_layer,
         "isle",
         CANVAS_WIDTH,
@@ -292,7 +301,13 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         compositor_state,
         shm,
         island,
-        _bg_effect_manager: bg_effect_manager,
+        status: None,
+        status_drawn: None,
+        status_pill: None,
+        layer_shell,
+        viewporter,
+        fractional_mgr,
+        bg_effect_manager,
         blur_capable: false,
         _window_mgmt: window_mgmt,
         tracked_windows: HashMap::new(),
@@ -331,6 +346,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     if let Some(seat) = app.seat_state.seats().next() {
         app.ensure_data_control_device(&seat, &qh);
     }
+    app.sync_status_surface(&qh);
 
     let qh_sys = qh.clone();
     let qh_clip = qh.clone();
@@ -532,12 +548,17 @@ impl IsleApp {
         );
         self.island.invalidate_regions();
         self.schedule_draw(qh);
+        self.status_drawn = None;
+        self.sync_status_surface(qh);
         self.ensure_timer_within(now, qh);
     }
 
     fn handle_system_event(&mut self, event: SystemEvent, qh: &QueueHandle<Self>) {
         let now = Instant::now();
         match event {
+            SystemEvent::Network(status) => {
+                self.apply_command(IslandCommand::UpdateNetwork(status), qh);
+            }
             SystemEvent::ConfigOrThemeChanged => {
                 // Trailing-edge 300ms debounce so Plasma/editor write bursts settle before reading.
                 self.pending_config_reload_at = Some(now + Duration::from_millis(300));
@@ -721,6 +742,117 @@ impl IsleApp {
             self.schedule_draw(qh);
             self.ensure_timer_within(now, qh);
         }
+        self.redraw_status_if_changed(qh);
+    }
+
+    /// Creates, moves or removes the status pill surface to match `[status_pill]`.
+    fn sync_status_surface(&mut self, qh: &QueueHandle<Self>) {
+        let cfg = &self.state.config;
+        if !cfg.status_pill.enabled {
+            if self.status.take().is_some() {
+                info!("status pill disabled");
+            }
+            self.status_pill = None;
+            return;
+        }
+        if self.status.is_none() {
+            let globals = SurfaceGlobals {
+                compositor: &self.compositor_state,
+                layer_shell: &self.layer_shell,
+                shm: &self.shm,
+                viewporter: self.viewporter.as_ref(),
+                fractional: self.fractional_mgr.as_ref(),
+                bg_effect: self.bg_effect_manager.as_ref(),
+                qh,
+            };
+            let layer = match cfg.general.layer {
+                LayerKind::Overlay => Layer::Overlay,
+                LayerKind::Top => Layer::Top,
+            };
+            match IslandSurface::create(
+                &globals,
+                SurfaceKind::Status,
+                layer,
+                "isle-status",
+                STATUS_CANVAS_WIDTH,
+                STATUS_CANVAS_HEIGHT,
+            ) {
+                Ok(surface) => self.status = Some(surface),
+                Err(err) => {
+                    warn!("status pill unavailable: {err}");
+                    return;
+                }
+            }
+        }
+        let Some(status) = &mut self.status else {
+            return;
+        };
+        status.layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
+        status
+            .layer
+            .set_exclusive_zone(if cfg.position.ignore_panels { -1 } else { 0 });
+        status
+            .layer
+            .set_margin(cfg.position.offset_y, cfg.status_pill.offset_x, 0, 0);
+        status.invalidate_regions();
+        status.layer.commit();
+        self.status_drawn = None;
+    }
+
+    fn redraw_status_if_changed(&mut self, qh: &QueueHandle<Self>) {
+        if self.status.is_some() && self.status_drawn.as_ref() != Some(&self.state.status_view()) {
+            self.draw_status(qh);
+        }
+    }
+
+    fn draw_status(&mut self, qh: &QueueHandle<Self>) {
+        let Some(status) = &mut self.status else {
+            return;
+        };
+        if !status.configured {
+            return;
+        }
+        let view = self.state.status_view();
+        let scale = status.scale();
+        let (buf_w, buf_h) = status.buffer_size();
+        let Some((buffer, canvas)) = status.create_buffer() else {
+            return;
+        };
+        let (pill, damage) =
+            self.renderer
+                .render_status(&view, &self.state.theme, canvas, buf_w, buf_h, scale);
+        let input = pill.map_or(
+            RectI32 {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            |p| RectI32 {
+                x: p.x.floor() as i32,
+                y: p.y.floor() as i32,
+                width: p.width.ceil() as i32,
+                height: p.height.ceil() as i32,
+            },
+        );
+        status.sync_input_region(&self.compositor_state, input);
+        let want_blur = self.blur_capable && self.state.theme.blur_enabled && pill.is_some();
+        let empty = PillRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            radius: 0.0,
+        };
+        status.sync_blur_region(
+            &self.compositor_state,
+            pill.unwrap_or(empty),
+            want_blur,
+            false,
+        );
+        status.present(qh, buffer, damage, false);
+        self.status_pill = pill;
+        self.status_drawn = Some(view);
     }
 
     /// Persists a notification (when the history is enabled) and shows it in the island.
@@ -921,9 +1053,18 @@ impl CompositorHandler for IsleApp {
         &mut self,
         _conn: &Connection,
         qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
+        if let Some(status) = &mut self.status
+            && status.is(surface)
+        {
+            if !status.has_viewport() {
+                status.scale_factor = new_factor.max(1) as f32;
+                self.draw_status(qh);
+            }
+            return;
+        }
         if !self.island.has_viewport() {
             self.island.scale_factor = new_factor.max(1) as f32;
             self.schedule_draw(qh);
@@ -943,9 +1084,12 @@ impl CompositorHandler for IsleApp {
         &mut self,
         _conn: &Connection,
         qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        if !self.island.is(surface) {
+            return;
+        }
         self.island.frame_pending = false;
         if self.state.is_animating() || self.island.needs_redraw {
             self.draw(qh);
@@ -990,11 +1134,18 @@ impl LayerShellHandler for IsleApp {
         &mut self,
         _conn: &Connection,
         qh: &QueueHandle<Self>,
-        _layer: &LayerSurface,
+        layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
         debug!("layer surface configured: {:?}", configure.new_size);
+        if let Some(status) = &mut self.status
+            && &status.layer == layer
+        {
+            status.configured = true;
+            self.draw_status(qh);
+            return;
+        }
         let first = !self.island.configured;
         self.island.configured = true;
         if first {
@@ -1066,6 +1217,12 @@ impl PointerHandler for IsleApp {
         events: &[PointerEvent],
     ) {
         for event in events {
+            if let Some(status) = &self.status
+                && status.is(&event.surface)
+            {
+                self.status_pointer_event(event, qh);
+                continue;
+            }
             if !self.island.is(&event.surface) {
                 continue;
             }
@@ -1098,6 +1255,25 @@ impl PointerHandler for IsleApp {
                 _ => {}
             }
         }
+    }
+}
+
+impl IsleApp {
+    fn status_pointer_event(&mut self, event: &PointerEvent, qh: &QueueHandle<Self>) {
+        match event.kind {
+            PointerEventKind::Enter { .. } => self.state.status_hovered = true,
+            PointerEventKind::Leave { .. } => self.state.status_hovered = false,
+            PointerEventKind::Press {
+                button: BTN_LEFT, ..
+            } => {
+                let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+                if self.status_pill.is_some_and(|p| p.contains(x, y)) {
+                    self.apply_command(IslandCommand::OpenTab(ExpandedTab::Overview), qh);
+                }
+            }
+            _ => {}
+        }
+        self.redraw_status_if_changed(qh);
     }
 }
 
@@ -1259,21 +1435,33 @@ impl Dispatch<WpFractionalScaleManagerV1, ()> for IsleApp {
     }
 }
 
-impl Dispatch<WpFractionalScaleV1, ()> for IsleApp {
+impl Dispatch<WpFractionalScaleV1, SurfaceKind> for IsleApp {
     fn event(
         state: &mut Self,
         _proxy: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
-        _data: &(),
+        kind: &SurfaceKind,
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             let next = (scale as f32 / 120.0).clamp(1.0, 4.0);
-            if (state.island.scale_factor - next).abs() > 0.001 {
-                debug!("fractional scale changed to {next:.3}");
-                state.island.scale_factor = next;
-                state.schedule_draw(qh);
+            match kind {
+                SurfaceKind::Island => {
+                    if (state.island.scale_factor - next).abs() > 0.001 {
+                        debug!("fractional scale changed to {next:.3}");
+                        state.island.scale_factor = next;
+                        state.schedule_draw(qh);
+                    }
+                }
+                SurfaceKind::Status => {
+                    if let Some(status) = &mut state.status
+                        && (status.scale_factor - next).abs() > 0.001
+                    {
+                        status.scale_factor = next;
+                        state.draw_status(qh);
+                    }
+                }
             }
         }
     }

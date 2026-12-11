@@ -8,15 +8,16 @@ pub mod theme;
 
 pub use config::{
     Config, IdleMode, LayerKind, ModulesConfig, NotificationsConfig, PositionAnchor,
-    PositionConfig, RecorderBackend, RecorderConfig, ThemeConfig, ThemePreset,
+    PositionConfig, RecorderBackend, RecorderConfig, StatusPillConfig, ThemeConfig, ThemePreset,
 };
 pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};
 pub use motion::{CubicBezier, Spring1D};
 pub use state::{
     Activity, AgyUsageState, BatteryChargeState, BatteryStatus, ClipboardEntry, ClipboardFilter,
     ClipboardKind, ExpandedTab, IslandCommand, IslandMode, IslandState, NOTIFICATION_HISTORY,
-    NOTIFICATION_PAGE_ROWS, NotificationMutation, NotificationRecord, RecorderAction,
-    RecordingStatus, TaskMutation, TransientEvent, UsagePool, UsageWindow,
+    NOTIFICATION_PAGE_ROWS, NetworkKind, NetworkStatus, NotificationMutation, NotificationRecord,
+    RecorderAction, RecordingStatus, StatusView, TaskMutation, TransientEvent, UsagePool,
+    UsageWindow,
 };
 pub use storage::{NotificationStore, TaskItem, TaskStore, load_local_ics_event_days};
 pub use theme::{ResolvedTheme, Rgba};

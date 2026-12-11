@@ -563,6 +563,65 @@ pub fn draw_text_lines_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, co
     }
 }
 
+/// Wi-Fi fan: a dot plus three arcs; arcs above `bars - 1` are dimmed. `off` dims every
+/// part and adds a slash (Wi-Fi disabled or disconnected).
+pub fn draw_wifi(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    bars: u8,
+    off: bool,
+    color: Rgba,
+) {
+    let s = size / 16.0;
+    let ox = cx;
+    let oy = cy + 5.0 * s;
+    let dim = color.with_alpha(color.a as f32 / 255.0 * 0.3);
+    let start = -3.0 * std::f32::consts::FRAC_PI_4;
+    let end = -std::f32::consts::FRAC_PI_4;
+    let dot = if off || bars == 0 { dim } else { color };
+    if let Some(path) = PathBuilder::from_circle(ox, oy, 1.4 * s) {
+        fill(pixmap, &path, dot);
+    }
+    for (i, r) in [4.4_f32, 7.6, 10.8].into_iter().enumerate() {
+        let lit = !off && bars as usize > i + 1;
+        if let Some(path) = arc_path(ox, oy, r * s, start, end, 18) {
+            stroke_safe(pixmap, &path, if lit { color } else { dim }, 1.7 * s);
+        }
+    }
+    if off {
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - 6.0 * s, cy - 6.5 * s);
+        pb.line_to(cx + 6.0 * s, cy + 5.5 * s);
+        if let Some(path) = pb.finish() {
+            stroke_safe(pixmap, &path, color, 1.6 * s);
+        }
+    }
+}
+
+/// Wired network: one box on top linked to two boxes below.
+pub fn draw_ethernet(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
+    let s = size / 16.0;
+    let x0 = cx - 8.0 * s;
+    let y0 = cy - 8.0 * s;
+    for (x, y) in [(5.5, 1.5), (1.5, 10.5), (9.5, 10.5)] {
+        if let Some(path) = rounded_rect(x0 + x * s, y0 + y * s, 5.0 * s, 4.2 * s, 1.0 * s) {
+            fill(pixmap, &path, color);
+        }
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0 + 8.0 * s, y0 + 5.7 * s);
+    pb.line_to(x0 + 8.0 * s, y0 + 8.2 * s);
+    pb.move_to(x0 + 4.0 * s, y0 + 10.5 * s);
+    pb.line_to(x0 + 4.0 * s, y0 + 8.2 * s);
+    pb.line_to(x0 + 12.0 * s, y0 + 8.2 * s);
+    pb.line_to(x0 + 12.0 * s, y0 + 10.5 * s);
+    if let Some(path) = pb.finish() {
+        stroke_safe(pixmap, &path, color, 1.4 * s);
+    }
+}
+
 fn arc_path(cx: f32, cy: f32, r: f32, start_rad: f32, end_rad: f32, steps: usize) -> Option<Path> {
     if r <= 0.0 || steps == 0 {
         return None;

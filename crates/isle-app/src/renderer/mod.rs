@@ -23,7 +23,10 @@ mod expanded;
 mod format;
 mod pages;
 mod paint;
+mod status;
 mod text;
+
+pub use status::{STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH};
 
 use format::*;
 use paint::*;
@@ -136,12 +139,10 @@ pub struct Renderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
     font_family: String,
-    pixmap: Option<Pixmap>,
     capsule_cache: Option<CapsuleCache>,
-    last_buf_dims: (u32, u32),
-    pixmap_dirty: Option<PixelRect>,
-    last_committed_dirty: Option<PixelRect>,
-    slot_dirty: HashMap<usize, PixelRect>,
+    status_capsule: Option<CapsuleCache>,
+    island_frame: FrameBuffers,
+    status_frame: FrameBuffers,
     text_cache: HashMap<u32, HashMap<String, CachedText>>,
     text_cache_count: usize,
     text_cache_gen: u64,
@@ -154,12 +155,10 @@ impl Renderer {
             font_system: build_slim_font_system(font_family),
             swash_cache: SwashCache::new(),
             font_family: font_family.to_string(),
-            pixmap: None,
             capsule_cache: None,
-            last_buf_dims: (0, 0),
-            pixmap_dirty: None,
-            last_committed_dirty: None,
-            slot_dirty: HashMap::new(),
+            status_capsule: None,
+            island_frame: FrameBuffers::default(),
+            status_frame: FrameBuffers::default(),
             text_cache: HashMap::new(),
             text_cache_count: 0,
             text_cache_gen: 0,
@@ -193,112 +192,35 @@ impl Renderer {
         hits.targets.clear();
         hits.cards.clear();
 
-        if self.last_buf_dims != (buf_w, buf_h) {
-            self.last_buf_dims = (buf_w, buf_h);
-            self.slot_dirty.clear();
-            self.pixmap_dirty = None;
-            self.last_committed_dirty = None;
-        }
-
-        let reuse = self
-            .pixmap
-            .as_ref()
-            .is_some_and(|p| p.width() == buf_w && p.height() == buf_h);
-        if !reuse {
-            self.pixmap = Pixmap::new(buf_w, buf_h);
-            self.pixmap_dirty = None;
-        }
-        let Some(mut pixmap) = self.pixmap.take() else {
+        let Some(mut pixmap) = self.island_frame.begin(buf_w, buf_h) else {
             state.hit_targets = hits.targets;
             state.hover_cards = hits.cards;
             dst_argb8888.fill(0);
-            return (
-                PillRect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 0.0,
-                    height: 0.0,
-                    radius: 0.0,
-                },
-                None,
-            );
+            let empty = PillRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+                radius: 0.0,
+            };
+            return (empty, None);
         };
-
-        let row_stride = (buf_w * 4) as usize;
-        if let Some(prev) = self.pixmap_dirty.take() {
-            clear_rgba_rect(pixmap.data_mut(), row_stride, prev);
-        }
 
         let pill = state.current_pill();
         let vis = state.opacity_spring.value.clamp(0.0, 1.0);
-
         let cur_dirty = if !pill.is_empty() && vis > 0.01 {
             self.draw_island(&mut pixmap, state, &mut hits, pill, vis, scale);
-            let pad = 14.0 * scale;
-            let x0 = ((pill.x * scale - pad).floor().max(0.0) as u32).min(buf_w);
-            let y0 = ((pill.y * scale - pad).floor().max(0.0) as u32).min(buf_h);
-            let x1 = (((pill.x + pill.width) * scale + pad).ceil().max(0.0) as u32).min(buf_w);
-            let y1 = (((pill.y + pill.height) * scale + pad).ceil().max(0.0) as u32).min(buf_h);
-            let r = PixelRect { x0, y0, x1, y1 };
-            if r.is_empty() { None } else { Some(r) }
+            pill_dirty_rect(pill, scale, buf_w, buf_h)
         } else {
             None
         };
-        self.pixmap_dirty = cur_dirty;
 
         state.hit_targets = hits.targets;
         state.hover_cards = hits.cards;
 
-        // Per-SHM-slot incremental clear + RGBA->BGRA conversion (avoids zeroing untouched megabytes).
-        let slot_key = dst_argb8888.as_ptr() as usize;
-        if let Some(prev_slot) = self.slot_dirty.get(&slot_key).copied() {
-            clear_rgba_rect(dst_argb8888, row_stride, prev_slot);
-        } else {
-            dst_argb8888.fill(0);
-        }
-
-        if let Some(cur) = cur_dirty {
-            let src = pixmap.data();
-            let bx0 = (cur.x0 * 4) as usize;
-            let bx1 = (cur.x1 * 4) as usize;
-            for row in cur.y0..cur.y1 {
-                let off = (row as usize) * row_stride;
-                let s_row = &src[off + bx0..off + bx1];
-                let d_row = &mut dst_argb8888[off + bx0..off + bx1];
-                for (s, d) in s_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(d_row.as_chunks_mut::<4>().0)
-                {
-                    d[0] = s[2]; // B
-                    d[1] = s[1]; // G
-                    d[2] = s[0]; // R
-                    d[3] = s[3]; // A
-                }
-            }
-            self.slot_dirty.insert(slot_key, cur);
-        } else {
-            self.slot_dirty.insert(
-                slot_key,
-                PixelRect {
-                    x0: 0,
-                    y0: 0,
-                    x1: 0,
-                    y1: 0,
-                },
-            );
-        }
-
-        let damage = match (self.last_committed_dirty, cur_dirty) {
-            (Some(a), Some(b)) => Some(a.union(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        self.last_committed_dirty = cur_dirty;
-
-        self.pixmap = Some(pixmap);
+        let damage = self
+            .island_frame
+            .finish(pixmap, dst_argb8888, buf_w, cur_dirty);
         (pill, damage)
     }
 
@@ -313,105 +235,14 @@ impl Renderer {
     ) {
         let theme = &state.theme;
         let hovered_rim = state.hovered && state.mode != IslandMode::Expanded;
-        let rgba4 = |c: Rgba| [c.r, c.g, c.b, c.a];
-        let capsule_key = CapsuleCacheKey {
-            w_tenths: (pill.width * 10.0).round().max(0.0) as u32,
-            h_tenths: (pill.height * 10.0).round().max(0.0) as u32,
-            r_tenths: (pill.radius * 10.0).round().max(0.0) as u32,
-            vis_u8: (vis * 255.0).round().clamp(0.0, 255.0) as u8,
+        ensure_capsule(
+            &mut self.capsule_cache,
+            theme,
+            pill,
+            vis,
             hovered_rim,
-            scale_centis: (scale * 100.0).round().max(1.0) as u32,
-            surface: rgba4(theme.surface),
-            expanded_surface: rgba4(theme.expanded_surface),
-            shadow: rgba4(theme.shadow),
-            edge_top: rgba4(theme.edge_top),
-            edge_bottom: rgba4(theme.edge_bottom),
-        };
-
-        // Cached capsule background (shadows + body + specular glass rim): avoids re-rasterizing
-        // 4 Bezier paths + EvenOdd LinearGradient on every ambient pulse, hover, or typing frame.
-        let need_rebuild = self
-            .capsule_cache
-            .as_ref()
-            .is_none_or(|c| c.key != capsule_key);
-        if need_rebuild {
-            let pad_px = (12.0 * scale).ceil() as i32;
-            let cw = ((pill.width * scale).ceil() as u32)
-                .saturating_add((pad_px * 2) as u32)
-                .max(1);
-            let ch = ((pill.height * scale).ceil() as u32)
-                .saturating_add((pad_px * 2) as u32)
-                .max(1);
-            if let Some(mut cap_pm) = Pixmap::new(cw, ch) {
-                let ox = pad_px as f32;
-                let oy = pad_px as f32;
-                let expand_t = ((pill.height - 46.0) / 150.0).clamp(0.0, 1.0);
-                let fill_rgba = theme.surface.lerp(theme.expanded_surface, expand_t);
-
-                // 1. Soft floating drop shadow beneath the capsule.
-                let shadow_layers = [(0.0, 5.0, 8.0, 0.24), (0.0, 2.0, 3.0, 0.40)];
-                for (dx, dy, spread, weight) in shadow_layers {
-                    let shadow_alpha = (theme.shadow.a as f32 / 255.0) * weight * vis;
-                    if let Some(path) = rounded_rect_path(
-                        ox + (-spread * 0.5 + dx) * scale,
-                        oy + (dy - spread * 0.25) * scale,
-                        (pill.width + spread) * scale,
-                        (pill.height + spread * 0.75) * scale,
-                        (pill.radius + spread * 0.5) * scale,
-                    ) {
-                        fill_path(
-                            &mut cap_pm,
-                            &path,
-                            Rgba::rgb(theme.shadow.r, theme.shadow.g, theme.shadow.b)
-                                .with_alpha(shadow_alpha),
-                        );
-                    }
-                }
-
-                // 2. Main island surface (zickrian/isle smoked glass or solid black).
-                if let Some(body_path) = rounded_rect_path(
-                    ox,
-                    oy,
-                    pill.width * scale,
-                    pill.height * scale,
-                    pill.radius * scale,
-                ) {
-                    let mut body_color = fill_rgba;
-                    body_color.a = ((body_color.a as f32) * vis).round() as u8;
-                    fill_path(&mut cap_pm, &body_path, body_color);
-                }
-
-                // 3. zickrian/isle signature specular glass rim: brighter along top edge, gentler along bottom.
-                let top_rim = if hovered_rim {
-                    Rgba::new(
-                        255,
-                        255,
-                        255,
-                        ((theme.edge_top.a as f32 * 1.25).min(80.0) * vis) as u8,
-                    )
-                } else {
-                    Rgba::new(255, 255, 255, ((theme.edge_top.a as f32) * vis) as u8)
-                };
-                let bot_rim = Rgba::new(255, 255, 255, ((theme.edge_bottom.a as f32) * vis) as u8);
-                draw_glass_rim_gradient(
-                    &mut cap_pm,
-                    ox,
-                    oy,
-                    pill.width * scale,
-                    pill.height * scale,
-                    pill.radius * scale,
-                    1.1 * scale,
-                    top_rim,
-                    bot_rim,
-                );
-
-                self.capsule_cache = Some(CapsuleCache {
-                    key: capsule_key,
-                    pixmap: cap_pm,
-                    pad_px,
-                });
-            }
-        }
+            scale,
+        );
 
         if let Some(cap) = &self.capsule_cache {
             let dst_x = (pill.x * scale).round() as i32 - cap.pad_px;
@@ -441,6 +272,223 @@ impl Renderer {
                 self.draw_idle(pixmap, state, pill, content_alpha, scale);
             }
             _ => {}
+        }
+    }
+}
+
+/// Per-surface frame state: the RGBA canvas, dirty rectangles and per-SHM-slot damage
+/// bookkeeping. Each layer surface (island, status pill) owns one so they never clash.
+#[derive(Default)]
+struct FrameBuffers {
+    pixmap: Option<Pixmap>,
+    last_buf_dims: (u32, u32),
+    pixmap_dirty: Option<PixelRect>,
+    last_committed_dirty: Option<PixelRect>,
+    slot_dirty: HashMap<usize, PixelRect>,
+}
+
+impl FrameBuffers {
+    /// Returns a canvas of `buf_w`×`buf_h` with last frame's dirty area cleared.
+    fn begin(&mut self, buf_w: u32, buf_h: u32) -> Option<Pixmap> {
+        if self.last_buf_dims != (buf_w, buf_h) {
+            self.last_buf_dims = (buf_w, buf_h);
+            self.slot_dirty.clear();
+            self.pixmap_dirty = None;
+            self.last_committed_dirty = None;
+        }
+        let reuse = self
+            .pixmap
+            .as_ref()
+            .is_some_and(|p| p.width() == buf_w && p.height() == buf_h);
+        if !reuse {
+            self.pixmap = Pixmap::new(buf_w, buf_h);
+            self.pixmap_dirty = None;
+        }
+        let mut pixmap = self.pixmap.take()?;
+        if let Some(prev) = self.pixmap_dirty.take() {
+            clear_rgba_rect(pixmap.data_mut(), (buf_w * 4) as usize, prev);
+        }
+        Some(pixmap)
+    }
+
+    /// Copies the dirty area into the SHM buffer (RGBA → BGRA), keeps the canvas for the
+    /// next frame and returns the buffer damage (previous ∪ current dirty area).
+    fn finish(
+        &mut self,
+        pixmap: Pixmap,
+        dst_argb8888: &mut [u8],
+        buf_w: u32,
+        cur_dirty: Option<PixelRect>,
+    ) -> Option<PixelRect> {
+        let row_stride = (buf_w * 4) as usize;
+        self.pixmap_dirty = cur_dirty;
+
+        // Per-SHM-slot incremental clear + RGBA->BGRA conversion (avoids zeroing untouched megabytes).
+        let slot_key = dst_argb8888.as_ptr() as usize;
+        if let Some(prev_slot) = self.slot_dirty.get(&slot_key).copied() {
+            clear_rgba_rect(dst_argb8888, row_stride, prev_slot);
+        } else {
+            dst_argb8888.fill(0);
+        }
+
+        if let Some(cur) = cur_dirty {
+            let src = pixmap.data();
+            let bx0 = (cur.x0 * 4) as usize;
+            let bx1 = (cur.x1 * 4) as usize;
+            for row in cur.y0..cur.y1 {
+                let off = (row as usize) * row_stride;
+                let s_row = &src[off + bx0..off + bx1];
+                let d_row = &mut dst_argb8888[off + bx0..off + bx1];
+                for (s, d) in s_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(d_row.as_chunks_mut::<4>().0)
+                {
+                    d[0] = s[2]; // B
+                    d[1] = s[1]; // G
+                    d[2] = s[0]; // R
+                    d[3] = s[3]; // A
+                }
+            }
+        }
+        self.slot_dirty.insert(
+            slot_key,
+            cur_dirty.unwrap_or(PixelRect {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            }),
+        );
+
+        let damage = match (self.last_committed_dirty, cur_dirty) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.last_committed_dirty = cur_dirty;
+        self.pixmap = Some(pixmap);
+        damage
+    }
+}
+
+/// Buffer area touched by drawing `pill` (plus room for its shadow), clamped to the buffer.
+fn pill_dirty_rect(pill: PillRect, scale: f32, buf_w: u32, buf_h: u32) -> Option<PixelRect> {
+    let pad = 14.0 * scale;
+    let x0 = ((pill.x * scale - pad).floor().max(0.0) as u32).min(buf_w);
+    let y0 = ((pill.y * scale - pad).floor().max(0.0) as u32).min(buf_h);
+    let x1 = (((pill.x + pill.width) * scale + pad).ceil().max(0.0) as u32).min(buf_w);
+    let y1 = (((pill.y + pill.height) * scale + pad).ceil().max(0.0) as u32).min(buf_h);
+    let r = PixelRect { x0, y0, x1, y1 };
+    if r.is_empty() { None } else { Some(r) }
+}
+
+/// Builds (or reuses) the glass capsule background for `pill`: soft shadow, body and the
+/// specular rim. Cached per surface, keyed by geometry, opacity, hover and theme colours.
+fn ensure_capsule(
+    cache: &mut Option<CapsuleCache>,
+    theme: &ResolvedTheme,
+    pill: PillRect,
+    vis: f32,
+    hovered_rim: bool,
+    scale: f32,
+) {
+    let rgba4 = |c: Rgba| [c.r, c.g, c.b, c.a];
+    let capsule_key = CapsuleCacheKey {
+        w_tenths: (pill.width * 10.0).round().max(0.0) as u32,
+        h_tenths: (pill.height * 10.0).round().max(0.0) as u32,
+        r_tenths: (pill.radius * 10.0).round().max(0.0) as u32,
+        vis_u8: (vis * 255.0).round().clamp(0.0, 255.0) as u8,
+        hovered_rim,
+        scale_centis: (scale * 100.0).round().max(1.0) as u32,
+        surface: rgba4(theme.surface),
+        expanded_surface: rgba4(theme.expanded_surface),
+        shadow: rgba4(theme.shadow),
+        edge_top: rgba4(theme.edge_top),
+        edge_bottom: rgba4(theme.edge_bottom),
+    };
+
+    // Cached capsule background (shadows + body + specular glass rim): avoids re-rasterizing
+    // 4 Bezier paths + EvenOdd LinearGradient on every ambient pulse, hover, or typing frame.
+    let need_rebuild = cache.as_ref().is_none_or(|c| c.key != capsule_key);
+    if need_rebuild {
+        let pad_px = (12.0 * scale).ceil() as i32;
+        let cw = ((pill.width * scale).ceil() as u32)
+            .saturating_add((pad_px * 2) as u32)
+            .max(1);
+        let ch = ((pill.height * scale).ceil() as u32)
+            .saturating_add((pad_px * 2) as u32)
+            .max(1);
+        if let Some(mut cap_pm) = Pixmap::new(cw, ch) {
+            let ox = pad_px as f32;
+            let oy = pad_px as f32;
+            let expand_t = ((pill.height - 46.0) / 150.0).clamp(0.0, 1.0);
+            let fill_rgba = theme.surface.lerp(theme.expanded_surface, expand_t);
+
+            // 1. Soft floating drop shadow beneath the capsule.
+            let shadow_layers = [(0.0, 5.0, 8.0, 0.24), (0.0, 2.0, 3.0, 0.40)];
+            for (dx, dy, spread, weight) in shadow_layers {
+                let shadow_alpha = (theme.shadow.a as f32 / 255.0) * weight * vis;
+                if let Some(path) = rounded_rect_path(
+                    ox + (-spread * 0.5 + dx) * scale,
+                    oy + (dy - spread * 0.25) * scale,
+                    (pill.width + spread) * scale,
+                    (pill.height + spread * 0.75) * scale,
+                    (pill.radius + spread * 0.5) * scale,
+                ) {
+                    fill_path(
+                        &mut cap_pm,
+                        &path,
+                        Rgba::rgb(theme.shadow.r, theme.shadow.g, theme.shadow.b)
+                            .with_alpha(shadow_alpha),
+                    );
+                }
+            }
+
+            // 2. Main island surface (zickrian/isle smoked glass or solid black).
+            if let Some(body_path) = rounded_rect_path(
+                ox,
+                oy,
+                pill.width * scale,
+                pill.height * scale,
+                pill.radius * scale,
+            ) {
+                let mut body_color = fill_rgba;
+                body_color.a = ((body_color.a as f32) * vis).round() as u8;
+                fill_path(&mut cap_pm, &body_path, body_color);
+            }
+
+            // 3. zickrian/isle signature specular glass rim: brighter along top edge, gentler along bottom.
+            let top_rim = if hovered_rim {
+                Rgba::new(
+                    255,
+                    255,
+                    255,
+                    ((theme.edge_top.a as f32 * 1.25).min(80.0) * vis) as u8,
+                )
+            } else {
+                Rgba::new(255, 255, 255, ((theme.edge_top.a as f32) * vis) as u8)
+            };
+            let bot_rim = Rgba::new(255, 255, 255, ((theme.edge_bottom.a as f32) * vis) as u8);
+            draw_glass_rim_gradient(
+                &mut cap_pm,
+                ox,
+                oy,
+                pill.width * scale,
+                pill.height * scale,
+                pill.radius * scale,
+                1.1 * scale,
+                top_rim,
+                bot_rim,
+            );
+
+            *cache = Some(CapsuleCache {
+                key: capsule_key,
+                pixmap: cap_pm,
+                pad_px,
+            });
         }
     }
 }

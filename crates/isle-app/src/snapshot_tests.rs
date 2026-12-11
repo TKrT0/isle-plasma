@@ -12,12 +12,13 @@
 //!
 //! On a mismatch the actual frame is written next to the golden as `<name>.actual.png`.
 
-use crate::renderer::Renderer;
+use crate::renderer::{Renderer, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH};
 use chrono::{Local, TimeZone};
 use isle_core::{
     AgyUsageState, BatteryChargeState, BatteryStatus, CANVAS_HEIGHT, CANVAS_WIDTH, ClipboardEntry,
-    ClipboardKind, Config, ExpandedTab, IslandCommand, IslandState, NotificationRecord,
-    RecordingStatus, ResolvedTheme, TaskItem, TransientEvent, UsagePool, UsageWindow, clock,
+    ClipboardKind, Config, ExpandedTab, IslandCommand, IslandState, NetworkKind, NetworkStatus,
+    NotificationRecord, RecordingStatus, ResolvedTheme, StatusView, TaskItem, TransientEvent,
+    UsagePool, UsageWindow, clock,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -326,4 +327,57 @@ fn snapshot_notifications_dnd_hover_scrolled() {
         t0,
     );
     assert_snapshot("expanded-notifications-dnd", &render(&mut st, t0, 1.0));
+}
+
+fn render_status(view: &StatusView, theme: &ResolvedTheme, scale: f32) -> Pixmap {
+    let bw = (STATUS_CANVAS_WIDTH as f32 * scale).round() as u32;
+    let bh = (STATUS_CANVAS_HEIGHT as f32 * scale).round() as u32;
+    let mut buf = vec![0u8; (bw * bh * 4) as usize];
+    let mut renderer = Renderer::new(&theme.font_family);
+    renderer.render_status(view, theme, &mut buf, bw, bh, scale);
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Pixmap::from_vec(buf, IntSize::from_wh(bw, bh).unwrap()).unwrap()
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_status_pill() {
+    let (st, _) = frozen_state();
+    let mut view = StatusView {
+        network: Some(NetworkStatus {
+            kind: NetworkKind::Wifi,
+            bars: 3,
+            name: "casa".into(),
+            wifi_enabled: true,
+        }),
+        volume: Some((45, false)),
+        battery: Some(BatteryStatus {
+            percent: 64,
+            state: BatteryChargeState::Discharging,
+        }),
+        dnd: false,
+        hovered: false,
+        hidden: false,
+    };
+    assert_snapshot("status-wifi", &render_status(&view, &st.theme, 1.0));
+
+    view.network = Some(NetworkStatus {
+        kind: NetworkKind::Disconnected,
+        bars: 0,
+        name: String::new(),
+        wifi_enabled: false,
+    });
+    view.volume = Some((0, true));
+    view.battery = Some(BatteryStatus {
+        percent: 12,
+        state: BatteryChargeState::Discharging,
+    });
+    view.dnd = true;
+    view.hovered = true;
+    assert_snapshot(
+        "status-offline-dnd@1.25",
+        &render_status(&view, &st.theme, 1.25),
+    );
 }

@@ -84,6 +84,36 @@ pub struct BatteryStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkKind {
+    Disconnected,
+    Wifi,
+    Wired,
+    /// VPN, mobile broadband, bridges…
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkStatus {
+    pub kind: NetworkKind,
+    /// Wi-Fi signal, 1-4 bars (0 when not on Wi-Fi).
+    pub bars: u8,
+    /// SSID or connection name.
+    pub name: String,
+    pub wifi_enabled: bool,
+}
+
+/// Everything the status pill shows; it redraws only when this changes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusView {
+    pub network: Option<NetworkStatus>,
+    pub volume: Option<(u8, bool)>,
+    pub battery: Option<BatteryStatus>,
+    pub dnd: bool,
+    pub hovered: bool,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardKind {
     Text,
     Image,
@@ -278,6 +308,9 @@ pub enum IslandCommand {
     SubmitInput,
     ToggleExpand,
     SelectTab(ExpandedTab),
+    /// Expands the island on `tab`, or collapses it when it already shows that tab.
+    OpenTab(ExpandedTab),
+    UpdateNetwork(NetworkStatus),
     PomodoroToggle,
     PomodoroReset,
     TriggerTransient(TransientEvent, Duration),
@@ -386,6 +419,8 @@ pub struct IslandState {
     pub volume_muted: bool,
     pub brightness_percent: Option<u8>,
     pub battery: Option<BatteryStatus>,
+    pub network: Option<NetworkStatus>,
+    pub status_hovered: bool,
     pub clipboard_items: Vec<ClipboardEntry>,
     pub clipboard_filter: ClipboardFilter,
     pub recent_notifications: Vec<NotificationRecord>,
@@ -456,6 +491,8 @@ impl IslandState {
             volume_muted: false,
             brightness_percent: None,
             battery: None,
+            network: None,
+            status_hovered: false,
             clipboard_items: Vec::new(),
             clipboard_filter: ClipboardFilter::All,
             recent_notifications: Vec::new(),
@@ -570,6 +607,17 @@ impl IslandState {
             Some(Activity::Pomodoro)
         } else {
             None
+        }
+    }
+
+    pub fn status_view(&self) -> StatusView {
+        StatusView {
+            network: self.network.clone(),
+            volume: self.volume_percent.map(|p| (p, self.volume_muted)),
+            battery: self.battery,
+            dnd: self.dnd,
+            hovered: self.status_hovered,
+            hidden: self.fullscreen_hidden,
         }
     }
 
@@ -901,6 +949,22 @@ impl IslandState {
                 } else {
                     false
                 }
+            }
+            IslandCommand::OpenTab(tab) => {
+                self.task_input_focused = false;
+                if self.mode == IslandMode::Expanded && self.active_tab == tab {
+                    self.mode = IslandMode::Idle;
+                } else {
+                    self.apply(IslandCommand::SelectTab(tab), now);
+                    self.mode = IslandMode::Expanded;
+                }
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::UpdateNetwork(status) => {
+                let changed = self.network.as_ref() != Some(&status);
+                self.network = Some(status);
+                changed && self.mode == IslandMode::Expanded
             }
             IslandCommand::PomodoroToggle => {
                 self.pomodoro.running = !self.pomodoro.running;

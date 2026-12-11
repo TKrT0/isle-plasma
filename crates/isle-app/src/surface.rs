@@ -1,9 +1,9 @@
 //! One layer-shell surface with everything KWin needs to show it: its SHM pool, HiDPI
 //! viewport, native blur region, input region and frame pacing.
 //!
-//! The island pill is one `IslandSurface`. The Phase 8 workspace mini-pill will be a
-//! second one created with the same [`SurfaceGlobals`], sharing the app's `Renderer`
-//! and theme while keeping its own buffers and regions.
+//! The island pill and the status pill are each one `IslandSurface`, created with the same
+//! [`SurfaceGlobals`] and sharing the app's `Renderer` and theme while keeping their own
+//! buffers and regions.
 
 use crate::renderer::PixelRect;
 use crate::wayland::IsleApp;
@@ -36,6 +36,13 @@ pub(crate) struct SurfaceGlobals<'a> {
     pub qh: &'a QueueHandle<IsleApp>,
 }
 
+/// Which surface a per-surface protocol object (fractional scale) belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceKind {
+    Island,
+    Status,
+}
+
 /// Blur geometry last sent to KWin, to skip identical region updates.
 type BlurKey = (i32, i32, i32, i32, i32, bool);
 
@@ -62,6 +69,7 @@ impl IslandSurface {
     /// (anchor, margins, exclusive zone) and commits it before the first configure.
     pub fn create(
         globals: &SurfaceGlobals<'_>,
+        kind: SurfaceKind,
         layer: Layer,
         namespace: &str,
         width: u32,
@@ -77,7 +85,7 @@ impl IslandSurface {
         let (viewport, fractional_scale) = match (globals.viewporter, globals.fractional) {
             (Some(vp), Some(fs)) => {
                 let v = vp.get_viewport(&surface, qh, ());
-                let f = fs.get_fractional_scale(&surface, qh, ());
+                let f = fs.get_fractional_scale(&surface, qh, kind);
                 info!(
                     namespace,
                     "bound wp_fractional_scale_v1 + wp_viewport for HiDPI"

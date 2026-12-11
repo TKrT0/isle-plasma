@@ -41,6 +41,7 @@ El lenguaje visual (*frosted glass* con borde especular, dimensiones `600×216` 
   - **Notifications** en Modo Monitor (`org.freedesktop.Notifications::Notify`) con historial persistente (últimas 50 en SQLite), **No molestar** (se guardan sin avisar), descartar con ×, scroll con la rueda y **clic para abrir la app** que la envió (enfoca y desminimiza su ventana).
   - Ráfagas de 3 o más se agrupan en una sola alerta («4 nuevas») y las que llegan con una app a pantalla completa se resumen al salir de ella.
   - **Apps sin notificaciones:** una ventana inactiva que pide atención (`DEMANDS_ATTENTION` de KWin) aparece como notificación; configurable en `[notifications]` (`window_attention`, `attention_exclude`).
+  - **Píldora de estado** arriba a la derecha: red (Wi-Fi con barras, cable o sin conexión), volumen, batería y No molestar; clic para abrir la isla. Configurable en `[status_pill]` (`enabled`, `offset_x`).
   - **`isle notify`** para scripts, compilaciones y hooks: `isle notify --app cargo "Compilación terminada" "28 pruebas en verde"` (socket `$XDG_RUNTIME_DIR/isle.sock`, modo 0600).
 
 ---

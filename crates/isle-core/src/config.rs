@@ -227,6 +227,24 @@ impl Default for NotificationsConfig {
     }
 }
 
+/// Status pill at the top-right corner (network, volume, battery, DND).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatusPillConfig {
+    pub enabled: bool,
+    /// Distance from the right screen edge in logical px.
+    pub offset_x: i32,
+}
+
+impl Default for StatusPillConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            offset_x: 8,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecorderConfig {
@@ -263,6 +281,7 @@ pub struct Config {
     pub theme: ThemeConfig,
     pub modules: ModulesConfig,
     pub notifications: NotificationsConfig,
+    pub status_pill: StatusPillConfig,
     pub recorder: RecorderConfig,
 }
 
@@ -314,6 +333,10 @@ media = false              # Desactivado por defecto (lo maneja Punchi Dock)
 [notifications]
 window_attention = true    # Avisar cuando una ventana pide atención (apps sin notificaciones)
 attention_exclude = []     # app_id a ignorar, p. ej. ["org.kde.konsole"]
+
+[status_pill]
+enabled = true             # Píldora de estado arriba a la derecha (red, volumen, batería)
+offset_x = 8               # Distancia al borde derecho (px lógicos)
 
 [recorder]
 enabled = true

@@ -58,7 +58,10 @@ Reglas de robustez que aplican a todas las sub-fases:
   - `restore`: detiene `plasmashell`, repone los archivos del último backup y lo vuelve a arrancar.
 - Nada se retira automáticamente: `hide` solo se ejecuta a mano en 8.6.
 
-### 8.1 — Status pill (segunda superficie)
+### 8.1 — Status pill (segunda superficie) ✅
+
+> Hecho: superficie `isle-status` arriba a la derecha (red de NetworkManager, volumen, batería, luna de No molestar), se redibuja solo cuando cambia lo que muestra, se oculta en pantalla completa y un clic abre la isla (pestaña Control desde 8.2). Coste en reposo: el vigilante de red escucha solo las interfaces y el punto de acceso que se muestran y relee únicamente si cambia el número de barras (~0,1 wakeups/s).
+
 
 - Segunda `IslandSurface` anclada arriba a la derecha (`[status_pill]` en `config.toml`: `enabled`, `offset_x`, `offset_y`), mismo blur y estilo cristal.
 - Indicadores: Wi-Fi/ethernet (intensidad), volumen (o silenciado), batería con % y carga, luna si No molestar.
