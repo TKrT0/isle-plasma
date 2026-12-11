@@ -1412,8 +1412,12 @@ impl IslandState {
                         return self.handle_hit_action(action, now);
                     }
                     // Click on a notification alert's body: its default action or its window.
+                    // Internal alerts (USB, agents…) have no app to act on: keep expanding.
                     if self.mode == IslandMode::Transient
-                        && let Some(id) = self.transient_record().map(|r| r.id)
+                        && let Some(id) = self
+                            .transient_record()
+                            .filter(|r| r.desktop_entry.is_some() || r.server_id.is_some())
+                            .map(|r| r.id)
                     {
                         return self.handle_hit_action(HitAction::FocusNotification(id), now);
                     }
@@ -1587,6 +1591,8 @@ impl IslandState {
             }
             IslandCommand::TriggerTransient(event, ttl) => {
                 self.transient = Some((event, now + ttl));
+                // A paused alert's time left belongs to it, not to what replaces it.
+                self.transient_paused = None;
                 if self.mode != IslandMode::Expanded {
                     self.mode = IslandMode::Transient;
                 }
@@ -1727,6 +1733,22 @@ impl IslandState {
                 else {
                     return false;
                 };
+                // The alert on screen shows this record: refresh its text too.
+                if let Some((
+                    TransientEvent::Notification {
+                        app,
+                        summary,
+                        body,
+                        record_id: Some(id),
+                    },
+                    _,
+                )) = &mut self.transient
+                    && *id == record.id
+                {
+                    app.clone_from(&record.app);
+                    summary.clone_from(&record.summary);
+                    body.clone_from(&record.body);
+                }
                 *slot = record;
                 self.sync_mode_and_targets();
                 true
@@ -1920,6 +1942,7 @@ impl IslandState {
                                 },
                                 now + NOTIFICATION_PEEK,
                             ));
+                            self.transient_paused = None;
                             self.mode = IslandMode::Transient;
                         }
                     }
@@ -2744,5 +2767,63 @@ mod tests {
         assert_eq!(st.recent_notifications.len(), 1);
         assert_eq!(st.recent_notifications[0].summary, "50 %");
         assert!(st.transient.is_none());
+    }
+
+    #[test]
+    fn update_refreshes_the_visible_alert() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        st.apply(IslandCommand::PushNotification(note(1, "dl")), t0);
+        let mut r = note(1, "dl");
+        r.summary = "60 %".into();
+        st.apply(IslandCommand::UpdateNotification(r), t0);
+        match &st.transient {
+            Some((TransientEvent::Notification { summary, .. }, _)) => assert_eq!(summary, "60 %"),
+            other => panic!("expected the alert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn osd_does_not_inherit_paused_alert_time() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        st.apply(IslandCommand::PushNotification(note(1, "a")), t0);
+        let (cx, cy) = pill_center(&st);
+        st.apply(IslandCommand::PointerMove(cx, cy), t0);
+        st.apply(
+            IslandCommand::TriggerTransient(
+                TransientEvent::Volume {
+                    percent: 50,
+                    muted: false,
+                },
+                Duration::from_secs(1),
+            ),
+            t0,
+        );
+        st.apply(IslandCommand::PointerLeave, t0);
+        st.tick(0.016, t0 + Duration::from_millis(1100));
+        assert!(st.transient.is_none());
+    }
+
+    #[test]
+    fn clicking_an_internal_alert_still_expands() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        let r = NotificationRecord {
+            id: 1,
+            app: "USB".into(),
+            summary: "Memoria conectada".into(),
+            ..Default::default()
+        };
+        st.apply(IslandCommand::PushNotification(r), t0);
+        for i in 1..=30 {
+            st.tick(0.016, t0 + Duration::from_millis(16 * i));
+        }
+        let (cx, cy) = pill_center(&st);
+        st.apply(
+            IslandCommand::LeftClick(cx, cy),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(st.mode, IslandMode::Expanded);
     }
 }
