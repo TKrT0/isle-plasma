@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+/// How long the charging / live-mic orb breathes after its cause appears before it
+/// settles into a still glow (recording and pointer hover keep it breathing).
+const PULSE_SETTLE: Duration = Duration::from_secs(8);
+/// Seconds the breathing amplitude takes to ease in or out.
+const PULSE_FADE_SECS: f32 = 1.2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandMode {
     Idle,
@@ -355,6 +361,12 @@ pub struct IslandState {
     pub hover_cards: Vec<(f32, f32, f32, f32)>,
     last_hover_sig: (Option<usize>, Option<usize>),
     last_second_tick: Instant,
+    /// (charging, live mic) seen on the last tick, to detect a new pulse cause.
+    pulse_sig: (bool, bool),
+    pulse_window_until: Option<Instant>,
+    pulse_window_open: bool,
+    /// Breathing amplitude in 0..=1 (0 = still glow).
+    pulse_amp: f32,
 }
 
 impl IslandState {
@@ -408,6 +420,10 @@ impl IslandState {
             hover_cards: Vec::new(),
             last_hover_sig: (None, None),
             last_second_tick: Instant::now(),
+            pulse_sig: (false, false),
+            pulse_window_until: None,
+            pulse_window_open: false,
+            pulse_amp: 0.0,
         };
         let (w, h, r, op) = state.target_metrics();
         state.width_spring.snap(w);
@@ -439,8 +455,25 @@ impl IslandState {
             .is_some_and(|b| b.state == BatteryChargeState::Charging)
     }
 
-    /// True while a subtle ambient pulse (breathing charging dot, live mic, or recording) should animate.
+    /// True while the breathing orb must keep redrawing: its cause is visible and it is
+    /// still breathing (recording, hovered, recently started) or easing to rest.
+    /// A settled orb is drawn still, so an idle pill does not wake up 20 times a second.
     pub fn has_ambient_pulse(&self) -> bool {
+        self.ambient_cause()
+            && (self.pulse_wants_motion() || self.pulse_amp > 0.0)
+    }
+
+    /// Breathing amplitude for the renderer: 0 draws the orb still, 1 fully breathing.
+    pub fn pulse_amp(&self) -> f32 {
+        if self.theme.reduced_motion { 0.0 } else { self.pulse_amp }
+    }
+
+    fn pulse_wants_motion(&self) -> bool {
+        self.recording_active.is_some() || self.hovered || self.pulse_window_open
+    }
+
+    /// True while a breathing orb (charging, live mic, or recording) is visible.
+    fn ambient_cause(&self) -> bool {
         if self.theme.reduced_motion
             || (self.fullscreen_hidden && self.config.general.hide_on_fullscreen)
             || self.mode == IslandMode::Expanded
@@ -1184,7 +1217,35 @@ impl IslandState {
             dirty = true;
         }
 
-        // 4. Advance springs & smooth ambient pulse phase
+        // 4. Breathing orb: breathe for PULSE_SETTLE after a new cause, then ease to rest
+        let sig = (
+            self.is_charging(),
+            self.visible_mic_active().is_some() && !self.mic_muted,
+        );
+        if (sig.0 && !self.pulse_sig.0) || (sig.1 && !self.pulse_sig.1) {
+            self.pulse_window_until = Some(now + PULSE_SETTLE);
+        }
+        self.pulse_sig = sig;
+        self.pulse_window_open = self.pulse_window_until.is_some_and(|until| now < until);
+        if !self.pulse_window_open {
+            self.pulse_window_until = None;
+        }
+        if self.ambient_cause() {
+            let target = if self.pulse_wants_motion() { 1.0 } else { 0.0 };
+            if self.pulse_amp != target {
+                let step = dt_secs.clamp(0.0, 0.1) / PULSE_FADE_SECS;
+                self.pulse_amp = if target > self.pulse_amp {
+                    (self.pulse_amp + step).min(1.0)
+                } else {
+                    (self.pulse_amp - step).max(0.0)
+                };
+                dirty = true;
+            }
+        } else {
+            self.pulse_amp = 0.0;
+        }
+
+        // 5. Advance springs & smooth ambient pulse phase
         if self.has_ambient_pulse() || self.is_animating() {
             self.anim_time = (self.anim_time + dt_secs.clamp(0.0, 0.1)) % 3600.0;
         }
@@ -1244,5 +1305,52 @@ mod tests {
 
         st.apply(IslandCommand::Escape, t0);
         assert_eq!(st.mode, IslandMode::Idle);
+    }
+
+    #[test]
+    fn charging_orb_breathes_then_settles_still() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        st.battery = Some(BatteryStatus {
+            percent: 40,
+            state: BatteryChargeState::Charging,
+        });
+        st.tick(0.05, t0);
+        assert!(st.has_ambient_pulse(), "a new charging cause should breathe");
+
+        // Past the settle window and the fade-out, the orb rests and stops waking.
+        let mut t = t0;
+        for _ in 0..400 {
+            t += Duration::from_millis(50);
+            st.tick(0.05, t);
+        }
+        assert!(!st.has_ambient_pulse(), "settled orb must not keep redrawing");
+        assert_eq!(st.pulse_amp(), 0.0);
+        assert!(st.next_maintenance_delay(t) > Duration::from_millis(50));
+
+        // Hovering brings the breath back while the cause is still there.
+        st.hovered = true;
+        st.tick(0.05, t + Duration::from_millis(50));
+        assert!(st.has_ambient_pulse());
+    }
+
+    #[test]
+    fn recording_orb_keeps_breathing() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        st.recording_active = Some(RecordingStatus {
+            backend: "obs".into(),
+            label: "OBS".into(),
+            elapsed_secs: 0,
+            paused: false,
+            can_pause: true,
+            replay_active: false,
+        });
+        let mut t = t0;
+        for _ in 0..400 {
+            t += Duration::from_millis(50);
+            st.tick(0.05, t);
+        }
+        assert!(st.has_ambient_pulse());
     }
 }

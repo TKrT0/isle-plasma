@@ -482,7 +482,7 @@ impl Renderer {
                 2.6,
                 alpha,
                 scale,
-                theme.reduced_motion,
+                state.pulse_amp(),
             );
         }
     }
@@ -513,7 +513,7 @@ impl Renderer {
                 2.6,
                 alpha,
                 scale,
-                theme.reduced_motion,
+                state.pulse_amp(),
             );
         }
 
@@ -533,7 +533,7 @@ impl Renderer {
                 1.5,
                 alpha,
                 scale,
-                theme.reduced_motion || rec.paused,
+                if rec.paused { 0.0 } else { state.pulse_amp() },
             );
             let mins = rec.elapsed_secs / 60;
             let secs = rec.elapsed_secs % 60;
@@ -722,7 +722,7 @@ impl Renderer {
                     2.0,
                     alpha,
                     scale,
-                    theme.reduced_motion,
+                    state.pulse_amp(),
                 );
                 self.draw_cached_icon(
                     pixmap,
@@ -827,11 +827,10 @@ impl Renderer {
                     ring_col.with_alpha(alpha),
                 );
                 // 22px inner lit badge (gently pulses when actively charging)
-                let badge_pulse = if charging && !theme.reduced_motion {
-                    0.20 + 0.14 * (0.5 - 0.5 * (state.anim_time * TAU / 2.2).cos())
-                } else {
-                    0.24
-                };
+                let badge_amp = if charging { state.pulse_amp() } else { 0.0 };
+                let badge_pulse = 0.24
+                    + (0.20 + 0.14 * (0.5 - 0.5 * (state.anim_time * TAU / 2.2).cos()) - 0.24)
+                        * badge_amp;
                 draw_circle(
                     pixmap,
                     badge_cx * scale,
@@ -3819,7 +3818,7 @@ fn smoothstep(t: f32) -> f32 {
 }
 
 /// Draws a silky sinusoidal breathing orb (outer soft halo + mid bloom + bright core).
-/// Falls back to a calm static dot when `reduced_motion` is enabled.
+/// Rests as a calm static dot when `amp` is 0 (settled orb or reduced motion).
 #[allow(clippy::too_many_arguments)]
 fn draw_breathing_dot(
     pixmap: &mut Pixmap,
@@ -3831,12 +3830,14 @@ fn draw_breathing_dot(
     period_secs: f32,
     alpha: f32,
     scale: f32,
-    reduced_motion: bool,
+    amp: f32,
 ) {
-    let breath = if reduced_motion || period_secs <= 0.0 {
+    // `amp` blends between the calm static glow (0) and the full breath (1).
+    let breath = if amp <= 0.0 || period_secs <= 0.0 {
         0.55
     } else {
-        0.5 - 0.5 * (anim_time * TAU / period_secs).cos()
+        let wave = 0.5 - 0.5 * (anim_time * TAU / period_secs).cos();
+        0.55 + (wave - 0.55) * amp.min(1.0)
     };
 
     // Soft expanding outer halo
