@@ -7,8 +7,8 @@ pub mod storage;
 pub mod theme;
 
 pub use config::{
-    Config, IdleMode, LayerKind, ModulesConfig, PositionAnchor, PositionConfig, RecorderBackend,
-    RecorderConfig, ThemeConfig, ThemePreset,
+    Config, IdleMode, LayerKind, ModulesConfig, NotificationsConfig, PositionAnchor,
+    PositionConfig, RecorderBackend, RecorderConfig, ThemeConfig, ThemePreset,
 };
 pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};
 pub use motion::{CubicBezier, Spring1D};

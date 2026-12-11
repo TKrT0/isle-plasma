@@ -211,6 +211,24 @@ pub enum RecorderBackend {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct NotificationsConfig {
+    /// Alert when a window demands attention (apps that send no notifications).
+    pub window_attention: bool,
+    /// App ids whose attention requests are ignored, e.g. `org.kde.konsole`.
+    pub attention_exclude: Vec<String>,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            window_attention: true,
+            attention_exclude: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RecorderConfig {
     pub enabled: bool,
     pub backend: RecorderBackend,
@@ -244,6 +262,7 @@ pub struct Config {
     pub position: PositionConfig,
     pub theme: ThemeConfig,
     pub modules: ModulesConfig,
+    pub notifications: NotificationsConfig,
     pub recorder: RecorderConfig,
 }
 
@@ -291,6 +310,10 @@ tasks = true
 calendar = true
 usage = true
 media = false              # Desactivado por defecto (lo maneja Punchi Dock)
+
+[notifications]
+window_attention = true    # Avisar cuando una ventana pide atención (apps sin notificaciones)
+attention_exclude = []     # app_id a ignorar, p. ej. ["org.kde.konsole"]
 
 [recorder]
 enabled = true

@@ -76,12 +76,21 @@ use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_w
 const PLASMA_STATE_ACTIVE: u32 = 1 << 0;
 const PLASMA_STATE_MINIMIZED: u32 = 1 << 1;
 const PLASMA_STATE_FULLSCREEN: u32 = 1 << 3;
+const PLASMA_STATE_DEMANDS_ATTENTION: u32 = 1 << 7;
+/// One attention alert per window at most this often.
+const ATTENTION_DEBOUNCE: Duration = Duration::from_secs(30);
+/// A window's attention request is dropped when its app just sent a real notification.
+const ATTENTION_AFTER_NOTIFICATION: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct TrackedWindow {
     active: bool,
     minimized: bool,
     fullscreen: bool,
+    demands_attention: bool,
+    app_id: String,
+    title: String,
+    last_attention_at: Option<Instant>,
 }
 
 pub struct IsleApp {
@@ -132,6 +141,9 @@ pub struct IsleApp {
     next_volatile_notification_id: i64,
     /// Accumulated wheel/touchpad delta; one step per 15 units (a wheel notch).
     scroll_accum: f64,
+    /// Last real notification (when, app name, desktop entry), to skip a duplicate
+    /// attention alert from the same app.
+    last_notification: Option<(Instant, String, Option<String>)>,
     _config_watcher: Option<ConfigWatcher>,
 }
 
@@ -310,6 +322,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         notification_store,
         next_volatile_notification_id: -1,
         scroll_accum: 0.0,
+        last_notification: None,
         _config_watcher: config_watcher,
     };
 
@@ -532,6 +545,7 @@ impl IsleApp {
                 body,
                 desktop_entry,
             } => {
+                self.last_notification = Some((Instant::now(), app.clone(), desktop_entry.clone()));
                 self.push_notification(app, summary, body, desktop_entry, qh);
             }
             SystemEvent::ClipboardUpdated(items) => {
@@ -627,6 +641,9 @@ impl IsleApp {
                     agy.request_refresh(force);
                 }
             }
+            if let Some(record) = self.state.pending_focus.take() {
+                self.focus_notification_window(&record);
+            }
             if let Some(action) = self.state.pending_recorder_action.take() {
                 self.recorder.send_action(action);
             }
@@ -707,6 +724,61 @@ impl IsleApp {
             }
         });
         self.apply_command(IslandCommand::PushNotification(record), qh);
+    }
+
+    /// Raises (and unminimizes) the window that best matches a clicked notification.
+    fn focus_notification_window(&mut self, record: &NotificationRecord) {
+        let best = self
+            .tracked_windows
+            .iter()
+            .map(|(key, (win, w))| {
+                let score = crate::windows::match_score(
+                    &w.app_id,
+                    &w.title,
+                    record.desktop_entry.as_deref(),
+                    &record.app,
+                );
+                (score, *key, win)
+            })
+            .filter(|(score, _, _)| *score > 0)
+            .max_by_key(|(score, key, _)| (*score, *key));
+        match best {
+            Some((_, _, win)) => win.set_state(
+                PLASMA_STATE_ACTIVE | PLASMA_STATE_MINIMIZED,
+                PLASMA_STATE_ACTIVE,
+            ),
+            None => debug!(app = %record.app, "no window matches the clicked notification"),
+        }
+    }
+
+    /// A window started demanding attention: show it like a notification, unless the
+    /// user excluded the app or the same app has just sent a real notification.
+    fn on_window_attention(&mut self, app_id: String, title: String, qh: &QueueHandle<Self>) {
+        let cfg = &self.state.config.notifications;
+        if !cfg.window_attention
+            || (app_id.is_empty() && title.trim().is_empty())
+            || cfg
+                .attention_exclude
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&app_id))
+        {
+            return;
+        }
+        if let Some((at, app, entry)) = &self.last_notification
+            && at.elapsed() < ATTENTION_AFTER_NOTIFICATION
+            && crate::windows::match_score(&app_id, &title, entry.as_deref(), app) >= 2
+        {
+            return;
+        }
+        let app = crate::windows::pretty_app_name(&app_id, &title);
+        let desktop_entry = (!app_id.is_empty()).then_some(app_id);
+        self.push_notification(
+            app,
+            "Requiere tu atención".to_string(),
+            title,
+            desktop_entry,
+            qh,
+        );
     }
 
     fn ensure_data_control_device(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<Self>) {
@@ -1243,12 +1315,39 @@ impl Dispatch<OrgKdePlasmaWindow, u32> for IsleApp {
     ) {
         match event {
             org_kde_plasma_window::Event::StateChanged { flags } => {
+                let mut attention = None;
                 if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
                     tracked.active = (flags & PLASMA_STATE_ACTIVE) != 0;
                     tracked.minimized = (flags & PLASMA_STATE_MINIMIZED) != 0;
                     tracked.fullscreen = (flags & PLASMA_STATE_FULLSCREEN) != 0;
+                    let demands = (flags & PLASMA_STATE_DEMANDS_ATTENTION) != 0;
+                    let now = Instant::now();
+                    if demands
+                        && !tracked.demands_attention
+                        && !tracked.active
+                        && tracked
+                            .last_attention_at
+                            .is_none_or(|at| now.duration_since(at) >= ATTENTION_DEBOUNCE)
+                    {
+                        tracked.last_attention_at = Some(now);
+                        attention = Some((tracked.app_id.clone(), tracked.title.clone()));
+                    }
+                    tracked.demands_attention = demands;
                 }
                 state.recompute_fullscreen(qh);
+                if let Some((app_id, title)) = attention {
+                    state.on_window_attention(app_id, title, qh);
+                }
+            }
+            org_kde_plasma_window::Event::AppIdChanged { app_id } => {
+                if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
+                    tracked.app_id = app_id;
+                }
+            }
+            org_kde_plasma_window::Event::TitleChanged { title } => {
+                if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
+                    tracked.title = title;
+                }
             }
             org_kde_plasma_window::Event::Unmapped => {
                 if let Some((win, _)) = state.tracked_windows.remove(window_key) {

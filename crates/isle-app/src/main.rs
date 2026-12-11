@@ -5,6 +5,7 @@ mod renderer;
 mod snapshot_tests;
 mod surface;
 mod wayland;
+mod windows;
 
 use isle_core::{Config, ResolvedTheme};
 use tracing::info;
