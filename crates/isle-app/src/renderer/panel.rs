@@ -68,6 +68,35 @@ struct Bridge {
     neck: f32,
 }
 
+impl Bridge {
+    fn mid_y(&self) -> f32 {
+        (self.a.y * 2.0 + self.a.height + self.b.y * 2.0 + self.b.height) * 0.25
+    }
+    /// Control points of the concave top / bottom quadratics: their middle sits `neck`
+    /// from the centre line (control = 2·mid − ends/2).
+    fn top_ctrl(&self) -> f32 {
+        2.0 * (self.mid_y() - self.neck) - (self.a.y + self.b.y) * 0.5
+    }
+    fn bottom_ctrl(&self) -> f32 {
+        2.0 * (self.mid_y() + self.neck)
+            - (self.a.y + self.a.height + self.b.y + self.b.height) * 0.5
+    }
+    fn quad(a: f32, c: f32, b: f32, u: f32) -> f32 {
+        (1.0 - u) * (1.0 - u) * a + 2.0 * u * (1.0 - u) * c + u * u * b
+    }
+    fn top(&self, u: f32) -> f32 {
+        Self::quad(self.a.y, self.top_ctrl(), self.b.y, u)
+    }
+    fn bottom(&self, u: f32) -> f32 {
+        Self::quad(
+            self.a.y + self.a.height,
+            self.bottom_ctrl(),
+            self.b.y + self.b.height,
+            u,
+        )
+    }
+}
+
 fn bridges(shapes: &[PillRect]) -> Vec<Bridge> {
     shapes
         .windows(2)
@@ -90,25 +119,43 @@ fn bridges(shapes: &[PillRect]) -> Vec<Bridge> {
 }
 
 /// Blur region for the panel: the shapes and necks, inset 1 px so the region's pixel
-/// staircase always hides under the anti-aliased edge of the fill.
+/// staircase hides under the anti-aliased edge of the fill. Edges where neighbours touch
+/// are not inset (that would open a seam), and a neck is covered by thin slices following
+/// its curved edges.
 pub fn panel_blur_shapes(shapes: &[PillRect]) -> Vec<PillRect> {
-    let inset = |p: PillRect| PillRect {
-        x: p.x + 1.0,
-        y: p.y + 1.0,
-        width: (p.width - 2.0).max(0.0),
-        height: (p.height - 2.0).max(0.0),
-        radius: (p.radius - 1.0).max(0.0),
-    };
-    let mut out: Vec<PillRect> = shapes.iter().map(|&p| inset(p)).collect();
+    let n = shapes.len();
+    let touches = |i: usize| i + 1 < n && shapes[i + 1].x - (shapes[i].x + shapes[i].width) <= 0.5;
+    let mut out: Vec<PillRect> = (0..n)
+        .map(|i| {
+            let p = shapes[i];
+            let l = if i > 0 && touches(i - 1) { 0.0 } else { 1.0 };
+            let r = if touches(i) { 0.0 } else { 1.0 };
+            PillRect {
+                x: p.x + l,
+                y: p.y + 1.0,
+                width: (p.width - l - r).max(0.0),
+                height: (p.height - 2.0).max(0.0),
+                radius: (p.radius - 1.0).max(0.0),
+            }
+        })
+        .collect();
+    const SLICES: usize = 12;
     for br in bridges(shapes) {
-        let cy = (br.a.y + br.a.height * 0.5 + br.b.y + br.b.height * 0.5) * 0.5;
-        out.push(inset(PillRect {
-            x: br.x0,
-            y: cy - br.neck,
-            width: br.x1 - br.x0,
-            height: br.neck * 2.0,
-            radius: 0.0,
-        }));
+        for k in 0..SLICES {
+            let (u0, u1) = (k as f32 / SLICES as f32, (k + 1) as f32 / SLICES as f32);
+            let top = br.top(u0).max(br.top(u1)) + 1.0;
+            let bot = br.bottom(u0).min(br.bottom(u1)) - 1.0;
+            if bot > top {
+                let x = br.x0 + (br.x1 - br.x0) * u0;
+                out.push(PillRect {
+                    x,
+                    y: top,
+                    width: (br.x1 - br.x0) / SLICES as f32 + 0.5,
+                    height: bot - top,
+                    radius: 0.0,
+                });
+            }
+        }
     }
     out
 }
@@ -128,43 +175,59 @@ impl Renderer {
             dst_argb8888.fill(0);
             return None;
         };
-        // One path, filled once: overlapping capsules and necks never double the glass.
-        let mut pb = PathBuilder::new();
-        for s in shapes {
-            append_rounded_rect(
-                &mut pb,
-                s.x * scale,
-                s.y * scale,
-                s.width * scale,
-                s.height * scale,
-                s.radius * scale,
+        // Painted opaque on a layer, then laid down once with the glass's alpha, so
+        // overlapping capsules and necks never double it (or cancel out).
+        if let Some(mut layer) = Pixmap::new(buf_w, buf_h) {
+            let solid = Rgba {
+                a: 255,
+                ..theme.surface
+            };
+            for (i, s) in shapes.iter().enumerate() {
+                // Reach 1 px into a touching neighbour: two anti-aliased edges meeting
+                // mid-pixel would leave a faint seam (overlap is harmless on this layer).
+                let overlap = shapes
+                    .get(i + 1)
+                    .is_some_and(|n| n.x - (s.x + s.width) <= 0.5);
+                if let Some(p) = rounded_rect_path(
+                    s.x * scale,
+                    s.y * scale,
+                    (s.width + if overlap { 1.0 } else { 0.0 }) * scale,
+                    s.height * scale,
+                    s.radius * scale,
+                ) {
+                    fill_path(&mut layer, &p, solid);
+                }
+            }
+            for br in bridges(shapes) {
+                let xm = (br.x0 + br.x1) * 0.5;
+                let (ta, tb) = (br.a.y, br.b.y);
+                let (ba, bb) = (br.a.y + br.a.height, br.b.y + br.b.height);
+                let mut pb = PathBuilder::new();
+                pb.move_to(br.x0 * scale, ta * scale);
+                pb.quad_to(xm * scale, br.top_ctrl() * scale, br.x1 * scale, tb * scale);
+                pb.line_to(br.x1 * scale, bb * scale);
+                pb.quad_to(
+                    xm * scale,
+                    br.bottom_ctrl() * scale,
+                    br.x0 * scale,
+                    ba * scale,
+                );
+                pb.close();
+                if let Some(p) = pb.finish() {
+                    fill_path(&mut layer, &p, solid);
+                }
+            }
+            pixmap.draw_pixmap(
+                0,
+                0,
+                layer.as_ref(),
+                &tiny_skia::PixmapPaint {
+                    opacity: theme.surface.a as f32 / 255.0,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
             );
-        }
-        for br in bridges(shapes) {
-            // Concave top and bottom edges: quadratic curves whose middle sits `neck` from
-            // the centre line (control point = 2·mid − ends/2).
-            let (ta, tb) = (br.a.y, br.b.y);
-            let (ba, bb) = (br.a.y + br.a.height, br.b.y + br.b.height);
-            let cy = (ta + ba + tb + bb) * 0.25;
-            let xm = (br.x0 + br.x1) * 0.5;
-            pb.move_to(br.x0 * scale, ta * scale);
-            pb.quad_to(
-                xm * scale,
-                (2.0 * (cy - br.neck) - (ta + tb) * 0.5) * scale,
-                br.x1 * scale,
-                tb * scale,
-            );
-            pb.line_to(br.x1 * scale, bb * scale);
-            pb.quad_to(
-                xm * scale,
-                (2.0 * (cy + br.neck) - (ba + bb) * 0.5) * scale,
-                br.x0 * scale,
-                ba * scale,
-            );
-            pb.close();
-        }
-        if let Some(p) = pb.finish() {
-            fill_path(&mut pixmap, &p, theme.surface);
         }
         // A hairline along the bottom once it is a bar, so it reads against light windows.
         if let [bar] = shapes
