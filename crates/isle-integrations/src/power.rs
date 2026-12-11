@@ -365,7 +365,7 @@ async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifica
                     summary,
                     body_raw,
                     _actions,
-                    _hints,
+                    hints,
                     _timeout,
                 )) = body.deserialize::<NotifyArgs>()
                 {
@@ -378,10 +378,17 @@ async fn watch_kde_dbus_monitor(sink: EventSink, watch_osd: bool, watch_notifica
                     let clean_body = clean_notification_text(&body_raw);
                     if !clean_summary.is_empty() || !clean_body.is_empty() {
                         debug!(%app, summary = %clean_summary, "notification intercepted (monitor mode)");
+                        let desktop_entry = hints
+                            .get("desktop-entry")
+                            .and_then(|v| <&str>::try_from(v).ok())
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_string);
                         sink(SystemEvent::Notification {
                             app,
                             summary: clean_summary,
                             body: clean_body,
+                            desktop_entry,
                         });
                     }
                 }

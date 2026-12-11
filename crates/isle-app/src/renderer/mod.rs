@@ -56,6 +56,8 @@ enum CachedIconId {
     Image,
     File,
     TextLines,
+    Moon,
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

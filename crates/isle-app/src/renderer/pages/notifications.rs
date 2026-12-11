@@ -1,6 +1,7 @@
 //! Notifications tab (recent notification cards).
 
 use super::*;
+use isle_core::NOTIFICATION_PAGE_ROWS;
 
 impl Renderer {
     /// 1:1 replica of `notifications.webp`:
@@ -33,19 +34,21 @@ impl Renderer {
             scale,
         );
 
+        // Header actions, right to left: Clear (when there is something) and Do Not Disturb.
+        let btn_h = 24.0;
+        let mut right = x + w;
         if !state.recent_notifications.is_empty() {
             let clear_w = 56.0;
-            let clear_h = 24.0;
-            let clear_x = x + w - clear_w;
+            let clear_x = right - clear_w;
             let clear_hover = pointer.is_some_and(|(px, py)| {
-                px >= clear_x && px <= clear_x + clear_w && py >= y && py <= y + clear_h
+                px >= clear_x && px <= clear_x + clear_w && py >= y && py <= y + btn_h
             });
             draw_frosted_button(
                 pixmap,
                 clear_x,
                 y,
                 clear_w,
-                clear_h,
+                btn_h,
                 clear_hover,
                 theme,
                 alpha,
@@ -65,10 +68,61 @@ impl Renderer {
                 x: clear_x,
                 y,
                 width: clear_w,
-                height: clear_h,
+                height: btn_h,
                 action: HitAction::ClearNotifications,
             });
+            right = clear_x - 6.0;
         }
+
+        let dnd_w = if state.dnd { 104.0 } else { 30.0 };
+        let dnd_x = right - dnd_w;
+        let dnd_hover = pointer.is_some_and(|(px, py)| {
+            px >= dnd_x && px <= dnd_x + dnd_w && py >= y && py <= y + btn_h
+        });
+        if state.dnd {
+            // Lit pill while Do Not Disturb is on, so its state reads at a glance.
+            if let Some(pp) = rounded_rect_path(
+                dnd_x * scale,
+                y * scale,
+                dnd_w * scale,
+                btn_h * scale,
+                12.0 * scale,
+            ) {
+                let a = if dnd_hover { 0.62 } else { 0.48 };
+                fill_path(pixmap, &pp, theme.signal_blue.with_alpha(a * alpha));
+            }
+        } else {
+            draw_frosted_button(
+                pixmap, dnd_x, y, dnd_w, btn_h, dnd_hover, theme, alpha, scale,
+            );
+        }
+        self.draw_cached_icon(
+            pixmap,
+            CachedIconId::Moon,
+            (dnd_x + 15.0) * scale,
+            (y + btn_h * 0.5) * scale,
+            12.5 * scale,
+            Rgba::rgb(255, 255, 255).with_alpha(if state.dnd { alpha } else { 0.82 * alpha }),
+        );
+        if state.dnd {
+            self.draw_text(
+                pixmap,
+                "No molestar",
+                dnd_x + 27.0,
+                y + 5.0,
+                11.5,
+                true,
+                theme.text_primary.with_alpha(alpha),
+                scale,
+            );
+        }
+        hits.targets.push(HitTarget {
+            x: dnd_x,
+            y,
+            width: dnd_w,
+            height: btn_h,
+            action: HitAction::ToggleDnd,
+        });
 
         if state.recent_notifications.is_empty() {
             self.draw_text(
@@ -83,7 +137,11 @@ impl Renderer {
             );
             self.draw_text(
                 pixmap,
-                "Modo Monitor activo — las alertas entrantes aparecerán aquí",
+                if state.dnd {
+                    "No molestar activo: se guardan aquí sin avisarte"
+                } else {
+                    "Modo Monitor activo: las alertas entrantes aparecerán aquí"
+                },
                 x,
                 y + 66.0,
                 11.2,
@@ -98,11 +156,42 @@ impl Renderer {
         let card_gap = 6.0;
         let start_y = y + 32.0;
 
-        for (i, n) in state.recent_notifications.iter().take(2).enumerate() {
+        let total = state.recent_notifications.len();
+        let first = state
+            .notif_scroll
+            .min(total.saturating_sub(NOTIFICATION_PAGE_ROWS));
+        for (i, n) in state
+            .recent_notifications
+            .iter()
+            .skip(first)
+            .take(NOTIFICATION_PAGE_ROWS)
+            .enumerate()
+        {
             let cy = start_y + (i as f32) * (card_h + card_gap);
             hits.cards.push((x, cy, w, card_h));
             let hov = pointer
                 .is_some_and(|(px, py)| px >= x && px <= x + w && py >= cy && py <= cy + card_h);
+            // Hovered card: an × dismisses it (registered first so it wins over the card),
+            // a click anywhere else on the card opens the app that sent it.
+            let close_size = 22.0;
+            let close_x = x + w - close_size - 8.0;
+            let close_y = cy + 8.0;
+            if hov {
+                hits.targets.push(HitTarget {
+                    x: close_x,
+                    y: close_y,
+                    width: close_size,
+                    height: close_size,
+                    action: HitAction::DismissNotification(n.id),
+                });
+            }
+            hits.targets.push(HitTarget {
+                x,
+                y: cy,
+                width: w,
+                height: card_h,
+                action: HitAction::FocusNotification(n.id),
+            });
             let bg = if hov {
                 theme.glass_card_hover
             } else {
@@ -166,16 +255,83 @@ impl Renderer {
                     scale,
                 );
             }
-            self.draw_text(
-                pixmap,
-                &n.time_label,
-                x + w - 44.0,
-                cy + 10.0,
-                10.8,
-                false,
-                theme.text_secondary.with_alpha(0.72 * alpha),
-                scale,
-            );
+            if hov {
+                let close_hover = pointer.is_some_and(|(px, py)| {
+                    px >= close_x
+                        && px <= close_x + close_size
+                        && py >= close_y
+                        && py <= close_y + close_size
+                });
+                if close_hover
+                    && let Some(cp) = PathBuilder::from_circle(
+                        (close_x + close_size * 0.5) * scale,
+                        (close_y + close_size * 0.5) * scale,
+                        close_size * 0.5 * scale,
+                    )
+                {
+                    fill_path(
+                        pixmap,
+                        &cp,
+                        Rgba::rgb(255, 255, 255).with_alpha(0.14 * alpha),
+                    );
+                }
+                self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::Close,
+                    (close_x + close_size * 0.5) * scale,
+                    (close_y + close_size * 0.5) * scale,
+                    12.0 * scale,
+                    theme.text_primary.with_alpha(0.86 * alpha),
+                );
+            } else {
+                self.draw_text(
+                    pixmap,
+                    &n.time_label,
+                    x + w - 44.0,
+                    cy + 10.0,
+                    10.8,
+                    false,
+                    theme.text_secondary.with_alpha(0.72 * alpha),
+                    scale,
+                );
+            }
+        }
+
+        // Slim scroll indicator when the history is longer than the visible cards.
+        if total > NOTIFICATION_PAGE_ROWS {
+            let track_h = NOTIFICATION_PAGE_ROWS as f32 * card_h
+                + (NOTIFICATION_PAGE_ROWS as f32 - 1.0) * card_gap;
+            let track_x = x + w + 5.0;
+            let thumb_h = (track_h * NOTIFICATION_PAGE_ROWS as f32 / total as f32).max(14.0);
+            let travel = track_h - thumb_h;
+            let max_first = (total - NOTIFICATION_PAGE_ROWS) as f32;
+            let thumb_y = start_y + travel * (first as f32 / max_first);
+            if let Some(tp) = rounded_rect_path(
+                track_x * scale,
+                start_y * scale,
+                2.0 * scale,
+                track_h * scale,
+                1.0 * scale,
+            ) {
+                fill_path(
+                    pixmap,
+                    &tp,
+                    Rgba::rgb(255, 255, 255).with_alpha(0.08 * alpha),
+                );
+            }
+            if let Some(tp) = rounded_rect_path(
+                track_x * scale,
+                thumb_y * scale,
+                2.0 * scale,
+                thumb_h * scale,
+                1.0 * scale,
+            ) {
+                fill_path(
+                    pixmap,
+                    &tp,
+                    Rgba::rgb(255, 255, 255).with_alpha(0.42 * alpha),
+                );
+            }
         }
     }
 }

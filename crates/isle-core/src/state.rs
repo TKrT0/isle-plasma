@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 const PULSE_SETTLE: Duration = Duration::from_secs(8);
 /// Seconds the breathing amplitude takes to ease in or out.
 const PULSE_FADE_SECS: f32 = 1.2;
+/// Notifications kept in memory and in the SQLite history.
+pub const NOTIFICATION_HISTORY: usize = 50;
+/// Notification cards visible at once on the Notifications page (the rest scroll).
+pub const NOTIFICATION_PAGE_ROWS: usize = 2;
+/// Notifications arriving closer than this are folded into one "N nuevas" alert.
+const NOTIFICATION_BURST_WINDOW: Duration = Duration::from_millis(2500);
+const NOTIFICATION_PEEK: Duration = Duration::from_millis(4500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandMode {
@@ -92,10 +99,14 @@ pub struct ClipboardEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationRecord {
+    /// SQLite row id (negative for records that were not persisted).
+    pub id: i64,
     pub app: String,
     pub summary: String,
     pub body: String,
     pub time_label: String,
+    /// `desktop-entry` hint or app id, used to focus the app's window on click.
+    pub desktop_entry: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -240,6 +251,13 @@ pub enum Activity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationMutation {
+    Delete(i64),
+    Clear,
+    SetDnd(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskMutation {
     Add(String),
     Toggle(i64),
@@ -276,11 +294,10 @@ pub enum IslandCommand {
         status: BatteryStatus,
         show_osd: bool,
     },
-    PushNotification {
-        app: String,
-        summary: String,
-        body: String,
-    },
+    PushNotification(NotificationRecord),
+    SetNotifications(Vec<NotificationRecord>),
+    /// Mouse wheel over the island (positive = down).
+    Scroll(f32),
     UpdateClipboard(Vec<ClipboardEntry>),
     SetTasks(Vec<TaskItem>),
     CalendarStepMonth(i32),
@@ -313,6 +330,9 @@ pub enum HitAction {
     SetClipboardFilter(ClipboardFilter),
     ClearClipboard,
     ClearNotifications,
+    DismissNotification(i64),
+    FocusNotification(i64),
+    ToggleDnd,
     FocusTaskInput,
     ToggleTask(i64),
     DeleteTask(i64),
@@ -370,6 +390,15 @@ pub struct IslandState {
     pub clipboard_filter: ClipboardFilter,
     pub recent_notifications: Vec<NotificationRecord>,
     pub unread_notifications: usize,
+    /// Do Not Disturb: notifications are kept but never pop an alert.
+    pub dnd: bool,
+    pub notif_scroll: usize,
+    pub pending_notification_mutations: Vec<NotificationMutation>,
+    /// Notification whose app window should be focused (resolved by the Wayland layer).
+    pub pending_focus: Option<NotificationRecord>,
+    burst_count: u32,
+    burst_until: Option<Instant>,
+    queued_while_hidden: u32,
     pub pending_clipboard_select: Option<i32>,
     pub pending_clipboard_clear: bool,
     pub clear_confirm_until: Option<Instant>,
@@ -431,6 +460,13 @@ impl IslandState {
             clipboard_filter: ClipboardFilter::All,
             recent_notifications: Vec::new(),
             unread_notifications: 0,
+            dnd: false,
+            notif_scroll: 0,
+            pending_notification_mutations: Vec::new(),
+            pending_focus: None,
+            burst_count: 0,
+            burst_until: None,
+            queued_while_hidden: 0,
             pending_clipboard_select: None,
             pending_clipboard_clear: false,
             clear_confirm_until: None,
@@ -949,31 +985,84 @@ impl IslandState {
                     changed && self.mode == IslandMode::Expanded
                 }
             }
-            IslandCommand::PushNotification { app, summary, body } => {
+            IslandCommand::PushNotification(record) => {
                 if !self.config.modules.notifications {
                     return false;
                 }
-                let time_label = crate::clock::now().format("%H:%M").to_string();
-                self.recent_notifications.insert(
-                    0,
-                    NotificationRecord {
-                        app: app.clone(),
-                        summary: summary.clone(),
-                        body: body.clone(),
-                        time_label,
-                    },
+                let (app, summary, body) = (
+                    record.app.clone(),
+                    record.summary.clone(),
+                    record.body.clone(),
                 );
-                self.recent_notifications.truncate(6);
-                if self.mode != IslandMode::Expanded {
-                    self.unread_notifications = (self.unread_notifications + 1).min(9);
-                    self.transient = Some((
-                        TransientEvent::Notification { app, summary, body },
-                        now + Duration::from_millis(4500),
-                    ));
-                    self.mode = IslandMode::Transient;
-                    self.sync_mode_and_targets();
+                self.recent_notifications.retain(|n| n.id != record.id);
+                self.recent_notifications.insert(0, record);
+                self.recent_notifications.truncate(NOTIFICATION_HISTORY);
+                if self.mode == IslandMode::Expanded {
+                    if self.active_tab == ExpandedTab::Notifications {
+                        self.notif_scroll = 0;
+                    } else {
+                        self.unread_notifications = (self.unread_notifications + 1).min(9);
+                    }
+                    return true;
                 }
+                self.unread_notifications = (self.unread_notifications + 1).min(9);
+                if self.dnd {
+                    return false;
+                }
+                if self.fullscreen_hidden && self.config.general.hide_on_fullscreen {
+                    self.queued_while_hidden += 1;
+                    return false;
+                }
+                let in_burst = self.burst_until.is_some_and(|until| now < until)
+                    && matches!(
+                        self.transient,
+                        Some((TransientEvent::Notification { .. }, _))
+                    );
+                self.burst_count = if in_burst { self.burst_count + 1 } else { 1 };
+                self.burst_until = Some(now + NOTIFICATION_BURST_WINDOW);
+                let event = if self.burst_count >= 3 {
+                    TransientEvent::Notification {
+                        app: "Notificaciones".to_string(),
+                        summary: format!("{} nuevas", self.burst_count),
+                        body: if summary.is_empty() {
+                            app
+                        } else {
+                            format!("{app} · {summary}")
+                        },
+                    }
+                } else {
+                    TransientEvent::Notification { app, summary, body }
+                };
+                self.transient = Some((event, now + NOTIFICATION_PEEK));
+                self.mode = IslandMode::Transient;
+                self.sync_mode_and_targets();
                 true
+            }
+            IslandCommand::SetNotifications(list) => {
+                self.recent_notifications = list;
+                self.recent_notifications.truncate(NOTIFICATION_HISTORY);
+                self.notif_scroll = 0;
+                self.mode == IslandMode::Expanded
+            }
+            IslandCommand::Scroll(dy) => {
+                if self.mode != IslandMode::Expanded
+                    || self.active_tab != ExpandedTab::Notifications
+                    || dy == 0.0
+                {
+                    return false;
+                }
+                let max = self
+                    .recent_notifications
+                    .len()
+                    .saturating_sub(NOTIFICATION_PAGE_ROWS);
+                let next = if dy > 0.0 {
+                    (self.notif_scroll + 1).min(max)
+                } else {
+                    self.notif_scroll.saturating_sub(1)
+                };
+                let changed = next != self.notif_scroll;
+                self.notif_scroll = next;
+                changed
             }
             IslandCommand::UpdateClipboard(items) => {
                 if self.clipboard_items != items {
@@ -1070,6 +1159,26 @@ impl IslandState {
             IslandCommand::SetFullscreen(hidden) => {
                 if self.fullscreen_hidden != hidden {
                     self.fullscreen_hidden = hidden;
+                    // Notifications that arrived over a fullscreen app show as one summary.
+                    if !hidden {
+                        let queued = std::mem::take(&mut self.queued_while_hidden);
+                        if queued > 0 && !self.dnd && self.mode != IslandMode::Expanded {
+                            self.transient = Some((
+                                TransientEvent::Notification {
+                                    app: "Notificaciones".to_string(),
+                                    summary: if queued == 1 {
+                                        "1 nueva".to_string()
+                                    } else {
+                                        format!("{queued} nuevas")
+                                    },
+                                    body: "Llegaron mientras estabas en pantalla completa"
+                                        .to_string(),
+                                },
+                                now + NOTIFICATION_PEEK,
+                            ));
+                            self.mode = IslandMode::Transient;
+                        }
+                    }
                     self.sync_mode_and_targets();
                     true
                 } else {
@@ -1105,6 +1214,38 @@ impl IslandState {
             HitAction::ClearNotifications => {
                 self.recent_notifications.clear();
                 self.unread_notifications = 0;
+                self.notif_scroll = 0;
+                self.pending_notification_mutations
+                    .push(NotificationMutation::Clear);
+                true
+            }
+            HitAction::DismissNotification(id) => {
+                self.recent_notifications.retain(|n| n.id != id);
+                let max = self
+                    .recent_notifications
+                    .len()
+                    .saturating_sub(NOTIFICATION_PAGE_ROWS);
+                self.notif_scroll = self.notif_scroll.min(max);
+                self.pending_notification_mutations
+                    .push(NotificationMutation::Delete(id));
+                true
+            }
+            HitAction::FocusNotification(id) => {
+                let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
+                    return false;
+                };
+                self.pending_focus = Some(record.clone());
+                // The user acted on it: do not let a stale alert reopen the pill.
+                self.transient = None;
+                self.task_input_focused = false;
+                self.mode = IslandMode::Idle;
+                self.sync_mode_and_targets();
+                true
+            }
+            HitAction::ToggleDnd => {
+                self.dnd = !self.dnd;
+                self.pending_notification_mutations
+                    .push(NotificationMutation::SetDnd(self.dnd));
                 true
             }
             HitAction::SelectCalendarDay(d) => {
@@ -1397,5 +1538,94 @@ mod tests {
             st.tick(0.05, t);
         }
         assert!(st.has_ambient_pulse());
+    }
+
+    fn note(id: i64, app: &str) -> NotificationRecord {
+        NotificationRecord {
+            id,
+            app: app.to_string(),
+            summary: format!("mensaje {id}"),
+            body: String::new(),
+            time_label: "09:41".to_string(),
+            desktop_entry: Some(format!("org.{app}")),
+        }
+    }
+
+    #[test]
+    fn dnd_keeps_notifications_without_alerting() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        st.dnd = true;
+        st.apply(IslandCommand::PushNotification(note(1, "discord")), t0);
+        assert!(st.transient.is_none());
+        assert_eq!(st.recent_notifications.len(), 1);
+        assert_eq!(st.unread_notifications, 1);
+    }
+
+    #[test]
+    fn notification_burst_folds_into_one_alert() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        for i in 1..=4 {
+            st.apply(
+                IslandCommand::PushNotification(note(i, "chat")),
+                t0 + Duration::from_millis(300 * i as u64),
+            );
+        }
+        match &st.transient {
+            Some((TransientEvent::Notification { summary, .. }, _)) => {
+                assert_eq!(summary, "4 nuevas")
+            }
+            other => panic!("expected a burst alert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fullscreen_queues_notifications_into_a_summary() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        st.apply(IslandCommand::SetFullscreen(true), t0);
+        st.apply(IslandCommand::PushNotification(note(1, "a")), t0);
+        st.apply(IslandCommand::PushNotification(note(2, "b")), t0);
+        assert!(st.transient.is_none());
+        st.apply(IslandCommand::SetFullscreen(false), t0);
+        match &st.transient {
+            Some((TransientEvent::Notification { summary, .. }, _)) => {
+                assert_eq!(summary, "2 nuevas")
+            }
+            other => panic!("expected a summary alert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn history_scrolls_dismisses_and_focuses() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        for i in 1..=5 {
+            st.apply(IslandCommand::PushNotification(note(i, "app")), t0);
+        }
+        st.apply(IslandCommand::ToggleExpand, t0);
+        st.apply(IslandCommand::SelectTab(ExpandedTab::Notifications), t0);
+        for _ in 0..10 {
+            st.apply(IslandCommand::Scroll(1.0), t0);
+        }
+        assert_eq!(st.notif_scroll, 5 - NOTIFICATION_PAGE_ROWS);
+
+        st.handle_hit_action(HitAction::DismissNotification(5), t0);
+        assert!(st.recent_notifications.iter().all(|n| n.id != 5));
+        assert_eq!(
+            st.pending_notification_mutations,
+            vec![NotificationMutation::Delete(5)]
+        );
+        assert!(st.notif_scroll <= st.recent_notifications.len() - NOTIFICATION_PAGE_ROWS);
+
+        st.handle_hit_action(HitAction::FocusNotification(3), t0);
+        assert_eq!(
+            st.pending_focus
+                .as_ref()
+                .and_then(|n| n.desktop_entry.as_deref()),
+            Some("org.app")
+        );
+        assert_eq!(st.mode, IslandMode::Idle);
     }
 }

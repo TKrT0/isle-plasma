@@ -26,6 +26,8 @@ pub enum SystemEvent {
         app: String,
         summary: String,
         body: String,
+        /// `desktop-entry` hint (e.g. `org.kde.dolphin`), used for click-to-focus.
+        desktop_entry: Option<String>,
     },
     InfoToast {
         title: String,

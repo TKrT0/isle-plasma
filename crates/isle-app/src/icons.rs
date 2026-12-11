@@ -357,6 +357,91 @@ pub fn draw_bell(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) 
     }
 }
 
+/// Filled crescent moon (Do Not Disturb): the outer disc minus a disc offset up-right.
+pub fn draw_moon(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
+    let s = size / 16.0;
+    let r = 6.0 * s;
+    // Carving disc, relative to the moon centre (y grows downwards).
+    let (dx, dy, ri) = (3.4 * s, -2.6 * s, 5.0 * s);
+    let d = (dx * dx + dy * dy).sqrt();
+    let a = (r * r - ri * ri + d * d) / (2.0 * d);
+    let h = (r * r - a * a).max(0.0).sqrt();
+    let (ux, uy) = (dx / d, dy / d);
+    let (bx, by) = (a * ux, a * uy);
+    let p1 = (bx - h * uy, by + h * ux);
+    let p2 = (bx + h * uy, by - h * ux);
+    let toward_carve = dy.atan2(dx);
+
+    let mut pb = PathBuilder::new();
+    // Outer rim from p1 to p2, the long way round (away from the carving disc).
+    arc_into(
+        &mut pb,
+        (cx, cy),
+        r,
+        p1.1.atan2(p1.0),
+        p2.1.atan2(p2.0),
+        toward_carve + PI,
+        true,
+    );
+    // Inner rim back from p2 to p1, the side of the carving disc facing the moon centre.
+    let (q2, q1) = ((p2.0 - dx, p2.1 - dy), (p1.0 - dx, p1.1 - dy));
+    arc_into(
+        &mut pb,
+        (cx + dx, cy + dy),
+        ri,
+        q2.1.atan2(q2.0),
+        q1.1.atan2(q1.0),
+        toward_carve + PI,
+        false,
+    );
+    pb.close();
+    if let Some(path) = pb.finish() {
+        fill(pixmap, &path, color);
+    }
+}
+
+/// Appends an arc from `start` to `end` (radians) that passes through the `via` angle.
+fn arc_into(
+    pb: &mut PathBuilder,
+    (cx, cy): (f32, f32),
+    r: f32,
+    start: f32,
+    end: f32,
+    via: f32,
+    move_first: bool,
+) {
+    let wrap = |v: f32| v.rem_euclid(TAU);
+    let ccw = wrap(end - start);
+    let sweep = if wrap(via - start) <= ccw {
+        ccw
+    } else {
+        ccw - TAU
+    };
+    let steps = 24;
+    for i in 0..=steps {
+        let t = start + sweep * (i as f32 / steps as f32);
+        let (x, y) = (cx + t.cos() * r, cy + t.sin() * r);
+        if i == 0 && move_first {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+}
+
+/// Thin × for dismissing a card.
+pub fn draw_close(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
+    let d = size * 0.26;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - d, cy - d);
+    pb.line_to(cx + d, cy + d);
+    pb.move_to(cx + d, cy - d);
+    pb.line_to(cx - d, cy + d);
+    if let Some(path) = pb.finish() {
+        stroke_safe(pixmap, &path, color, size * 0.11);
+    }
+}
+
 /// Crisp mini checkmark for completed tasks.
 pub fn draw_check(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
     let s = size / 16.0;

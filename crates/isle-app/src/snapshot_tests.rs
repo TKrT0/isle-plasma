@@ -16,8 +16,8 @@ use crate::renderer::Renderer;
 use chrono::{Local, TimeZone};
 use isle_core::{
     AgyUsageState, BatteryChargeState, BatteryStatus, CANVAS_HEIGHT, CANVAS_WIDTH, ClipboardEntry,
-    ClipboardKind, Config, ExpandedTab, IslandCommand, IslandState, RecordingStatus, ResolvedTheme,
-    TaskItem, TransientEvent, UsagePool, UsageWindow, clock,
+    ClipboardKind, Config, ExpandedTab, IslandCommand, IslandState, NotificationRecord,
+    RecordingStatus, ResolvedTheme, TaskItem, TransientEvent, UsagePool, UsageWindow, clock,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,7 +26,7 @@ use tiny_skia::{IntSize, Pixmap};
 /// A channel may differ by this much (antialiasing noise) before a pixel counts as changed.
 const CHANNEL_TOLERANCE: u8 = 3;
 /// Share of changed pixels allowed before a snapshot fails.
-const MAX_CHANGED_RATIO: f64 = 0.0005;
+const MAX_CHANGED_RATIO: f64 = 0.00002;
 
 fn snapshot_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots")
@@ -119,19 +119,7 @@ fn expanded(tab: ExpandedTab) -> Pixmap {
     st.apply(IslandCommand::SelectTab(tab), t0);
     match tab {
         ExpandedTab::Notifications => {
-            for (app, summary, body) in [
-                ("Discord", "Nuevo mensaje", "¿Te unes a la llamada?"),
-                ("Firefox", "Descarga completa", "isle-plasma.tar.gz"),
-            ] {
-                st.apply(
-                    IslandCommand::PushNotification {
-                        app: app.into(),
-                        summary: summary.into(),
-                        body: body.into(),
-                    },
-                    t0,
-                );
-            }
+            push_sample_notifications(&mut st, t0, 2);
             st.transient = None;
         }
         ExpandedTab::Tasks => {
@@ -199,6 +187,28 @@ fn expanded(tab: ExpandedTab) -> Pixmap {
         ExpandedTab::Overview | ExpandedTab::Calendar => {}
     }
     render(&mut st, t0, 1.0)
+}
+
+fn push_sample_notifications(st: &mut IslandState, t0: Instant, count: usize) {
+    let samples = [
+        ("Discord", "Nuevo mensaje", "¿Te unes a la llamada?"),
+        ("Firefox", "Descarga completa", "isle-plasma.tar.gz"),
+        ("Dolphin", "Copia terminada", "3 archivos copiados"),
+        ("Spectacle", "Captura guardada", "Captura_20260314.png"),
+    ];
+    for (i, (app, summary, body)) in samples.iter().cycle().take(count).enumerate() {
+        st.apply(
+            IslandCommand::PushNotification(NotificationRecord {
+                id: i as i64 + 1,
+                app: (*app).into(),
+                summary: (*summary).into(),
+                body: (*body).into(),
+                time_label: "09:41".into(),
+                desktop_entry: None,
+            }),
+            t0,
+        );
+    }
 }
 
 fn recording() -> RecordingStatus {
@@ -297,4 +307,23 @@ fn snapshot_expanded_tabs() {
     ] {
         assert_snapshot(name, &expanded(tab));
     }
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_notifications_dnd_hover_scrolled() {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::ToggleExpand, t0);
+    st.apply(IslandCommand::SelectTab(ExpandedTab::Notifications), t0);
+    push_sample_notifications(&mut st, t0, 6);
+    st.dnd = true;
+    st.apply(IslandCommand::Scroll(1.0), t0);
+    // Settle the springs once so the hover lands on the first visible card.
+    let _ = render(&mut st, t0, 1.0);
+    let pill = st.current_pill();
+    st.apply(
+        IslandCommand::PointerMove(pill.x + pill.width * 0.5, pill.y + 100.0),
+        t0,
+    );
+    assert_snapshot("expanded-notifications-dnd", &render(&mut st, t0, 1.0));
 }

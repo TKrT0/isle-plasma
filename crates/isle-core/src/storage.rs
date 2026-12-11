@@ -1,3 +1,4 @@
+use crate::state::{NOTIFICATION_HISTORY, NotificationMutation, NotificationRecord};
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
 use std::fs;
@@ -126,6 +127,157 @@ impl TaskStore {
     }
 }
 
+/// Notification history and the Do Not Disturb flag, in the same `state.db` as the tasks
+/// (its own connection; SQLite WAL lets both coexist).
+pub struct NotificationStore {
+    conn: Connection,
+}
+
+impl NotificationStore {
+    pub fn open_default() -> Option<Self> {
+        let path = TaskStore::default_path()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).ok()?;
+        }
+        match Connection::open(&path).and_then(Self::init) {
+            Ok(store) => Some(store),
+            Err(err) => {
+                warn!(
+                    "could not open notification store {}: {err}",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                body TEXT NOT NULL,
+                desktop_entry TEXT,
+                received_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// Stores a notification, keeps only the newest `NOTIFICATION_HISTORY`, and returns it
+    /// with its row id.
+    pub fn insert(
+        &self,
+        app: &str,
+        summary: &str,
+        body: &str,
+        desktop_entry: Option<&str>,
+    ) -> rusqlite::Result<NotificationRecord> {
+        let now = crate::clock::now();
+        self.conn
+            .prepare_cached(
+                "INSERT INTO notifications (app, summary, body, desktop_entry, received_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![app, summary, body, desktop_entry, now.timestamp()])?;
+        let id = self.conn.last_insert_rowid();
+        self.conn
+            .prepare_cached(
+                "DELETE FROM notifications WHERE id NOT IN
+                 (SELECT id FROM notifications ORDER BY id DESC LIMIT ?1)",
+            )?
+            .execute(params![NOTIFICATION_HISTORY as i64])?;
+        Ok(NotificationRecord {
+            id,
+            app: app.to_string(),
+            summary: summary.to_string(),
+            body: body.to_string(),
+            time_label: time_label(now.timestamp()),
+            desktop_entry: desktop_entry.map(str::to_string),
+        })
+    }
+
+    /// Newest first.
+    pub fn list(&self) -> Vec<NotificationRecord> {
+        let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT id, app, summary, body, desktop_entry, received_at
+             FROM notifications ORDER BY id DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![NOTIFICATION_HISTORY as i64], |row| {
+            Ok(NotificationRecord {
+                id: row.get(0)?,
+                app: row.get(1)?,
+                summary: row.get(2)?,
+                body: row.get(3)?,
+                desktop_entry: row.get(4)?,
+                time_label: time_label(row.get(5)?),
+            })
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn apply(&self, mutation: &NotificationMutation) -> rusqlite::Result<()> {
+        match mutation {
+            NotificationMutation::Delete(id) => {
+                self.conn
+                    .prepare_cached("DELETE FROM notifications WHERE id = ?1")?
+                    .execute(params![id])?;
+            }
+            NotificationMutation::Clear => {
+                self.conn
+                    .prepare_cached("DELETE FROM notifications")?
+                    .execute([])?;
+            }
+            NotificationMutation::SetDnd(on) => {
+                self.conn
+                    .prepare_cached(
+                        "INSERT INTO settings (key, value) VALUES ('dnd', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    )?
+                    .execute(params![if *on { "1" } else { "0" }])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn dnd(&self) -> bool {
+        self.conn
+            .query_row("SELECT value FROM settings WHERE key = 'dnd'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .is_ok_and(|v| v == "1")
+    }
+}
+
+/// "HH:MM" for today, "DD/MM" for older notifications.
+fn time_label(epoch: i64) -> String {
+    use chrono::{Local, TimeZone};
+    let Some(at) = Local.timestamp_opt(epoch, 0).single() else {
+        return String::new();
+    };
+    if at.date_naive() == crate::clock::now().date_naive() {
+        at.format("%H:%M").to_string()
+    } else {
+        at.format("%d/%m").to_string()
+    }
+}
+
 /// Lightweight local `.ics` reader: collects `(year, month, day)` dates that have calendar events
 /// from `~/.local/share/isle/*.ics` (if present) so the mini calendar highlights busy days with a dot.
 pub fn load_local_ics_event_days() -> HashSet<(i32, u32, u32)> {
@@ -208,5 +360,32 @@ mod tests {
         parse_ics_dates_into(sample, &mut set);
         assert!(set.contains(&(2026, 12, 15)));
         assert!(set.contains(&(2026, 12, 24)));
+    }
+
+    #[test]
+    fn notification_history_persists_prunes_and_toggles_dnd() {
+        let store = NotificationStore::open_in_memory().unwrap();
+        for i in 0..(NOTIFICATION_HISTORY + 5) {
+            store
+                .insert("App", &format!("n{i}"), "", Some("org.app"))
+                .unwrap();
+        }
+        let list = store.list();
+        assert_eq!(list.len(), NOTIFICATION_HISTORY);
+        assert_eq!(list[0].summary, format!("n{}", NOTIFICATION_HISTORY + 4));
+        assert_eq!(list[0].desktop_entry.as_deref(), Some("org.app"));
+
+        store
+            .apply(&NotificationMutation::Delete(list[0].id))
+            .unwrap();
+        assert_eq!(store.list().len(), NOTIFICATION_HISTORY - 1);
+        store.apply(&NotificationMutation::Clear).unwrap();
+        assert!(store.list().is_empty());
+
+        assert!(!store.dnd());
+        store.apply(&NotificationMutation::SetDnd(true)).unwrap();
+        assert!(store.dnd());
+        store.apply(&NotificationMutation::SetDnd(false)).unwrap();
+        assert!(!store.dnd());
     }
 }

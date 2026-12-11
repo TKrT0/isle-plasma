@@ -4,7 +4,7 @@ use crate::surface::{IslandSurface, SurfaceGlobals};
 use chrono::Timelike;
 use isle_core::{
     CANVAS_HEIGHT, CANVAS_WIDTH, Config, IdleMode, IslandCommand, IslandMode, IslandState,
-    LayerKind, PillRect, PositionAnchor, PositionConfig, ResolvedTheme, TaskMutation, TaskStore,
+    LayerKind, PillRect, PositionAnchor, PositionConfig, ResolvedTheme, NotificationMutation, NotificationRecord, NotificationStore, TaskMutation, TaskStore,
     TransientEvent, load_local_ics_event_days,
 };
 use isle_integrations::{
@@ -127,6 +127,11 @@ pub struct IsleApp {
     agy_usage: Option<AgyUsageController>,
     recorder: RecorderController,
     task_store: Option<TaskStore>,
+    notification_store: Option<NotificationStore>,
+    /// Ids for notifications that could not be persisted (no store): negative, never clash.
+    next_volatile_notification_id: i64,
+    /// Accumulated wheel/touchpad delta; one step per 15 units (a wheel notch).
+    scroll_accum: f64,
     _config_watcher: Option<ConfigWatcher>,
 }
 
@@ -252,6 +257,16 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     if calendar_enabled {
         state.calendar_event_days = load_local_ics_event_days();
     }
+    let notification_store = if state.config.modules.notifications {
+        let store = NotificationStore::open_default();
+        if let Some(s) = &store {
+            state.recent_notifications = s.list();
+            state.dnd = s.dnd();
+        }
+        store
+    } else {
+        None
+    };
 
     let mut event_loop: EventLoop<'static, IsleApp> = EventLoop::try_new()?;
     let loop_handle: LoopHandle<'static, IsleApp> = event_loop.handle();
@@ -292,6 +307,9 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         agy_usage,
         recorder,
         task_store,
+        notification_store,
+        next_volatile_notification_id: -1,
+        scroll_accum: 0.0,
         _config_watcher: config_watcher,
     };
 
@@ -508,8 +526,13 @@ impl IsleApp {
             SystemEvent::Battery { status, show_osd } => {
                 self.apply_command(IslandCommand::UpdateBattery { status, show_osd }, qh);
             }
-            SystemEvent::Notification { app, summary, body } => {
-                self.apply_command(IslandCommand::PushNotification { app, summary, body }, qh);
+            SystemEvent::Notification {
+                app,
+                summary,
+                body,
+                desktop_entry,
+            } => {
+                self.push_notification(app, summary, body, desktop_entry, qh);
             }
             SystemEvent::ClipboardUpdated(items) => {
                 // If native ext-data-control-v1 is active, only seed initial text from Klipper when empty
@@ -625,6 +648,17 @@ impl IsleApp {
                     self.state.tasks = store.list();
                 }
             }
+            if !self.state.pending_notification_mutations.is_empty() {
+                let mutations: Vec<NotificationMutation> =
+                    std::mem::take(&mut self.state.pending_notification_mutations);
+                if let Some(store) = &self.notification_store {
+                    for m in &mutations {
+                        if let Err(err) = store.apply(m) {
+                            warn!("SQLite notification mutation failed: {err}");
+                        }
+                    }
+                }
+            }
 
             let is_expanded = self.state.mode == IslandMode::Expanded;
             if was_expanded && !is_expanded && self.has_keyboard_focus {
@@ -640,6 +674,39 @@ impl IsleApp {
             self.schedule_draw(qh);
             self.ensure_timer_within(now, qh);
         }
+    }
+
+    /// Persists a notification (when the history is enabled) and shows it in the island.
+    fn push_notification(
+        &mut self,
+        app: String,
+        summary: String,
+        body: String,
+        desktop_entry: Option<String>,
+        qh: &QueueHandle<Self>,
+    ) {
+        if !self.state.config.modules.notifications {
+            return;
+        }
+        let stored = self.notification_store.as_ref().and_then(|store| {
+            store
+                .insert(&app, &summary, &body, desktop_entry.as_deref())
+                .map_err(|err| warn!("SQLite notification insert failed: {err}"))
+                .ok()
+        });
+        let record = stored.unwrap_or_else(|| {
+            let id = self.next_volatile_notification_id;
+            self.next_volatile_notification_id -= 1;
+            NotificationRecord {
+                id,
+                app,
+                summary,
+                body,
+                time_label: isle_core::clock::now().format("%H:%M").to_string(),
+                desktop_entry,
+            }
+        });
+        self.apply_command(IslandCommand::PushNotification(record), qh);
     }
 
     fn ensure_data_control_device(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<Self>) {
@@ -916,6 +983,14 @@ impl PointerHandler for IsleApp {
                         self.apply_command(IslandCommand::LeftClick(x, y), qh);
                     } else if button == BTN_RIGHT {
                         self.apply_command(IslandCommand::RightClick(x, y), qh);
+                    }
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    self.scroll_accum += vertical.absolute;
+                    while self.scroll_accum.abs() >= 15.0 {
+                        let step = self.scroll_accum.signum();
+                        self.scroll_accum -= step * 15.0;
+                        self.apply_command(IslandCommand::Scroll(step as f32), qh);
                     }
                 }
                 _ => {}

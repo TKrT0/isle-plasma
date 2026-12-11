@@ -14,8 +14,9 @@ pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};
 pub use motion::{CubicBezier, Spring1D};
 pub use state::{
     Activity, AgyUsageState, BatteryChargeState, BatteryStatus, ClipboardEntry, ClipboardFilter,
-    ClipboardKind, ExpandedTab, IslandCommand, IslandMode, IslandState, NotificationRecord,
-    RecorderAction, RecordingStatus, TaskMutation, TransientEvent, UsagePool, UsageWindow,
+    ClipboardKind, ExpandedTab, IslandCommand, IslandMode, IslandState, NOTIFICATION_HISTORY,
+    NOTIFICATION_PAGE_ROWS, NotificationMutation, NotificationRecord, RecorderAction,
+    RecordingStatus, TaskMutation, TransientEvent, UsagePool, UsageWindow,
 };
-pub use storage::{TaskItem, TaskStore, load_local_ics_event_days};
+pub use storage::{NotificationStore, TaskItem, TaskStore, load_local_ics_event_days};
 pub use theme::{ResolvedTheme, Rgba};
