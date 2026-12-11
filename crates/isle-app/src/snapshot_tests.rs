@@ -684,3 +684,38 @@ fn filmstrip() {
             .unwrap();
     }
 }
+
+/// Per-frame render cost of opening and closing the island (prints; for profiling).
+#[test]
+#[ignore = "timing report"]
+fn bench_open_close() {
+    let (mut st, mut now) = frozen_state();
+    let mut renderer = Renderer::new(&st.theme.font_family);
+    let (bw, bh) = (CANVAS_WIDTH, CANVAS_HEIGHT);
+    let mut buf = vec![0u8; (bw * bh * 4) as usize];
+    let mut times = Vec::new();
+    for step in 0..3 {
+        if step == 1 {
+            st.apply(IslandCommand::ToggleExpand, now);
+        }
+        if step == 2 {
+            st.apply(IslandCommand::Escape, now);
+        }
+        for _ in 0..40 {
+            now += Duration::from_millis(16);
+            st.tick(0.016, now);
+            let t = Instant::now();
+            renderer.render(&mut st, &mut buf, bw, bh, 1.0);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            times.push(ms);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    let n = times.len();
+    println!(
+        "frames {n}: median {:.2} ms, p90 {:.2} ms, max {:.2} ms",
+        times[n / 2],
+        times[n * 9 / 10],
+        times[n - 1]
+    );
+}

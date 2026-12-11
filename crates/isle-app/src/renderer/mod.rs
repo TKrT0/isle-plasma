@@ -261,18 +261,34 @@ impl Renderer {
         // Panel mode: at rest the island's glass is the panel's; it comes back as the pill
         // grows out of the strip (opening, alerts).
         let melted = state.panel_amount() * smoothstep((48.0 - pill.height) / 20.0);
+        // Rebuilding the capsule costs ~3.5 ms at the open size, and a settling spring moves
+        // it by fractions of a pixel for dozens of frames: while animating, rebuild only on
+        // 3 px steps (centred, so the difference never shows).
+        let cap_pill = if state.is_animating() {
+            let step = |v: f32| (v / 3.0).round() * 3.0;
+            let (w, h) = (step(pill.width), step(pill.height));
+            PillRect {
+                x: pill.x + (pill.width - w) * 0.5,
+                y: pill.y + (pill.height - h) * 0.5,
+                width: w,
+                height: h,
+                radius: pill.radius.round().min(w.min(h) * 0.5),
+            }
+        } else {
+            pill
+        };
         ensure_capsule(
             &mut self.capsule_cache,
             theme,
-            pill,
+            cap_pill,
             vis * (1.0 - melted),
             hovered_rim,
             scale,
         );
 
         if let Some(cap) = &self.capsule_cache {
-            let dst_x = (pill.x * scale).round() as i32 - cap.pad_px;
-            let dst_y = (pill.y * scale).round() as i32 - cap.pad_px;
+            let dst_x = (cap_pill.x * scale).round() as i32 - cap.pad_px;
+            let dst_y = (cap_pill.y * scale).round() as i32 - cap.pad_px;
             copy_pixmap_opaque(pixmap, &cap.pixmap, dst_x, dst_y);
         }
 
@@ -434,6 +450,26 @@ fn pill_dirty_rect(pill: PillRect, scale: f32, buf_w: u32, buf_h: u32) -> Option
 
 /// Builds (or reuses) the glass capsule background for `pill`: soft shadow, body and the
 /// specular rim. Cached per surface, keyed by geometry, opacity, hover and theme colours.
+/// Copy of `src` with column `at` repeated `extra` more times.
+fn stretch_columns(src: &Pixmap, at: u32, extra: u32) -> Pixmap {
+    let (w, h) = (src.width(), src.height());
+    let mut dst = Pixmap::new(w + extra, h).expect("non-empty capsule");
+    let (sd, dd) = (src.data(), dst.data_mut());
+    let (sr, dr) = ((w * 4) as usize, ((w + extra) * 4) as usize);
+    let at4 = (at * 4) as usize;
+    for y in 0..h as usize {
+        let s = &sd[y * sr..(y + 1) * sr];
+        let d = &mut dd[y * dr..(y + 1) * dr];
+        d[..at4].copy_from_slice(&s[..at4]);
+        let col = &s[at4..at4 + 4];
+        for c in d[at4..at4 + (extra * 4) as usize].as_chunks_mut::<4>().0 {
+            c.copy_from_slice(col);
+        }
+        d[at4 + (extra * 4) as usize..].copy_from_slice(&s[at4..]);
+    }
+    dst
+}
+
 fn ensure_capsule(
     cache: &mut Option<CapsuleCache>,
     theme: &ResolvedTheme,
@@ -462,6 +498,16 @@ fn ensure_capsule(
     let need_rebuild = cache.as_ref().is_none_or(|c| c.key != capsule_key);
     if need_rebuild {
         let pad_px = (12.0 * scale).ceil() as i32;
+        // Every column of the straight middle stretch is identical (shadows sit straight
+        // below, the rim gradient is vertical): paint a narrow capsule and repeat that
+        // column instead of anti-aliasing the full width (~6x cheaper when open).
+        let full_w = pill.width;
+        let keep = ((pill.radius + 6.0) * scale).ceil() as i32;
+        let extra = (((pill.width * scale).floor() as i32) - 2 * keep - 2).max(0);
+        let pill = PillRect {
+            width: pill.width - extra as f32 / scale,
+            ..pill
+        };
         let cw = ((pill.width * scale).ceil() as u32)
             .saturating_add((pad_px * 2) as u32)
             .max(1);
@@ -531,6 +577,13 @@ fn ensure_capsule(
                 bot_rim,
             );
 
+            if extra > 0 {
+                cap_pm = stretch_columns(&cap_pm, (pad_px + keep) as u32, extra as u32);
+            }
+            debug_assert_eq!(
+                cap_pm.width(),
+                ((full_w * scale).ceil() as u32) + (pad_px * 2) as u32
+            );
             *cache = Some(CapsuleCache {
                 key: capsule_key,
                 pixmap: cap_pm,
@@ -599,6 +652,7 @@ fn draw_sliver_tint(pixmap: &mut Pixmap, pill: PillRect, vis: f32, scale: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use isle_core::{CANVAS_HEIGHT, CANVAS_WIDTH, Config, IslandCommand, ResolvedTheme};
     use std::time::{Duration, Instant};
 
