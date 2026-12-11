@@ -10,7 +10,7 @@ use wayland_client::backend::ObjectId;
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::ExtDataControlOfferV1;
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1;
 
-const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024; // 12 MiB per image
+pub(crate) const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024; // 12 MiB per image
 const MAX_TEXT_BYTES: usize = 1024 * 1024; // 1 MiB per text item
 const MAX_TOTAL_BYTES: usize = 24 * 1024 * 1024; // 24 MiB global RAM budget across all clips
 const MAX_ITEMS: usize = 12;
@@ -298,6 +298,23 @@ fn pick_best_mime(mimes: &[String]) -> Option<(ClipboardKind, String, usize)> {
     None
 }
 
+/// Clipboard item for a notification's attached file: the file itself (`text/uri-list`
+/// and friends) plus, for images, the pixels first. Hashed like its `text/uri-list`, which
+/// is what the capture reads back from our own selection, so it is not stored twice.
+pub fn file_clip(url: &str, image: Option<(&str, Vec<u8>)>) -> Option<CapturedClip> {
+    let mut clip = build_captured_clip(
+        ClipboardKind::Files,
+        "text/uri-list",
+        format!("{url}\r\n").into_bytes(),
+    )?;
+    if let Some((mime, bytes)) = image {
+        clip.kind = ClipboardKind::Image;
+        clip.preview = format_image_preview(mime, &bytes);
+        clip.payloads.insert(0, (mime.to_string(), Arc::new(bytes)));
+    }
+    Some(clip)
+}
+
 fn build_captured_clip(kind: ClipboardKind, mime: &str, raw: Vec<u8>) -> Option<CapturedClip> {
     let hash = fnv1a_hash(&raw);
     match kind {
@@ -457,5 +474,29 @@ mod tests {
         assert_eq!(ui.len(), 2);
         assert_eq!(ui[0].preview, "hola");
         assert_eq!(ui[1].preview, "mundo");
+    }
+}
+
+#[cfg(test)]
+mod file_clip_tests {
+    use super::*;
+
+    #[test]
+    fn image_file_offers_image_and_uri_list_hashed_like_its_recapture() {
+        let url = "file:///tmp/s.png";
+        let clip = file_clip(url, Some(("image/png", vec![1, 2, 3]))).unwrap();
+        assert_eq!(clip.kind, ClipboardKind::Image);
+        let mimes: Vec<_> = clip.payloads.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(mimes[0], "image/png");
+        assert!(mimes.contains(&"text/uri-list"));
+        // Our own selection is read back as text/uri-list: same hash, no duplicate entry.
+        assert_eq!(clip.hash, fnv1a_hash(format!("{url}\r\n").as_bytes()));
+    }
+
+    #[test]
+    fn other_file_is_a_files_clip() {
+        let clip = file_clip("file:///tmp/a.pdf", None).unwrap();
+        assert_eq!(clip.kind, ClipboardKind::Files);
+        assert_eq!(clip.preview, "a.pdf");
     }
 }

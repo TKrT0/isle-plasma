@@ -26,7 +26,8 @@ pub use state::{
     ClipboardKind, ExpandedTab, FileOp, IslandCommand, IslandMode, IslandState,
     NOTIFICATION_HISTORY, NOTIFICATION_PAGE_ROWS, NetworkKind, NetworkStatus, NotifButton,
     NotificationMutation, NotificationRecord, PendingNotifAction, RecorderAction, RecordingStatus,
-    StatusView, TaskMutation, TransientEvent, UsagePool, UsageWindow, notification_buttons,
+    StatusView, TaskMutation, TransientEvent, UsagePool, UsageWindow, file_url_path,
+    notification_buttons,
 };
 pub use storage::{NotificationStore, TaskItem, TaskStore, load_local_ics_event_days};
 pub use theme::{ResolvedTheme, Rgba};

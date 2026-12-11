@@ -205,6 +205,31 @@ const MAX_NOTIF_BUTTONS: usize = 4;
 /// Time an alert stays up after the pointer leaves it, at least.
 const NOTIFICATION_HOVER_GRACE: Duration = Duration::from_millis(1500);
 
+/// Local path of a `file://` URL, percent-decoded (`%20` → space, UTF-8 sequences).
+/// A `%` not followed by two hex digits is kept as is.
+pub fn file_url_path(url: &str) -> Option<String> {
+    let raw = url.strip_prefix("file://")?.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = raw
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (raw[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// The single attached local file, if any: file buttons need exactly one.
 fn single_file(record: &NotificationRecord) -> Option<&str> {
     match record.urls.as_slice() {
@@ -221,8 +246,8 @@ pub fn notification_buttons(
     file_exists: impl Fn(&str) -> bool,
 ) -> Vec<NotifButton> {
     let mut files = Vec::new();
-    if let Some(url) = single_file(record)
-        && file_exists(url.trim_start_matches("file://"))
+    if let Some(path) = single_file(record).and_then(file_url_path)
+        && file_exists(&path)
     {
         for (label, op) in [
             ("Copiar", FileOp::Copy),
@@ -2540,6 +2565,19 @@ mod tests {
     fn pill_center(st: &IslandState) -> (f32, f32) {
         let p = st.current_pill();
         (p.x + p.width / 2.0, p.y + p.height / 2.0)
+    }
+
+    #[test]
+    fn file_urls_decode_to_paths() {
+        assert_eq!(
+            file_url_path("file:///home/j/Im%C3%A1genes/Captura%20de%20pantalla.png").as_deref(),
+            Some("/home/j/Imágenes/Captura de pantalla.png")
+        );
+        assert_eq!(
+            file_url_path("file:///a/100%.png").as_deref(),
+            Some("/a/100%.png")
+        );
+        assert_eq!(file_url_path("https://x/y"), None);
     }
 
     #[test]

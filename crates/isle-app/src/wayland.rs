@@ -7,7 +7,7 @@ use isle_core::{
     CANVAS_HEIGHT, CANVAS_WIDTH, Config, ControlAction, Desktop, ExpandedTab, KdeActivity,
     TrayAction, TrayMenu, WorkspaceView, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
     LayerKind, PillRect, PositionAnchor, PositionConfig, ResolvedTheme, NotificationMutation, NotificationRecord, NotificationStore, TaskMutation, TaskStore,
-    TransientEvent, load_local_ics_event_days,
+    TransientEvent, load_local_ics_event_days, FileOp, PendingNotifAction,
 };
 use isle_integrations::{
     AgyUsageController, AsyncPipeIo, AudioController, ClipboardController, ControlController, TrayController, EventSink, NotifyController,
@@ -823,10 +823,23 @@ impl IsleApp {
                 summary,
                 body,
                 desktop_entry,
-                ..
+                urls,
+                actions,
+                server_id,
+                replaces,
             } => {
                 self.last_notification = Some((Instant::now(), app.clone(), desktop_entry.clone()));
-                self.push_notification(app, summary, body, desktop_entry, qh);
+                let draft = NotificationRecord {
+                    app,
+                    summary,
+                    body,
+                    desktop_entry,
+                    urls,
+                    actions,
+                    server_id,
+                    ..Default::default()
+                };
+                self.push_record(draft, replaces, qh);
             }
             SystemEvent::NotificationGone(server_id) => {
                 self.apply_command(IslandCommand::NotificationGone(server_id), qh);
@@ -951,6 +964,9 @@ impl IsleApp {
             }
             if let Some(record) = self.state.pending_focus.take() {
                 self.focus_notification_window(&record);
+            }
+            if let Some((record, action)) = self.state.pending_notif_action.take() {
+                self.run_notification_action(record, action, qh);
             }
             if let Some(action) = self.state.pending_recorder_action.take() {
                 self.recorder.send_action(action);
@@ -1353,29 +1369,178 @@ impl IsleApp {
         desktop_entry: Option<String>,
         qh: &QueueHandle<Self>,
     ) {
+        let draft = NotificationRecord {
+            app,
+            summary,
+            body,
+            desktop_entry,
+            ..Default::default()
+        };
+        self.push_record(draft, false, qh);
+    }
+
+    /// Persists `draft` (id and time are assigned here) and alerts; with `replaces`, updates
+    /// the live record carrying the same server id instead, without a new alert.
+    fn push_record(&mut self, draft: NotificationRecord, replaces: bool, qh: &QueueHandle<Self>) {
         if !self.state.config.modules.notifications {
+            return;
+        }
+        // ponytail: the SQLite row keeps the first text of a replaced notification.
+        if replaces
+            && let Some(old) = self
+                .state
+                .recent_notifications
+                .iter()
+                .find(|n| n.server_id.is_some() && n.server_id == draft.server_id)
+        {
+            let updated = NotificationRecord {
+                id: old.id,
+                time_label: old.time_label.clone(),
+                ..draft
+            };
+            self.apply_command(IslandCommand::UpdateNotification(updated), qh);
             return;
         }
         let stored = self.notification_store.as_ref().and_then(|store| {
             store
-                .insert(&app, &summary, &body, desktop_entry.as_deref(), &[])
+                .insert(
+                    &draft.app,
+                    &draft.summary,
+                    &draft.body,
+                    draft.desktop_entry.as_deref(),
+                    &draft.urls,
+                )
                 .map_err(|err| warn!("SQLite notification insert failed: {err}"))
                 .ok()
         });
-        let record = stored.unwrap_or_else(|| {
-            let id = self.next_volatile_notification_id;
-            self.next_volatile_notification_id -= 1;
-            NotificationRecord {
-                id,
-                app,
-                summary,
-                body,
-                time_label: isle_core::clock::now().format("%H:%M").to_string(),
-                desktop_entry,
-                ..Default::default()
+        let record = match stored {
+            Some(row) => NotificationRecord {
+                id: row.id,
+                time_label: row.time_label,
+                ..draft
+            },
+            None => {
+                let id = self.next_volatile_notification_id;
+                self.next_volatile_notification_id -= 1;
+                NotificationRecord {
+                    id,
+                    time_label: isle_core::clock::now().format("%H:%M").to_string(),
+                    ..draft
+                }
             }
-        });
+        };
         self.apply_command(IslandCommand::PushNotification(record), qh);
+    }
+
+    /// Carries out a notification button: the app's action, or isle's file operations.
+    fn run_notification_action(
+        &mut self,
+        record: NotificationRecord,
+        action: PendingNotifAction,
+        qh: &QueueHandle<Self>,
+    ) {
+        match action {
+            PendingNotifAction::App { server_id, key } => {
+                self.notify.invoke(server_id, key);
+                // Wayland may not let the app raise itself without an activation token.
+                self.focus_notification_window(&record);
+            }
+            PendingNotifAction::File { url, op } => {
+                let Some(path) = isle_core::file_url_path(&url) else {
+                    return;
+                };
+                match op {
+                    FileOp::Copy => {
+                        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        let copied = self.copy_file_to_clipboard(&url, &path, qh);
+                        self.apply_command(
+                            IslandCommand::TriggerTransient(
+                                TransientEvent::Info {
+                                    title: if copied {
+                                        "Copiado"
+                                    } else {
+                                        "No se pudo copiar"
+                                    }
+                                    .to_string(),
+                                    failed: !copied,
+                                    subtitle: name,
+                                },
+                                Duration::from_millis(2400),
+                            ),
+                            qh,
+                        );
+                    }
+                    FileOp::Open => spawn_detached(&["xdg-open", &url]),
+                    FileOp::Folder => {
+                        let parent = std::path::Path::new(&path)
+                            .parent()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "/".to_string());
+                        // Off the UI thread: activating the file manager can take seconds.
+                        std::thread::spawn(move || {
+                            let shown = std::process::Command::new("dbus-send")
+                                .args([
+                                    "--session",
+                                    "--print-reply",
+                                    "--reply-timeout=5000",
+                                    "--dest=org.freedesktop.FileManager1",
+                                    "/org/freedesktop/FileManager1",
+                                    "org.freedesktop.FileManager1.ShowItems",
+                                    &format!("array:string:{url}"),
+                                    "string:",
+                                ])
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status()
+                                .is_ok_and(|s| s.success());
+                            if !shown {
+                                spawn_detached(&["xdg-open", &parent]);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts an attached file on the clipboard (pixels too for images up to 12 MiB).
+    fn copy_file_to_clipboard(&mut self, url: &str, path: &str, qh: &QueueHandle<Self>) -> bool {
+        let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let mime = match ext.as_str() {
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" => Some("image/jpeg"),
+            "webp" => Some("image/webp"),
+            _ => None,
+        };
+        let image = match mime {
+            Some(mime) => {
+                let fits = std::fs::metadata(path)
+                    .is_ok_and(|m| m.len() as usize <= crate::clipboard_wl::MAX_IMAGE_BYTES);
+                if !fits {
+                    return false;
+                }
+                match std::fs::read(path) {
+                    Ok(bytes) => Some((mime, bytes)),
+                    Err(err) => {
+                        warn!("cannot read {path}: {err}");
+                        return false;
+                    }
+                }
+            }
+            None => None,
+        };
+        let Some(clip) = crate::clipboard_wl::file_clip(url, image) else {
+            return false;
+        };
+        if self.data_control_mgr.is_none() || self.data_control_dev.is_none() {
+            return false;
+        }
+        self.clip_store.push_captured(clip);
+        let Some(id) = self.clip_store.ui_entries().first().map(|e| e.index) else {
+            return false;
+        };
+        self.activate_clipboard_item(id, qh);
+        true
     }
 
     /// Raises (and unminimizes) the window that best matches a clicked notification.
@@ -2997,5 +3162,19 @@ fn island_canvas_x(pos: &PositionConfig, output_w: i32) -> i32 {
             output_w - CANVAS_WIDTH as i32 + pos.offset_x
         }
         _ => (output_w - CANVAS_WIDTH as i32) / 2,
+    }
+}
+
+/// Runs a program detached (`setsid -f`), so it is never left as our zombie.
+fn spawn_detached(args: &[&str]) {
+    if let Err(err) = std::process::Command::new("setsid")
+        .arg("-f")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        warn!("cannot run {args:?}: {err}");
     }
 }
