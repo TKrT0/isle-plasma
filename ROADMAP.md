@@ -67,3 +67,4 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 ### Pendientes menores
 - Avisos de agentes con respuesta (Permitir/Denegar desde la isla), como el original: hoy solo avisa.
 - Uso de ChatGPT desde los logs de Codex cuando no hay red (el original lo hace; hoy se queda con el último dato).
+- Notificaciones: miniatura de la imagen adjunta (p. ej. la captura) en el aviso; respuesta en línea (`inline-reply`); `ActivationToken` para que la app se enfoque sola.
