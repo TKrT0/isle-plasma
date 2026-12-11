@@ -152,8 +152,10 @@ pub struct NightLightStatus {
 /// A user action from the Control tab or the status pill, carried out by the app layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlAction {
-    SetWifi(bool),
-    SetBluetooth(bool),
+    /// Flip Wi-Fi from its live state (read at click time, never from a cached copy).
+    ToggleWifi,
+    /// Flip the Bluetooth adapter's power from its live state.
+    ToggleBluetooth,
     SetNightLightInhibited(bool),
     SetPowerProfile(PowerProfile),
     SetVolume(u8),

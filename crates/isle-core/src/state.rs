@@ -754,14 +754,11 @@ impl IslandState {
 
     fn control_tile_clicked(&mut self, tile: ControlTile, now: Instant) {
         let action = match tile {
-            ControlTile::Wifi => self
-                .network
-                .as_ref()
-                .map(|n| ControlAction::SetWifi(!n.wifi_enabled)),
+            ControlTile::Wifi => self.network.as_ref().map(|_| ControlAction::ToggleWifi),
             ControlTile::Bluetooth => self
                 .bluetooth
                 .as_ref()
-                .map(|b| ControlAction::SetBluetooth(!b.powered)),
+                .map(|_| ControlAction::ToggleBluetooth),
             ControlTile::Dnd => {
                 self.handle_hit_action(HitAction::ToggleDnd, now);
                 None
@@ -2033,7 +2030,7 @@ mod tests {
 
         // A toggle asks the service; the state only flips when it confirms.
         st.apply(IslandCommand::LeftClick(tx + 10.0, ty + 10.0), t0);
-        assert_eq!(st.pending_controls, vec![ControlAction::SetWifi(false)]);
+        assert_eq!(st.pending_controls, vec![ControlAction::ToggleWifi]);
         assert!(st.network.as_ref().unwrap().wifi_enabled);
         st.pending_controls.clear();
 

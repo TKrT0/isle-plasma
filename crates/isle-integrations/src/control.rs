@@ -334,27 +334,42 @@ pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>) {
     let mut night_light_cookie: Option<u32> = None;
     while let Some(action) = rx.recv().await {
         let result = match action.clone() {
-            ControlAction::SetWifi(on) => match system_conn(&mut system).await {
+            ControlAction::ToggleWifi => match system_conn(&mut system).await {
                 Some(conn) => {
-                    set_prop(
-                        conn,
-                        "org.freedesktop.NetworkManager",
-                        "/org/freedesktop/NetworkManager",
-                        "org.freedesktop.NetworkManager",
-                        "WirelessEnabled",
-                        Value::Bool(on),
-                    )
-                    .await
+                    // Live state, not the pill's copy: a missed change signal must never turn
+                    // a click meant to switch Wi-Fi on into another "off".
+                    let on = !get_prop::<bool>(conn, NM, NM_PATH, NM, "WirelessEnabled")
+                        .await
+                        .unwrap_or(true);
+                    if on {
+                        // NetworkManager soft-blocks the radio when it turns Wi-Fi off and may
+                        // then not lift it; /dev/rfkill is the seat user's (uaccess).
+                        rfkill_unblock("wlan");
+                    }
+                    set_prop(conn, NM, NM_PATH, NM, "WirelessEnabled", Value::Bool(on)).await
                 }
                 None => Ok(()),
             },
-            ControlAction::SetBluetooth(on) => match system_conn(&mut system).await {
+            ControlAction::ToggleBluetooth => match system_conn(&mut system).await {
                 Some(conn) => match first_adapter(conn).await {
                     Some(adapter) => {
+                        let adapter = adapter.as_str();
+                        let on = !get_prop::<bool>(
+                            conn,
+                            BLUEZ,
+                            adapter,
+                            "org.bluez.Adapter1",
+                            "Powered",
+                        )
+                        .await
+                        .unwrap_or(true);
+                        if on {
+                            rfkill_unblock("bluetooth");
+                        }
                         set_prop(
                             conn,
                             BLUEZ,
-                            &adapter,
+                            adapter,
                             "org.bluez.Adapter1",
                             "Powered",
                             Value::Bool(on),
@@ -616,6 +631,19 @@ pub(crate) async fn get_prop<T: TryFrom<OwnedValue>>(
         .ok()?;
     let value: OwnedValue = reply.body().deserialize().ok()?;
     T::try_from(value).ok()
+}
+
+const NM: &str = "org.freedesktop.NetworkManager";
+const NM_PATH: &str = "/org/freedesktop/NetworkManager";
+
+/// Lifts an rfkill soft block (best effort: a hard block or a missing `rfkill` is left as is).
+fn rfkill_unblock(kind: &str) {
+    if let Err(err) = std::process::Command::new("rfkill")
+        .args(["unblock", kind])
+        .status()
+    {
+        warn!("rfkill unblock {kind}: {err}");
+    }
 }
 
 async fn set_prop(
