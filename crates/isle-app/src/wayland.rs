@@ -123,6 +123,14 @@ pub struct IsleApp {
     status_release_pending: bool,
     /// The island asked for keyboard focus (Exclusive) after opening without a click.
     island_grab_pending: bool,
+    /// The status pill lost keyboard focus while the island was open without it: collapse
+    /// at this time unless the click went into the island.
+    collapse_check_at: Option<Instant>,
+    /// Set while a status pill click opens the island (its keyboard focus stays there).
+    opening_from_status: bool,
+    /// The island got keyboard focus while collapsed (KWin hands it over when another of
+    /// our surfaces lets go). Give it back at this time unless it opened meanwhile.
+    stray_focus_check_at: Option<Instant>,
     tray: TrayController,
     /// The first drive list arrived (later additions raise a notification).
     usb_seen: bool,
@@ -339,6 +347,9 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         status_has_focus: false,
         status_release_pending: false,
         island_grab_pending: false,
+        collapse_check_at: None,
+        opening_from_status: false,
+        stray_focus_check_at: None,
         tray,
         usb_seen: false,
         workspace: None,
@@ -521,6 +532,12 @@ impl IsleApp {
         let mut delay = self.state.next_maintenance_delay(now);
         if self.release_focus_pending {
             delay = delay.min(Duration::from_millis(50));
+        }
+        for at in [self.collapse_check_at, self.stray_focus_check_at]
+            .into_iter()
+            .flatten()
+        {
+            delay = delay.min(at.saturating_duration_since(now));
         }
         if let Some(reload_at) = self.pending_config_reload_at {
             let rem = reload_at
@@ -807,6 +824,24 @@ impl IsleApp {
             self.reload_config_and_theme(now, qh);
         }
 
+        if self.collapse_check_at.is_some_and(|at| now >= at) {
+            self.collapse_check_at = None;
+            debug!(focus = self.has_keyboard_focus, "collapse check");
+            if !self.has_keyboard_focus && self.state.mode == IslandMode::Expanded {
+                self.apply_command(IslandCommand::Escape, qh);
+            }
+        }
+
+        if self.stray_focus_check_at.is_some_and(|at| now >= at) {
+            self.stray_focus_check_at = None;
+            if self.has_keyboard_focus && self.state.mode != IslandMode::Expanded {
+                debug!("returning stray keyboard focus");
+                self.set_kbd_interactivity(KeyboardInteractivity::None);
+                self.island.wl_surface().commit();
+                self.release_focus_pending = true;
+            }
+        }
+
         // After releasing keyboard focus on Esc/collapse, restore OnDemand so the next click grabs focus cleanly.
         if self.release_focus_pending && !self.has_keyboard_focus {
             self.release_focus_pending = false;
@@ -888,12 +923,21 @@ impl IsleApp {
             }
 
             let is_expanded = self.state.mode == IslandMode::Expanded;
+            if was_expanded && !is_expanded {
+                // Opened from the status pill: hand its keyboard focus back too.
+                self.collapse_check_at = None;
+                self.release_status_focus();
+            }
             if was_expanded && !is_expanded && self.has_keyboard_focus {
                 // Temporarily drop keyboard interactivity to None so KWin immediately restores focus
                 // to the previously active desktop window.
                 self.set_kbd_interactivity(KeyboardInteractivity::None);
                 self.release_focus_pending = true;
-            } else if is_expanded && !was_expanded && !self.has_keyboard_focus {
+            } else if is_expanded
+                && !was_expanded
+                && !self.has_keyboard_focus
+                && !self.opening_from_status
+            {
                 // Opened without a click on it (status pill, `isle open`): take focus so Esc
                 // and a click elsewhere close it as usual.
                 self.release_focus_pending = false;
@@ -1632,6 +1676,16 @@ impl IsleApp {
         let hit = self.status_frame.hit(x, y);
         match event.kind {
             PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                // Focus was handed back after the last click: accept it again only now that
+                // the pointer is here (an OnDemand surface left idle gets focus back from KWin
+                // on the next click anywhere else).
+                if self.status_release_pending
+                    && let Some(status) = &mut self.status
+                {
+                    self.status_release_pending = false;
+                    status.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
+                    status.wl_surface().commit();
+                }
                 self.state.status_hovered = true;
                 if hit != self.status_hover {
                     self.status_hover = hit;
@@ -1765,7 +1819,14 @@ impl IsleApp {
             }
             Some(StatusHitKind::Pill) if button == BTN_LEFT => {
                 self.close_tray_menu();
+                self.opening_from_status = true;
                 self.apply_command(IslandCommand::OpenTab(ExpandedTab::Control), qh);
+                self.opening_from_status = false;
+                // Keep keyboard focus on the pill while the island is open: a click anywhere
+                // else (but the island) then closes it, and Esc works.
+                if self.state.mode == IslandMode::Expanded {
+                    return;
+                }
             }
             _ => {}
         }
@@ -1796,7 +1857,7 @@ impl KeyboardHandler for IsleApp {
     fn enter(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         surface: &wl_surface::WlSurface,
         _: u32,
@@ -1806,6 +1867,11 @@ impl KeyboardHandler for IsleApp {
         if self.island.is(surface) {
             self.has_keyboard_focus = true;
             debug!("keyboard focus entered isle");
+            self.collapse_check_at = None;
+            if self.state.mode != IslandMode::Expanded {
+                self.stray_focus_check_at = Some(Instant::now() + Duration::from_millis(120));
+                self.ensure_timer_within(Instant::now(), qh);
+            }
             if self.island_grab_pending {
                 // Focus taken: go back to OnDemand so a click elsewhere collapses it.
                 self.island_grab_pending = false;
@@ -1813,6 +1879,7 @@ impl KeyboardHandler for IsleApp {
                 self.island.wl_surface().commit();
             }
         } else if self.status.as_ref().is_some_and(|s| s.is(surface)) {
+            debug!("keyboard focus entered status pill");
             self.status_has_focus = true;
         }
     }
@@ -1840,14 +1907,15 @@ impl KeyboardHandler for IsleApp {
         } else if let Some(status) = &mut self.status
             && status.is(surface)
         {
+            debug!("keyboard focus left status pill");
             self.status_has_focus = false;
-            if self.status_release_pending {
-                self.status_release_pending = false;
-                status.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
-                status.wl_surface().commit();
-            }
-            // Clicked somewhere else: close the tray menu.
+            // Clicked somewhere else: close the tray menu, and the island if the click did
+            // not go into it (its keyboard enter follows right after this leave).
             self.close_tray_menu();
+            if self.state.mode == IslandMode::Expanded && !self.has_keyboard_focus {
+                self.collapse_check_at = Some(Instant::now() + Duration::from_millis(150));
+                self.ensure_timer_within(Instant::now(), qh);
+            }
             self.redraw_status_if_changed(qh);
         }
     }
@@ -1862,6 +1930,9 @@ impl KeyboardHandler for IsleApp {
     ) {
         match event.keysym {
             Keysym::Escape if self.status_has_focus => {
+                if self.state.tray_menu.is_none() && self.state.mode == IslandMode::Expanded {
+                    self.apply_command(IslandCommand::Escape, qh);
+                }
                 self.close_tray_menu();
                 self.release_status_focus();
                 self.redraw_status_if_changed(qh);

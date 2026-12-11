@@ -18,7 +18,7 @@ use zbus::{Connection, MessageStream, message::Type as MessageType, proxy};
     default_path = "/org/kde/ScreenBrightness"
 )]
 trait ScreenBrightness {
-    #[zbus(property)]
+    #[zbus(property, name = "DisplaysDBusNames")]
     fn displays_dbus_names(&self) -> zbus::Result<Vec<String>>;
 
     #[zbus(signal)]
