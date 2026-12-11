@@ -60,3 +60,8 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 - **Modo panel ✅** (`general.window_mode = "panel"`, `panel_height`): franja reservada arriba (las ventanas maximizadas empiezan debajo); cuando una ventana la alcanza, el cristal de las píldoras se estira hasta fundirse en un panel difuminado de lado a lado y sus fondos se desvanecen; sin ventana vuelven las píldoras. Píldoras a 28 px en todos los modos.
 - **`StatusNotifierWatcher` propio ✅:** si `kded6` no lo ofrece, isle lo sirve para que las apps puedan registrar iconos de bandeja.
 - **Fase 9 — Función de `zickrian/isle` (por definir con el usuario).**
+
+### Pendientes menores
+- Limitar el recálculo de cobertura de ventanas mientras se arrastra una ventana (hoy se recalcula en cada evento de geometría).
+- Icono propio para el aviso «Grabación cancelada» (hoy usa la misma ✓ que «Grabación guardada»).
+- README: documentar `window_mode` y `panel_height`.
