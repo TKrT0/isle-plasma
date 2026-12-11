@@ -600,6 +600,68 @@ pub fn draw_wifi(
     }
 }
 
+/// Bluetooth rune.
+pub fn draw_bluetooth(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
+    let s = size / 16.0;
+    let x = |v: f32| cx + (v - 8.0) * s;
+    let y = |v: f32| cy + (v - 8.0) * s;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x(4.2), y(4.8));
+    pb.line_to(x(11.6), y(11.2));
+    pb.line_to(x(8.0), y(14.4));
+    pb.line_to(x(8.0), y(1.6));
+    pb.line_to(x(11.6), y(4.8));
+    pb.line_to(x(4.2), y(11.2));
+    if let Some(path) = pb.finish() {
+        stroke_safe(pixmap, &path, color, 1.5 * s);
+    }
+}
+
+/// Night Light: a sun setting behind the horizon.
+pub fn draw_night_light(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
+    let s = size / 16.0;
+    let hy = cy + 3.0 * s;
+    if let Some(path) = arc_path(
+        cx,
+        hy,
+        4.6 * s,
+        std::f32::consts::PI,
+        std::f32::consts::TAU,
+        20,
+    ) {
+        stroke_safe(pixmap, &path, color, 1.5 * s);
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 7.0 * s, hy);
+    pb.line_to(cx + 7.0 * s, hy);
+    for a in [-150.0_f32, -120.0, -90.0, -60.0, -30.0] {
+        let r = a.to_radians();
+        pb.move_to(cx + r.cos() * 6.6 * s, hy + r.sin() * 6.6 * s);
+        pb.line_to(cx + r.cos() * 8.2 * s, hy + r.sin() * 8.2 * s);
+    }
+    pb.move_to(cx - 3.5 * s, hy + 3.2 * s);
+    pb.line_to(cx + 3.5 * s, hy + 3.2 * s);
+    if let Some(path) = pb.finish() {
+        stroke_safe(pixmap, &path, color, 1.4 * s);
+    }
+}
+
+/// Control tab icon: two slider tracks with knobs.
+pub fn draw_sliders(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
+    let s = size / 16.0;
+    let mut pb = PathBuilder::new();
+    for (row, knob) in [(-3.5_f32, 3.0_f32), (3.5, -3.0)] {
+        pb.move_to(cx - 7.0 * s, cy + row * s);
+        pb.line_to(cx + 7.0 * s, cy + row * s);
+        if let Some(path) = PathBuilder::from_circle(cx + knob * s, cy + row * s, 2.4 * s) {
+            fill(pixmap, &path, color);
+        }
+    }
+    if let Some(path) = pb.finish() {
+        stroke_safe(pixmap, &path, color, 1.5 * s);
+    }
+}
+
 /// Wired network: one box on top linked to two boxes below.
 pub fn draw_ethernet(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
     let s = size / 16.0;

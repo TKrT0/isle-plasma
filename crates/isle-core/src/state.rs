@@ -1,4 +1,8 @@
 use crate::config::{Config, IdleMode};
+use crate::control::{
+    BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PowerProfileStatus, Slider,
+    slider_percent,
+};
 use crate::geometry::PillRect;
 use crate::motion::Spring1D;
 use crate::storage::TaskItem;
@@ -31,6 +35,7 @@ pub enum IslandMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandedTab {
+    Control,
     Notifications,
     Overview,
     Tasks,
@@ -40,7 +45,8 @@ pub enum ExpandedTab {
 }
 
 impl ExpandedTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::Control,
         Self::Notifications,
         Self::Overview,
         Self::Tasks,
@@ -51,6 +57,7 @@ impl ExpandedTab {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Control => "Control",
             Self::Notifications => "Notificaciones",
             Self::Overview => "Temporizador",
             Self::Tasks => "Recordatorios",
@@ -311,6 +318,11 @@ pub enum IslandCommand {
     /// Expands the island on `tab`, or collapses it when it already shows that tab.
     OpenTab(ExpandedTab),
     UpdateNetwork(NetworkStatus),
+    UpdateBluetooth(Option<BluetoothStatus>),
+    UpdateNightLight(Option<NightLightStatus>),
+    UpdatePowerProfile(Option<PowerProfileStatus>),
+    /// Left button released (ends a slider drag).
+    LeftRelease,
     PomodoroToggle,
     PomodoroReset,
     TriggerTransient(TransientEvent, Duration),
@@ -380,6 +392,9 @@ pub enum HitAction {
     RecordingPause,
     RecordingSaveReplay,
     Collapse,
+    ControlTile(ControlTile),
+    Slider(Slider),
+    ToggleMute,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -421,6 +436,13 @@ pub struct IslandState {
     pub battery: Option<BatteryStatus>,
     pub network: Option<NetworkStatus>,
     pub status_hovered: bool,
+    pub bluetooth: Option<BluetoothStatus>,
+    pub night_light: Option<NightLightStatus>,
+    pub power_profile: Option<PowerProfileStatus>,
+    /// Control actions for the app layer to carry out.
+    pub pending_controls: Vec<ControlAction>,
+    /// Slider being dragged: which one and its track (x, width).
+    slider_drag: Option<(Slider, f32, f32)>,
     pub clipboard_items: Vec<ClipboardEntry>,
     pub clipboard_filter: ClipboardFilter,
     pub recent_notifications: Vec<NotificationRecord>,
@@ -493,6 +515,11 @@ impl IslandState {
             battery: None,
             network: None,
             status_hovered: false,
+            bluetooth: None,
+            night_light: None,
+            power_profile: None,
+            pending_controls: Vec::new(),
+            slider_drag: None,
             clipboard_items: Vec::new(),
             clipboard_filter: ClipboardFilter::All,
             recent_notifications: Vec::new(),
@@ -607,6 +634,62 @@ impl IslandState {
             Some(Activity::Pomodoro)
         } else {
             None
+        }
+    }
+
+    /// Moves a slider: shown at once (it follows the pointer) and sent to the service.
+    fn set_slider(&mut self, slider: Slider, percent: u8) {
+        match slider {
+            Slider::Volume => {
+                if self.volume_percent != Some(percent) {
+                    self.volume_percent = Some(percent);
+                    self.pending_controls
+                        .push(ControlAction::SetVolume(percent));
+                }
+            }
+            Slider::Brightness => {
+                if self.brightness_percent != Some(percent) {
+                    self.brightness_percent = Some(percent);
+                    self.pending_controls
+                        .push(ControlAction::SetBrightness(percent));
+                }
+            }
+        }
+    }
+
+    fn control_tile_clicked(&mut self, tile: ControlTile, now: Instant) {
+        let action = match tile {
+            ControlTile::Wifi => self
+                .network
+                .as_ref()
+                .map(|n| ControlAction::SetWifi(!n.wifi_enabled)),
+            ControlTile::Bluetooth => self
+                .bluetooth
+                .as_ref()
+                .map(|b| ControlAction::SetBluetooth(!b.powered)),
+            ControlTile::Dnd => {
+                self.handle_hit_action(HitAction::ToggleDnd, now);
+                None
+            }
+            ControlTile::NightLight => self.night_light.map(|n| {
+                if n.enabled {
+                    ControlAction::SetNightLightInhibited(!n.inhibited)
+                } else {
+                    ControlAction::OpenSettings(tile.settings_module())
+                }
+            }),
+            ControlTile::Power => self
+                .power_profile
+                .as_ref()
+                .map(|p| ControlAction::SetPowerProfile(p.next())),
+            ControlTile::Mic => Some(ControlAction::ToggleMicMute),
+        };
+        if let Some(action) = action {
+            if matches!(action, ControlAction::OpenSettings(_)) {
+                self.mode = IslandMode::Idle;
+                self.sync_mode_and_targets();
+            }
+            self.pending_controls.push(action);
         }
     }
 
@@ -804,6 +887,10 @@ impl IslandState {
             }
             IslandCommand::PointerMove(x, y) => {
                 self.pointer_pos = Some((x, y));
+                if let Some((slider, track_x, track_w)) = self.slider_drag {
+                    self.set_slider(slider, slider_percent(x, track_x, track_w));
+                    return true;
+                }
                 let sig = self.hover_signature(x, y);
                 let sig_changed = sig != self.last_hover_sig;
                 self.last_hover_sig = sig;
@@ -839,13 +926,15 @@ impl IslandState {
                         self.sync_mode_and_targets();
                         return true;
                     }
-                    if let Some(action) = self
-                        .hit_targets
-                        .iter()
-                        .find(|t| t.contains(x, y))
-                        .map(|t| t.action)
+                    if let Some(target) =
+                        self.hit_targets.iter().find(|t| t.contains(x, y)).copied()
                     {
-                        return self.handle_hit_action(action, now);
+                        if let HitAction::Slider(slider) = target.action {
+                            self.slider_drag = Some((slider, target.x, target.width));
+                            self.set_slider(slider, slider_percent(x, target.x, target.width));
+                            return true;
+                        }
+                        return self.handle_hit_action(target.action, now);
                     }
                     if self.task_input_focused {
                         self.task_input_focused = false;
@@ -873,7 +962,26 @@ impl IslandState {
                 }
                 false
             }
-            IslandCommand::RightClick(_, _) => false,
+            IslandCommand::RightClick(x, y) => {
+                let tile = self
+                    .hit_targets
+                    .iter()
+                    .find(|t| t.contains(x, y))
+                    .and_then(|t| match t.action {
+                        HitAction::ControlTile(tile) => Some(tile),
+                        _ => None,
+                    });
+                if self.mode == IslandMode::Expanded
+                    && let Some(tile) = tile
+                {
+                    self.pending_controls
+                        .push(ControlAction::OpenSettings(tile.settings_module()));
+                    self.mode = IslandMode::Idle;
+                    self.sync_mode_and_targets();
+                    return true;
+                }
+                false
+            }
             IslandCommand::Escape => {
                 if self.task_input_focused {
                     self.task_input_focused = false;
@@ -966,6 +1074,22 @@ impl IslandState {
                 self.network = Some(status);
                 changed && self.mode == IslandMode::Expanded
             }
+            IslandCommand::UpdateBluetooth(status) => {
+                let changed = self.bluetooth != status;
+                self.bluetooth = status;
+                changed && self.mode == IslandMode::Expanded
+            }
+            IslandCommand::UpdateNightLight(status) => {
+                let changed = self.night_light != status;
+                self.night_light = status;
+                changed && self.mode == IslandMode::Expanded
+            }
+            IslandCommand::UpdatePowerProfile(status) => {
+                let changed = self.power_profile != status;
+                self.power_profile = status;
+                changed && self.mode == IslandMode::Expanded
+            }
+            IslandCommand::LeftRelease => self.slider_drag.take().is_some(),
             IslandCommand::PomodoroToggle => {
                 self.pomodoro.running = !self.pomodoro.running;
                 self.last_second_tick = now;
@@ -1107,6 +1231,28 @@ impl IslandState {
                 self.recent_notifications.truncate(NOTIFICATION_HISTORY);
                 self.notif_scroll = 0;
                 self.mode == IslandMode::Expanded
+            }
+            IslandCommand::Scroll(dy) if self.active_tab == ExpandedTab::Control => {
+                let slider = self.pointer_pos.and_then(|(x, y)| {
+                    self.hit_targets
+                        .iter()
+                        .find(|t| t.contains(x, y))
+                        .and_then(|t| match t.action {
+                            HitAction::Slider(s) => Some(s),
+                            _ => None,
+                        })
+                });
+                let Some(slider) = slider.filter(|_| self.mode == IslandMode::Expanded) else {
+                    return false;
+                };
+                let current = match slider {
+                    Slider::Volume => self.volume_percent,
+                    Slider::Brightness => self.brightness_percent,
+                }
+                .unwrap_or(0) as i32;
+                let step = if dy > 0.0 { -5 } else { 5 };
+                self.set_slider(slider, (current + step).clamp(0, 100) as u8);
+                true
             }
             IslandCommand::Scroll(dy) => {
                 if self.mode != IslandMode::Expanded
@@ -1305,6 +1451,15 @@ impl IslandState {
                 self.mode = IslandMode::Idle;
                 self.sync_mode_and_targets();
                 true
+            }
+            HitAction::ControlTile(tile) => {
+                self.control_tile_clicked(tile, now);
+                true
+            }
+            HitAction::Slider(_) => false,
+            HitAction::ToggleMute => {
+                self.pending_controls.push(ControlAction::ToggleMute);
+                false
             }
             HitAction::ToggleDnd => {
                 self.dnd = !self.dnd;
@@ -1511,6 +1666,68 @@ mod tests {
         let cfg = Config::default();
         let theme = ResolvedTheme::resolve(&cfg);
         IslandState::new(cfg, theme)
+    }
+
+    #[test]
+    fn control_tab_toggles_drags_and_opens_settings() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        st.network = Some(NetworkStatus {
+            kind: NetworkKind::Wifi,
+            bars: 2,
+            name: "casa".into(),
+            wifi_enabled: true,
+        });
+        st.apply(IslandCommand::OpenTab(ExpandedTab::Control), t0);
+        assert_eq!(st.mode, IslandMode::Expanded);
+        for _ in 0..120 {
+            st.tick(0.016, t0);
+        }
+        let pill = st.current_pill();
+        let (tx, ty) = (pill.x + 30.0, pill.y + 60.0);
+        let (sx, sy) = (pill.x + 400.0, pill.y + 90.0);
+        st.hit_targets = vec![
+            HitTarget {
+                x: tx,
+                y: ty,
+                width: 100.0,
+                height: 60.0,
+                action: HitAction::ControlTile(ControlTile::Wifi),
+            },
+            HitTarget {
+                x: sx,
+                y: sy,
+                width: 100.0,
+                height: 20.0,
+                action: HitAction::Slider(Slider::Volume),
+            },
+        ];
+
+        // A toggle asks the service; the state only flips when it confirms.
+        st.apply(IslandCommand::LeftClick(tx + 10.0, ty + 10.0), t0);
+        assert_eq!(st.pending_controls, vec![ControlAction::SetWifi(false)]);
+        assert!(st.network.as_ref().unwrap().wifi_enabled);
+        st.pending_controls.clear();
+
+        // Press on the slider, drag, release.
+        st.apply(IslandCommand::LeftClick(sx + 25.0, sy + 5.0), t0);
+        st.apply(IslandCommand::PointerMove(sx + 80.0, sy + 40.0), t0);
+        st.apply(IslandCommand::LeftRelease, t0);
+        st.apply(IslandCommand::PointerMove(sx + 10.0, sy + 5.0), t0);
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::SetVolume(25), ControlAction::SetVolume(80)]
+        );
+        assert_eq!(st.volume_percent, Some(80));
+        st.pending_controls.clear();
+
+        // Right click on a tile opens its settings page and collapses the island.
+        st.apply(IslandCommand::RightClick(tx + 10.0, ty + 10.0), t0);
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::OpenSettings("kcm_networkmanagement")]
+        );
+        assert_eq!(st.mode, IslandMode::Idle);
     }
 
     #[test]

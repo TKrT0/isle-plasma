@@ -122,8 +122,14 @@ impl AsyncPipeIo {
 pub fn spawn_runtime_monitors(
     opts: RuntimeMonitorOptions,
     sink: EventSink,
-) -> (ClipboardController, RecorderController, AsyncPipeIo) {
+) -> (
+    ClipboardController,
+    RecorderController,
+    AsyncPipeIo,
+    crate::control::ControlController,
+) {
     let (clipboard_ctrl, clipboard_rx) = ClipboardController::new();
+    let (control_ctrl, control_rx) = crate::control::ControlController::new();
     let (recorder_ctrl, recorder_rx) = RecorderController::new_channel();
 
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -133,7 +139,12 @@ pub fn spawn_runtime_monitors(
         Ok(rt) => rt,
         Err(err) => {
             warn!("failed to create tokio runtime for background monitors: {err}");
-            return (clipboard_ctrl, recorder_ctrl, AsyncPipeIo { handle: None });
+            return (
+                clipboard_ctrl,
+                recorder_ctrl,
+                AsyncPipeIo { handle: None },
+                control_ctrl,
+            );
         }
     };
     let pipe_io = AsyncPipeIo {
@@ -151,6 +162,10 @@ pub fn spawn_runtime_monitors(
                 let sink_n = sink.clone();
                 tokio::join!(
                     crate::network::watch_network(sink_n),
+                    crate::control::watch_bluetooth(sink.clone()),
+                    crate::control::watch_night_light(sink.clone()),
+                    crate::control::watch_power_profile(sink.clone()),
+                    crate::control::run_control_loop(control_rx),
                     async move {
                         if opts.osd_enabled {
                             watch_screen_brightness(sink_b).await;
@@ -179,7 +194,7 @@ pub fn spawn_runtime_monitors(
         })
         .expect("failed to spawn isle-runtime thread");
 
-    (clipboard_ctrl, recorder_ctrl, pipe_io)
+    (clipboard_ctrl, recorder_ctrl, pipe_io, control_ctrl)
 }
 
 /// Spawns a single lightweight Tokio runtime thread hosting only the D-Bus listeners.

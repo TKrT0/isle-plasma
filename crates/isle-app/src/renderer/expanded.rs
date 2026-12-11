@@ -28,6 +28,7 @@ impl Renderer {
         for tab in ExpandedTab::ALL {
             let active = state.active_tab == tab;
             let short_lbl = match tab {
+                ExpandedTab::Control => "Control",
                 ExpandedTab::Notifications => "Notifications",
                 ExpandedTab::Overview => "Timer",
                 ExpandedTab::Tasks => "Reminders",
@@ -88,6 +89,16 @@ impl Renderer {
             let icon_cy = tab_y + tab_h * 0.5;
 
             match tab {
+                ExpandedTab::Control => {
+                    self.draw_cached_icon(
+                        pixmap,
+                        CachedIconId::Sliders,
+                        icon_cx * scale,
+                        icon_cy * scale,
+                        14.5 * scale,
+                        icon_col,
+                    );
+                }
                 ExpandedTab::Notifications => {
                     self.draw_cached_icon(
                         pixmap,
@@ -316,6 +327,11 @@ impl Renderer {
         let page_h = pill.height - 46.0 - 20.0; // 150 px
 
         match state.active_tab {
+            ExpandedTab::Control => {
+                self.draw_control_page(
+                    pixmap, state, hits, page_x, page_y, page_w, page_h, alpha, scale,
+                );
+            }
             ExpandedTab::Notifications => {
                 self.draw_notifications_page(
                     pixmap, state, hits, page_x, page_y, page_w, page_h, alpha, scale,

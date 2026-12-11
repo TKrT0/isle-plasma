@@ -1,0 +1,168 @@
+//! Control tab (Phase 8.2): quick toggles and sliders that replace the Plasma tray.
+//! Services report their state in; user actions go out as [`ControlAction`]s, and a toggle
+//! only flips once its service confirms the change.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ControlTile {
+    Wifi,
+    Bluetooth,
+    Dnd,
+    NightLight,
+    Power,
+    Mic,
+}
+
+impl ControlTile {
+    pub const ALL: [Self; 6] = [
+        Self::Wifi,
+        Self::Bluetooth,
+        Self::Dnd,
+        Self::NightLight,
+        Self::Power,
+        Self::Mic,
+    ];
+
+    /// KDE System Settings module opened by a right click on the tile.
+    pub fn settings_module(self) -> &'static str {
+        match self {
+            Self::Wifi => "kcm_networkmanagement",
+            Self::Bluetooth => "kcm_bluetooth",
+            Self::Dnd => "kcm_notifications",
+            Self::NightLight => "kcm_nightlight",
+            Self::Power => "kcm_powerdevilprofilesconfig",
+            Self::Mic => "kcm_pulseaudio",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Slider {
+    Volume,
+    Brightness,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerProfile {
+    PowerSaver,
+    Balanced,
+    Performance,
+}
+
+impl PowerProfile {
+    pub fn from_dbus(name: &str) -> Option<Self> {
+        match name {
+            "power-saver" => Some(Self::PowerSaver),
+            "balanced" => Some(Self::Balanced),
+            "performance" => Some(Self::Performance),
+            _ => None,
+        }
+    }
+
+    pub fn dbus_name(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "power-saver",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "Ahorro",
+            Self::Balanced => "Equilibrado",
+            Self::Performance => "Rendimiento",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerProfileStatus {
+    pub active: PowerProfile,
+    /// Profiles the hardware offers, in saver → performance order.
+    pub available: Vec<PowerProfile>,
+}
+
+impl PowerProfileStatus {
+    /// Next profile in the cycle saver → balanced → performance → saver.
+    pub fn next(&self) -> PowerProfile {
+        let i = self
+            .available
+            .iter()
+            .position(|p| *p == self.active)
+            .unwrap_or(0);
+        self.available
+            .get((i + 1) % self.available.len().max(1))
+            .copied()
+            .unwrap_or(PowerProfile::Balanced)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluetoothStatus {
+    pub powered: bool,
+    /// Names of connected devices.
+    pub connected: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NightLightStatus {
+    /// Enabled in System Settings.
+    pub enabled: bool,
+    /// Paused (by isle or any other app).
+    pub inhibited: bool,
+    /// Currently tinting the screen.
+    pub running: bool,
+}
+
+/// A user action from the Control tab or the status pill, carried out by the app layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlAction {
+    SetWifi(bool),
+    SetBluetooth(bool),
+    SetNightLightInhibited(bool),
+    SetPowerProfile(PowerProfile),
+    SetVolume(u8),
+    AdjustVolume(i32),
+    ToggleMute,
+    ToggleMicMute,
+    SetBrightness(u8),
+    OpenSettings(&'static str),
+}
+
+/// Slider value (0-100) for a pointer at `x` over a track starting at `track_x`.
+pub fn slider_percent(x: f32, track_x: f32, track_w: f32) -> u8 {
+    if track_w <= 0.0 {
+        return 0;
+    }
+    (((x - track_x) / track_w).clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_profiles_cycle_over_available_ones() {
+        let mut st = PowerProfileStatus {
+            active: PowerProfile::Balanced,
+            available: vec![
+                PowerProfile::PowerSaver,
+                PowerProfile::Balanced,
+                PowerProfile::Performance,
+            ],
+        };
+        assert_eq!(st.next(), PowerProfile::Performance);
+        st.active = PowerProfile::Performance;
+        assert_eq!(st.next(), PowerProfile::PowerSaver);
+        st.available.pop();
+        st.active = PowerProfile::Balanced;
+        assert_eq!(st.next(), PowerProfile::PowerSaver);
+    }
+
+    #[test]
+    fn slider_maps_pointer_to_percent() {
+        assert_eq!(slider_percent(0.0, 10.0, 100.0), 0);
+        assert_eq!(slider_percent(60.0, 10.0, 100.0), 50);
+        assert_eq!(slider_percent(500.0, 10.0, 100.0), 100);
+    }
+}

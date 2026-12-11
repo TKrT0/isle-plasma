@@ -15,8 +15,13 @@ use tracing_subscriber::EnvFilter;
 fn main() {
     // `isle notify ...` is a one-shot client: send to the running isle and exit.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("notify") {
-        let code = match ipc::parse_notify_args(&args[1..]).and_then(|req| ipc::send(&req)) {
+    let request = match args.first().map(String::as_str) {
+        Some("notify") => Some(ipc::parse_notify_args(&args[1..])),
+        Some("open") => Some(ipc::parse_open_args(&args[1..])),
+        _ => None,
+    };
+    if let Some(request) = request {
+        let code = match request.and_then(|req| ipc::send(&req)) {
             Ok(()) => 0,
             Err(msg) => {
                 eprintln!("{msg}");

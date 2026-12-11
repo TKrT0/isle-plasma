@@ -22,6 +22,8 @@ use tracing::{debug, info, warn};
 #[derive(Debug, Clone, Copy)]
 pub enum AudioCommand {
     AdjustVolume(i32),
+    /// Sets the default sink volume (Control tab slider); unmutes above 0 %.
+    SetVolume(u8),
     ToggleMute,
     ToggleMicMute,
 }
@@ -44,6 +46,10 @@ impl AudioController {
 
     pub fn adjust_volume(&self, delta_percent: i32) {
         self.send_cmd(AudioCommand::AdjustVolume(delta_percent));
+    }
+
+    pub fn set_volume(&self, percent: u8) {
+        self.send_cmd(AudioCommand::SetVolume(percent.min(100)));
     }
 
     pub fn toggle_mute(&self) {
@@ -528,6 +534,24 @@ fn apply_audio_command(
                         muted,
                         show_osd: true,
                     });
+                }
+            });
+        }
+        AudioCommand::SetVolume(percent) => {
+            let sink_name = state.borrow().default_sink.clone();
+            if sink_name.is_empty() {
+                return;
+            }
+            let mut intro_set = context.introspect();
+            intro.get_sink_info_by_name(&sink_name.clone(), move |res| {
+                if let ListResult::Item(info) = res {
+                    let raw = ((percent as f64 / 100.0) * Volume::NORMAL.0 as f64).round() as u32;
+                    let mut vols = ChannelVolumes::default();
+                    vols.set(info.volume.len(), Volume(raw));
+                    intro_set.set_sink_volume_by_name(&sink_name, &vols, None);
+                    if info.mute && percent > 0 {
+                        intro_set.set_sink_mute_by_name(&sink_name, false, None);
+                    }
                 }
             });
         }

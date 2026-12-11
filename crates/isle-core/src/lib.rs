@@ -1,5 +1,6 @@
 pub mod clock;
 pub mod config;
+pub mod control;
 pub mod geometry;
 pub mod motion;
 pub mod state;
@@ -9,6 +10,10 @@ pub mod theme;
 pub use config::{
     Config, IdleMode, LayerKind, ModulesConfig, NotificationsConfig, PositionAnchor,
     PositionConfig, RecorderBackend, RecorderConfig, StatusPillConfig, ThemeConfig, ThemePreset,
+};
+pub use control::{
+    BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PowerProfile,
+    PowerProfileStatus, Slider,
 };
 pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};
 pub use motion::{CubicBezier, Spring1D};

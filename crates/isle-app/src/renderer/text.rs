@@ -191,6 +191,13 @@ impl Renderer {
         let white = Rgba::rgb(255, 255, 255);
         match icon {
             CachedIconId::Sun => icons::draw_sun(&mut scratch, half, half, size_px, white),
+            CachedIconId::Sliders => icons::draw_sliders(&mut scratch, half, half, size_px, white),
+            CachedIconId::Bluetooth => {
+                icons::draw_bluetooth(&mut scratch, half, half, size_px, white)
+            }
+            CachedIconId::NightLight => {
+                icons::draw_night_light(&mut scratch, half, half, size_px, white)
+            }
             CachedIconId::Mic => icons::draw_mic(&mut scratch, half, half, size_px, white),
             CachedIconId::MicMuted => {
                 icons::draw_mic_muted(&mut scratch, half, half, size_px, white)

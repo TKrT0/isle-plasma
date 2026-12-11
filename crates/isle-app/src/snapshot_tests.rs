@@ -15,10 +15,11 @@
 use crate::renderer::{Renderer, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH};
 use chrono::{Local, TimeZone};
 use isle_core::{
-    AgyUsageState, BatteryChargeState, BatteryStatus, CANVAS_HEIGHT, CANVAS_WIDTH, ClipboardEntry,
-    ClipboardKind, Config, ExpandedTab, IslandCommand, IslandState, NetworkKind, NetworkStatus,
-    NotificationRecord, RecordingStatus, ResolvedTheme, StatusView, TaskItem, TransientEvent,
-    UsagePool, UsageWindow, clock,
+    AgyUsageState, BatteryChargeState, BatteryStatus, BluetoothStatus, CANVAS_HEIGHT, CANVAS_WIDTH,
+    ClipboardEntry, ClipboardKind, Config, ExpandedTab, IslandCommand, IslandState, NetworkKind,
+    NetworkStatus, NightLightStatus, NotificationRecord, PowerProfile, PowerProfileStatus,
+    RecordingStatus, ResolvedTheme, StatusView, TaskItem, TransientEvent, UsagePool, UsageWindow,
+    clock,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -119,6 +120,34 @@ fn expanded(tab: ExpandedTab) -> Pixmap {
     st.apply(IslandCommand::ToggleExpand, t0);
     st.apply(IslandCommand::SelectTab(tab), t0);
     match tab {
+        ExpandedTab::Control => {
+            st.network = Some(NetworkStatus {
+                kind: NetworkKind::Wifi,
+                bars: 3,
+                name: "Casa 5G".into(),
+                wifi_enabled: true,
+            });
+            st.bluetooth = Some(BluetoothStatus {
+                powered: true,
+                connected: vec!["Auriculares".into()],
+            });
+            st.night_light = Some(NightLightStatus {
+                enabled: true,
+                inhibited: true,
+                running: false,
+            });
+            st.power_profile = Some(PowerProfileStatus {
+                active: PowerProfile::Balanced,
+                available: vec![PowerProfile::PowerSaver, PowerProfile::Balanced],
+            });
+            st.dnd = true;
+            st.volume_percent = Some(45);
+            st.brightness_percent = Some(70);
+            st.battery = Some(BatteryStatus {
+                percent: 64,
+                state: BatteryChargeState::Discharging,
+            });
+        }
         ExpandedTab::Notifications => {
             push_sample_notifications(&mut st, t0, 2);
             st.transient = None;
@@ -299,6 +328,7 @@ fn snapshot_volume_osd() {
 #[ignore = "goldens depend on local fonts; run with --ignored"]
 fn snapshot_expanded_tabs() {
     for (tab, name) in [
+        (ExpandedTab::Control, "expanded-control"),
         (ExpandedTab::Overview, "expanded-overview"),
         (ExpandedTab::Notifications, "expanded-notifications"),
         (ExpandedTab::Tasks, "expanded-tasks"),

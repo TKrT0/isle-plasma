@@ -1,10 +1,16 @@
-use isle_core::{AgyUsageState, BatteryStatus, ClipboardEntry, NetworkStatus, RecordingStatus};
+use isle_core::{
+    AgyUsageState, BatteryStatus, BluetoothStatus, ClipboardEntry, NetworkStatus, NightLightStatus,
+    PowerProfileStatus, RecordingStatus,
+};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum SystemEvent {
     ConfigOrThemeChanged,
     Network(NetworkStatus),
+    Bluetooth(Option<BluetoothStatus>),
+    NightLight(Option<NightLightStatus>),
+    PowerProfile(Option<PowerProfileStatus>),
     Volume {
         percent: u8,
         muted: bool,

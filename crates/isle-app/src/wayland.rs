@@ -3,12 +3,12 @@ use crate::renderer::{Renderer, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH};
 use crate::surface::{IslandSurface, SurfaceGlobals, SurfaceKind};
 use chrono::Timelike;
 use isle_core::{
-    CANVAS_HEIGHT, CANVAS_WIDTH, Config, ExpandedTab, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
+    CANVAS_HEIGHT, CANVAS_WIDTH, Config, ControlAction, ExpandedTab, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
     LayerKind, PillRect, PositionAnchor, PositionConfig, ResolvedTheme, NotificationMutation, NotificationRecord, NotificationStore, TaskMutation, TaskStore,
     TransientEvent, load_local_ics_event_days,
 };
 use isle_integrations::{
-    AgyUsageController, AsyncPipeIo, ClipboardController, ConfigWatcher, EventSink,
+    AgyUsageController, AsyncPipeIo, AudioController, ClipboardController, ControlController, ConfigWatcher, EventSink,
     RecorderController, RuntimeMonitorOptions, SystemEvent, spawn_agy_usage_monitor,
     spawn_audio_monitor, spawn_runtime_monitors,
 };
@@ -141,6 +141,8 @@ pub struct IsleApp {
     pub state: IslandState,
     renderer: Renderer,
     clipboard: ClipboardController,
+    audio: AudioController,
+    control: ControlController,
     pipe_io: AsyncPipeIo,
     event_sink: EventSink,
     agy_usage: Option<AgyUsageController>,
@@ -247,13 +249,13 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     });
 
     let config_watcher = ConfigWatcher::start(event_sink.clone());
-    let _audio = spawn_audio_monitor(event_sink.clone());
+    let audio = spawn_audio_monitor(event_sink.clone());
     let agy_usage = if config.modules.usage {
         Some(spawn_agy_usage_monitor(event_sink.clone()))
     } else {
         None
     };
-    let (clipboard, recorder, pipe_io) = spawn_runtime_monitors(
+    let (clipboard, recorder, pipe_io, control) = spawn_runtime_monitors(
         RuntimeMonitorOptions {
             osd_enabled: config.modules.osd,
             notifications_enabled: config.modules.notifications,
@@ -331,6 +333,8 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         state,
         renderer,
         clipboard,
+        audio,
+        control,
         pipe_io,
         event_sink,
         agy_usage,
@@ -386,6 +390,12 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
                     move |_, listener, app| {
                         while let Ok((stream, _)) = listener.accept() {
                             if let Some(req) = crate::ipc::read_request(stream) {
+                                if let Some(tab) = req.open.as_deref() {
+                                    if let Some(tab) = crate::ipc::tab_by_name(tab) {
+                                        app.apply_command(IslandCommand::OpenTab(tab), &qh_ipc);
+                                    }
+                                    continue;
+                                }
                                 app.push_notification(
                                     req.app.unwrap_or_else(|| "Terminal".to_string()),
                                     req.title,
@@ -558,6 +568,15 @@ impl IsleApp {
         match event {
             SystemEvent::Network(status) => {
                 self.apply_command(IslandCommand::UpdateNetwork(status), qh);
+            }
+            SystemEvent::Bluetooth(status) => {
+                self.apply_command(IslandCommand::UpdateBluetooth(status), qh);
+            }
+            SystemEvent::NightLight(status) => {
+                self.apply_command(IslandCommand::UpdateNightLight(status), qh);
+            }
+            SystemEvent::PowerProfile(status) => {
+                self.apply_command(IslandCommand::UpdatePowerProfile(status), qh);
             }
             SystemEvent::ConfigOrThemeChanged => {
                 // Trailing-edge 300ms debounce so Plasma/editor write bursts settle before reading.
@@ -742,7 +761,33 @@ impl IsleApp {
             self.schedule_draw(qh);
             self.ensure_timer_within(now, qh);
         }
+        for action in std::mem::take(&mut self.state.pending_controls) {
+            self.run_control(action);
+        }
         self.redraw_status_if_changed(qh);
+    }
+
+    /// Audio and settings run here; D-Bus toggles go to the `isle-runtime` thread.
+    fn run_control(&mut self, action: ControlAction) {
+        match action {
+            ControlAction::SetVolume(p) => self.audio.set_volume(p),
+            ControlAction::AdjustVolume(d) => self.audio.adjust_volume(d),
+            ControlAction::ToggleMute => self.audio.toggle_mute(),
+            ControlAction::ToggleMicMute => self.audio.toggle_mic_mute(),
+            ControlAction::OpenSettings(module) => {
+                // `setsid -f` detaches System Settings so it is never left as our zombie.
+                if let Err(err) = std::process::Command::new("setsid")
+                    .args(["-f", "systemsettings", module])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                {
+                    warn!("cannot open System Settings ({module}): {err}");
+                }
+            }
+            other => self.control.send(other),
+        }
     }
 
     /// Creates, moves or removes the status pill surface to match `[status_pill]`.
@@ -1244,6 +1289,9 @@ impl PointerHandler for IsleApp {
                         self.apply_command(IslandCommand::RightClick(x, y), qh);
                     }
                 }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    self.apply_command(IslandCommand::LeftRelease, qh);
+                }
                 PointerEventKind::Axis { vertical, .. } => {
                     self.scroll_accum += vertical.absolute;
                     while self.scroll_accum.abs() >= 15.0 {
@@ -1263,12 +1311,21 @@ impl IsleApp {
         match event.kind {
             PointerEventKind::Enter { .. } => self.state.status_hovered = true,
             PointerEventKind::Leave { .. } => self.state.status_hovered = false,
+            // Wheel over the status pill: volume, like the Plasma tray icon.
+            PointerEventKind::Axis { vertical, .. } => {
+                self.scroll_accum += vertical.absolute;
+                while self.scroll_accum.abs() >= 15.0 {
+                    let step = self.scroll_accum.signum();
+                    self.scroll_accum -= step * 15.0;
+                    self.audio.adjust_volume(if step > 0.0 { -5 } else { 5 });
+                }
+            }
             PointerEventKind::Press {
                 button: BTN_LEFT, ..
             } => {
                 let (x, y) = (event.position.0 as f32, event.position.1 as f32);
                 if self.status_pill.is_some_and(|p| p.contains(x, y)) {
-                    self.apply_command(IslandCommand::OpenTab(ExpandedTab::Overview), qh);
+                    self.apply_command(IslandCommand::OpenTab(ExpandedTab::Control), qh);
                 }
             }
             _ => {}

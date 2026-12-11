@@ -1,5 +1,6 @@
-//! Local notification socket: `isle notify "Título" "Mensaje"` from scripts, builds and
-//! agent hooks shows a notification in the island.
+//! Local control socket: `isle notify "Título" "Mensaje"` from scripts, builds and agent
+//! hooks shows a notification; `isle open control` opens (or closes) a tab, e.g. from a
+//! KDE global shortcut.
 //!
 //! The socket lives at `$XDG_RUNTIME_DIR/isle.sock` (mode 0600, inside a 0700 runtime
 //! dir). Each connection sends one JSON line; the listener is a calloop source, so it
@@ -17,11 +18,15 @@ const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyRequest {
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub body: String,
     #[serde(default)]
     pub app: Option<String>,
+    /// Tab to open instead of notifying (`isle open`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
 }
 
 pub fn socket_path() -> Option<PathBuf> {
@@ -59,7 +64,8 @@ pub fn read_request(stream: UnixStream) -> Option<NotifyRequest> {
         .read_line(&mut line)
         .ok()?;
     let req: NotifyRequest = serde_json::from_str(line.trim()).ok()?;
-    (!req.title.trim().is_empty() || !req.body.trim().is_empty()).then_some(req)
+    (req.open.is_some() || !req.title.trim().is_empty() || !req.body.trim().is_empty())
+        .then_some(req)
 }
 
 /// Client side of `isle notify`.
@@ -109,7 +115,45 @@ pub fn parse_notify_args(args: &[String]) -> Result<NotifyRequest, String> {
     if title.trim().is_empty() && body.trim().is_empty() {
         return Err(NOTIFY_USAGE.to_string());
     }
-    Ok(NotifyRequest { title, body, app })
+    Ok(NotifyRequest {
+        title,
+        body,
+        app,
+        open: None,
+    })
+}
+
+/// Tabs accepted by `isle open`.
+pub const OPEN_USAGE: &str =
+    "Uso: isle open control|notifications|timer|reminders|shelf|calendar|usage";
+
+pub fn parse_open_args(args: &[String]) -> Result<NotifyRequest, String> {
+    let [tab] = args else {
+        return Err(OPEN_USAGE.to_string());
+    };
+    if tab_by_name(tab).is_none() {
+        return Err(OPEN_USAGE.to_string());
+    }
+    Ok(NotifyRequest {
+        title: String::new(),
+        body: String::new(),
+        app: None,
+        open: Some(tab.clone()),
+    })
+}
+
+pub fn tab_by_name(name: &str) -> Option<isle_core::ExpandedTab> {
+    use isle_core::ExpandedTab::*;
+    Some(match name {
+        "control" => Control,
+        "notifications" => Notifications,
+        "timer" => Overview,
+        "reminders" => Tasks,
+        "shelf" => Clipboard,
+        "calendar" => Calendar,
+        "usage" => Usage,
+        _ => return None,
+    })
 }
 
 pub const NOTIFY_USAGE: &str = "Uso: isle notify [--app APP] TÍTULO [MENSAJE]
@@ -130,7 +174,8 @@ mod tests {
             NotifyRequest {
                 title: "Build".into(),
                 body: "listo".into(),
-                app: None
+                app: None,
+                open: None,
             }
         );
         assert_eq!(
@@ -138,11 +183,20 @@ mod tests {
             NotifyRequest {
                 title: "Tests".into(),
                 body: "ok".into(),
-                app: Some("cargo".into())
+                app: Some("cargo".into()),
+                open: None,
             }
         );
         assert!(parse_notify_args(&args(&[])).is_err());
         assert!(parse_notify_args(&args(&["--title"])).is_err());
+        assert_eq!(
+            parse_open_args(&args(&["control"]))
+                .unwrap()
+                .open
+                .as_deref(),
+            Some("control")
+        );
+        assert!(parse_open_args(&args(&["nope"])).is_err());
     }
 
     #[test]

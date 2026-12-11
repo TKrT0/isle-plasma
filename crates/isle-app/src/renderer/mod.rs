@@ -61,6 +61,9 @@ enum CachedIconId {
     TextLines,
     Moon,
     Close,
+    Sliders,
+    Bluetooth,
+    NightLight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

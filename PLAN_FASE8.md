@@ -69,7 +69,10 @@ Reglas de robustez que aplican a todas las sub-fases:
 - Clic → expande la píldora central en **Control**.
 - `IslandState` sigue siendo uno; cada superficie renderiza su parte. Las regiones de input/blur ya son por superficie.
 
-### 8.2 — Pestaña Control
+### 8.2 — Pestaña Control ✅
+
+> Hecho: pestaña **Control** (primera) con mosaicos Wi-Fi, Bluetooth, No molestar, Luz nocturna, Energía y Micrófono (clic = alternar cuando el servicio confirma; clic derecho = su página de Ajustes del sistema), deslizadores de volumen y brillo (arrastre y rueda; el icono del altavoz silencia) y batería. La rueda sobre la píldora de estado cambia el volumen. `isle open <pestaña>` abre/cierra una pestaña (para atajos de KDE). Pendiente: selector de salida de audio y tiempo restante de batería. El mosaico «Grabar» no se añadió: la grabación ya está en la cabecera de la isla.
+
 
 Mosaicos (toggle + subtítulo) y deslizadores:
 
