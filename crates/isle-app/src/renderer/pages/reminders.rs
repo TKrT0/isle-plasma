@@ -27,7 +27,7 @@ impl Renderer {
         // Header row: "Reminders" (orange) on left, count (orange) + round "+" button on right
         self.draw_text(
             pixmap,
-            "Reminders",
+            "Recordatorios",
             x,
             y + 2.0,
             13.8,
@@ -215,7 +215,7 @@ impl Renderer {
             } else if !state.task_input.is_empty() {
                 truncate(&state.task_input, 50)
             } else {
-                "New reminder".to_string()
+                "Nuevo recordatorio".to_string()
             };
             self.draw_text(
                 pixmap,

@@ -285,7 +285,7 @@ impl Renderer {
                 }
                 self.draw_text(
                     pixmap,
-                    "Mute",
+                    "Mudo",
                     pill_x + 7.5,
                     cy - 6.2,
                     10.2,

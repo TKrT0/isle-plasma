@@ -27,15 +27,7 @@ impl Renderer {
 
         for tab in ExpandedTab::ALL {
             let active = state.active_tab == tab;
-            let short_lbl = match tab {
-                ExpandedTab::Control => "Control",
-                ExpandedTab::Notifications => "Notifications",
-                ExpandedTab::Overview => "Timer",
-                ExpandedTab::Tasks => "Reminders",
-                ExpandedTab::Clipboard => "Shelf",
-                ExpandedTab::Calendar => "Calendar",
-                ExpandedTab::Usage => "Usage",
-            };
+            let short_lbl = tab.label();
             let tw = if active {
                 // Exact fit for icon + 6px gap + label + 10px side padding
                 34.0 + (short_lbl.chars().count() as f32) * 7.6 + 8.0

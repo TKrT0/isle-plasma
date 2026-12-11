@@ -24,7 +24,7 @@ impl Renderer {
         let bar_h = 28.0;
 
         // 1. Segmented pill: [ Clipboard | Files ]
-        let seg_w = 136.0;
+        let seg_w = 152.0;
         if let Some(p) = rounded_rect_path(
             x * scale,
             y * scale,
@@ -44,8 +44,8 @@ impl Renderer {
         let inner_h = bar_h - 6.0;
         let inner_y = y + 3.0;
         for (idx, (lbl, sw, target_filter, active)) in [
-            ("Clipboard", 78.0, ClipboardFilter::All, !files_mode),
-            ("Files", 50.0, ClipboardFilter::Files, files_mode),
+            ("Recientes", 78.0, ClipboardFilter::All, !files_mode),
+            ("Archivos", 66.0, ClipboardFilter::Files, files_mode),
         ]
         .into_iter()
         .enumerate()

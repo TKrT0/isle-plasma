@@ -74,14 +74,14 @@ impl Renderer {
             scale,
         );
         let phase = if state.pomodoro.is_break {
-            "Break"
+            "Pausa"
         } else {
-            "Focus"
+            "Foco"
         };
         self.draw_text(
             pixmap,
             phase,
-            ring_cx - 17.0,
+            ring_cx - phase.chars().count() as f32 * 11.2 * 0.3,
             cy + 9.0,
             11.2,
             false,
@@ -105,7 +105,7 @@ impl Renderer {
             work_y,
             step_w,
             step_h,
-            "Work",
+            "Foco",
             state.pomodoro.work_mins,
             locked,
             HitAction::PomodoroWorkDelta(-5),
@@ -121,7 +121,7 @@ impl Renderer {
             break_y,
             step_w,
             step_h,
-            "Break",
+            "Pausa",
             state.pomodoro.break_mins,
             locked,
             HitAction::PomodoroBreakDelta(-1),
@@ -133,7 +133,7 @@ impl Renderer {
         // 3. Right controls: circular Reset (38×38) + pill Start/Pause (104×38)
         let ctrl_h = 38.0;
         let ctrl_y = cy - ctrl_h * 0.5;
-        let start_w = 104.0;
+        let start_w = 112.0;
         let start_x = x + w - start_w - 8.0;
         let reset_d = 38.0;
         let reset_x = start_x - reset_d - 10.0;
@@ -197,9 +197,9 @@ impl Renderer {
         self.draw_text(
             pixmap,
             if state.pomodoro.running {
-                "Pause"
+                "Pausar"
             } else {
-                "Start"
+                "Iniciar"
             },
             start_x + 42.0,
             ctrl_y + 10.5,

@@ -198,9 +198,16 @@ impl Renderer {
         let rw = w - month_w - 22.0;
 
         let day_heading = if viewing_current && selected_day == today.day() {
-            format!("Hoy, {} {}", today.day(), spanish_month_full(today.month()))
+            format!(
+                "Hoy, {} de {}",
+                today.day(),
+                spanish_month_full(today.month()).to_lowercase()
+            )
         } else {
-            format!("{selected_day} {}", spanish_month_full(view_month))
+            format!(
+                "{selected_day} de {}",
+                spanish_month_full(view_month).to_lowercase()
+            )
         };
         self.draw_text(
             pixmap,

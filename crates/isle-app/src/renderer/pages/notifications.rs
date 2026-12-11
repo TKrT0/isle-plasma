@@ -25,7 +25,7 @@ impl Renderer {
 
         self.draw_text(
             pixmap,
-            "Notifications",
+            "Notificaciones",
             x,
             y + 2.0,
             13.5,
@@ -38,7 +38,7 @@ impl Renderer {
         let btn_h = 24.0;
         let mut right = x + w;
         if !state.recent_notifications.is_empty() {
-            let clear_w = 56.0;
+            let clear_w = 64.0;
             let clear_x = right - clear_w;
             let clear_hover = pointer.is_some_and(|(px, py)| {
                 px >= clear_x && px <= clear_x + clear_w && py >= y && py <= y + btn_h
@@ -56,7 +56,7 @@ impl Renderer {
             );
             self.draw_text(
                 pixmap,
-                "Clear",
+                "Borrar",
                 clear_x + 12.0,
                 y + 5.0,
                 11.5,
