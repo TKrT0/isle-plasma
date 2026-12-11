@@ -175,6 +175,12 @@ impl ResolvedTheme {
         Self::from_sources(config, punchi.as_ref(), &kde, wallpaper)
     }
 
+    /// Resolves the theme from `config` alone, ignoring Punchi Dock, `kdeglobals` and
+    /// the wallpaper, so the result is identical on every machine (render snapshots).
+    pub fn resolve_isolated(config: &Config) -> Self {
+        Self::from_sources(config, None, &KdePalette::default(), None)
+    }
+
     fn from_sources(
         config: &Config,
         punchi: Option<&PunchiProfile>,

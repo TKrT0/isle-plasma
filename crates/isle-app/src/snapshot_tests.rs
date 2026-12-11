@@ -1,0 +1,300 @@
+//! Render snapshot tests: every island state is drawn with a fixed theme and a frozen
+//! clock and compared against the golden PNGs in `tests/snapshots/`.
+//!
+//! Text goes through the system fonts (`fc-match`), so the goldens are only valid on the
+//! machine that recorded them. That is why these tests are ignored by default and CI
+//! does not run them. Run them locally before and after touching the renderer:
+//!
+//! ```text
+//! cargo test -p isle-app snapshot -- --ignored               # compare
+//! ISLE_UPDATE_SNAPSHOTS=1 cargo test -p isle-app snapshot -- --ignored   # record
+//! ```
+//!
+//! On a mismatch the actual frame is written next to the golden as `<name>.actual.png`.
+
+use crate::renderer::Renderer;
+use chrono::{Local, TimeZone};
+use isle_core::{
+    AgyUsageState, BatteryChargeState, BatteryStatus, CANVAS_HEIGHT, CANVAS_WIDTH, ClipboardEntry,
+    ClipboardKind, Config, ExpandedTab, IslandCommand, IslandState, RecordingStatus, ResolvedTheme,
+    TaskItem, TransientEvent, UsagePool, UsageWindow, clock,
+};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tiny_skia::{IntSize, Pixmap};
+
+/// A channel may differ by this much (antialiasing noise) before a pixel counts as changed.
+const CHANNEL_TOLERANCE: u8 = 3;
+/// Share of changed pixels allowed before a snapshot fails.
+const MAX_CHANGED_RATIO: f64 = 0.0005;
+
+fn snapshot_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots")
+}
+
+fn frozen_state() -> (IslandState, Instant) {
+    clock::freeze(Some(Local.with_ymd_and_hms(2026, 3, 14, 9, 41, 0).unwrap()));
+    let cfg = Config::default();
+    let theme = ResolvedTheme::resolve_isolated(&cfg);
+    (IslandState::new(cfg, theme), Instant::now())
+}
+
+/// Lets springs and fades settle, then renders one frame into an RGBA pixmap.
+fn render(state: &mut IslandState, mut now: Instant, scale: f32) -> Pixmap {
+    for _ in 0..240 {
+        now += Duration::from_millis(16);
+        state.tick(0.016, now);
+    }
+    // The breathing phase depends on elapsed time; pin it so frames are reproducible.
+    state.anim_time = 0.0;
+
+    let bw = (CANVAS_WIDTH as f32 * scale).round() as u32;
+    let bh = (CANVAS_HEIGHT as f32 * scale).round() as u32;
+    let mut buf = vec![0u8; (bw * bh * 4) as usize];
+    let mut renderer = Renderer::new(&state.theme.font_family);
+    renderer.render(state, &mut buf, bw, bh, scale);
+
+    // Wayland buffer is premultiplied BGRA; tiny-skia pixmaps are premultiplied RGBA.
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Pixmap::from_vec(buf, IntSize::from_wh(bw, bh).unwrap()).unwrap()
+}
+
+fn assert_snapshot(name: &str, actual: &Pixmap) {
+    let dir = snapshot_dir();
+    let golden_path = dir.join(format!("{name}.png"));
+    let actual_path = dir.join(format!("{name}.actual.png"));
+
+    if std::env::var_os("ISLE_UPDATE_SNAPSHOTS").is_some() {
+        std::fs::create_dir_all(&dir).unwrap();
+        actual.save_png(&golden_path).unwrap();
+        let _ = std::fs::remove_file(&actual_path);
+        return;
+    }
+
+    let golden = Pixmap::load_png(&golden_path).unwrap_or_else(|_| {
+        panic!(
+            "missing golden {}; record it with ISLE_UPDATE_SNAPSHOTS=1",
+            golden_path.display()
+        )
+    });
+    let same_size = golden.width() == actual.width() && golden.height() == actual.height();
+    let changed = if same_size {
+        golden
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(actual.data().as_chunks::<4>().0)
+            .filter(|(g, a)| {
+                g.iter()
+                    .zip(*a)
+                    .any(|(x, y)| x.abs_diff(*y) > CHANNEL_TOLERANCE)
+            })
+            .count()
+    } else {
+        usize::MAX
+    };
+    let total = (actual.width() * actual.height()) as usize;
+    if !same_size || changed as f64 / total as f64 > MAX_CHANGED_RATIO {
+        actual.save_png(&actual_path).unwrap();
+        panic!(
+            "snapshot `{name}` changed ({}): compare {} with {}",
+            if same_size {
+                format!("{changed} of {total} pixels")
+            } else {
+                "size differs".to_string()
+            },
+            golden_path.display(),
+            actual_path.display()
+        );
+    }
+    let _ = std::fs::remove_file(&actual_path);
+}
+
+fn expanded(tab: ExpandedTab) -> Pixmap {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::ToggleExpand, t0);
+    st.apply(IslandCommand::SelectTab(tab), t0);
+    match tab {
+        ExpandedTab::Notifications => {
+            for (app, summary, body) in [
+                ("Discord", "Nuevo mensaje", "¿Te unes a la llamada?"),
+                ("Firefox", "Descarga completa", "isle-plasma.tar.gz"),
+            ] {
+                st.apply(
+                    IslandCommand::PushNotification {
+                        app: app.into(),
+                        summary: summary.into(),
+                        body: body.into(),
+                    },
+                    t0,
+                );
+            }
+            st.transient = None;
+        }
+        ExpandedTab::Tasks => {
+            st.apply(
+                IslandCommand::SetTasks(vec![
+                    TaskItem {
+                        id: 1,
+                        title: "Revisar PR".into(),
+                        completed: false,
+                    },
+                    TaskItem {
+                        id: 2,
+                        title: "Probar Isle".into(),
+                        completed: true,
+                    },
+                ]),
+                t0,
+            );
+        }
+        ExpandedTab::Clipboard => {
+            st.apply(
+                IslandCommand::UpdateClipboard(vec![
+                    ClipboardEntry {
+                        index: 0,
+                        kind: ClipboardKind::Text,
+                        preview: "cargo test --workspace".into(),
+                    },
+                    ClipboardEntry {
+                        index: 1,
+                        kind: ClipboardKind::Image,
+                        preview: "Captura 1920×1080".into(),
+                    },
+                ]),
+                t0,
+            );
+        }
+        ExpandedTab::Usage => {
+            st.apply(
+                IslandCommand::UpdateAgyUsage(AgyUsageState {
+                    pools: vec![UsagePool {
+                        id: "agy-gemini".into(),
+                        name: "Gemini".into(),
+                        plan: "Pro".into(),
+                        windows: vec![
+                            UsageWindow {
+                                label: "5h".into(),
+                                used_percent: 42.0,
+                                reset_time_rfc3339: Some("2026-03-14T12:00:00Z".into()),
+                            },
+                            UsageWindow {
+                                label: "Semana".into(),
+                                used_percent: 71.0,
+                                reset_time_rfc3339: Some("2026-03-18T00:00:00Z".into()),
+                            },
+                        ],
+                    }],
+                    updated_label: "09:30".into(),
+                    updated_epoch_secs: 0,
+                    loading: false,
+                    note: None,
+                }),
+                t0,
+            );
+        }
+        ExpandedTab::Overview | ExpandedTab::Calendar => {}
+    }
+    render(&mut st, t0, 1.0)
+}
+
+fn recording() -> RecordingStatus {
+    RecordingStatus {
+        backend: "obs".into(),
+        label: "OBS".into(),
+        elapsed_secs: 754,
+        paused: false,
+        can_pause: true,
+        replay_active: false,
+    }
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_idle() {
+    let (mut st, t0) = frozen_state();
+    assert_snapshot("idle", &render(&mut st, t0, 1.0));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_idle_hidpi() {
+    let (mut st, t0) = frozen_state();
+    assert_snapshot("idle@1.25", &render(&mut st, t0, 1.25));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_charging_settled() {
+    let (mut st, t0) = frozen_state();
+    st.apply(
+        IslandCommand::UpdateBattery {
+            status: BatteryStatus {
+                percent: 64,
+                state: BatteryChargeState::Charging,
+            },
+            show_osd: false,
+        },
+        t0,
+    );
+    assert_snapshot("charging", &render(&mut st, t0, 1.0));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_recording() {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::SetRecording(Some(recording())), t0);
+    assert_snapshot("recording", &render(&mut st, t0, 1.0));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_mic_active() {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::SetMicActive(Some("Discord".into())), t0);
+    assert_snapshot("mic", &render(&mut st, t0, 1.0));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_pomodoro() {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::PomodoroToggle, t0);
+    assert_snapshot("pomodoro", &render(&mut st, t0, 1.0));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_volume_osd() {
+    let (mut st, t0) = frozen_state();
+    st.apply(
+        IslandCommand::TriggerTransient(
+            TransientEvent::Volume {
+                percent: 65,
+                muted: false,
+            },
+            Duration::from_secs(60),
+        ),
+        t0,
+    );
+    assert_snapshot("osd-volume", &render(&mut st, t0, 1.0));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_expanded_tabs() {
+    for (tab, name) in [
+        (ExpandedTab::Overview, "expanded-overview"),
+        (ExpandedTab::Notifications, "expanded-notifications"),
+        (ExpandedTab::Tasks, "expanded-tasks"),
+        (ExpandedTab::Clipboard, "expanded-clipboard"),
+        (ExpandedTab::Calendar, "expanded-calendar"),
+        (ExpandedTab::Usage, "expanded-usage"),
+    ] {
+        assert_snapshot(name, &expanded(tab));
+    }
+}

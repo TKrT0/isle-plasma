@@ -405,7 +405,7 @@ pub struct IslandState {
 
 impl IslandState {
     pub fn new(config: Config, theme: ResolvedTheme) -> Self {
-        let today = chrono::Local::now().date_naive();
+        let today = crate::clock::now().date_naive();
         let mut state = Self {
             config,
             theme,
@@ -579,7 +579,7 @@ impl IslandState {
             return Duration::from_millis(50);
         }
 
-        let local = chrono::Local::now();
+        let local = crate::clock::now();
         let subsec_ms = u64::from(local.timestamp_subsec_millis()).min(999);
 
         // Both Idle and Expanded headers render HH:MM (minute precision); Pomodoro and live
@@ -953,7 +953,7 @@ impl IslandState {
                 if !self.config.modules.notifications {
                     return false;
                 }
-                let time_label = chrono::Local::now().format("%H:%M").to_string();
+                let time_label = crate::clock::now().format("%H:%M").to_string();
                 self.recent_notifications.insert(
                     0,
                     NotificationRecord {
@@ -996,7 +996,7 @@ impl IslandState {
                 true
             }
             IslandCommand::CalendarResetToday => {
-                let today = chrono::Local::now().date_naive();
+                let today = crate::clock::now().date_naive();
                 self.calendar_year = today.year();
                 self.calendar_month = today.month();
                 self.calendar_selected_day = None;

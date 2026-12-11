@@ -1,8 +1,9 @@
 use crate::icons;
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, NaiveDate};
 use cosmic_text::{
     Attrs, Buffer, Color as CosmicColor, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
 };
+use isle_core::clock;
 use isle_core::state::{HitAction, HitTarget};
 use isle_core::{
     BatteryChargeState, ClipboardFilter, ClipboardKind, ExpandedTab, IslandMode, IslandState,
@@ -439,7 +440,7 @@ impl Renderer {
         alpha: f32,
         scale: f32,
     ) {
-        let now = Local::now();
+        let now = clock::now();
         let time_str = now.format("%H:%M").to_string();
         let date_str = format!("{} {}", spanish_weekday_short(now.weekday()), now.day());
 
@@ -785,7 +786,7 @@ impl Renderer {
             scale,
         );
 
-        let time_str = Local::now().format("%H:%M").to_string();
+        let time_str = clock::now().format("%H:%M").to_string();
         self.draw_text(
             pixmap,
             &time_str,
@@ -1385,7 +1386,7 @@ impl Renderer {
         }
 
         // Right side of header: mini timer ring (if running) + "Jue 10 dic" + bold "10:54" (exact zickrian/isle header)
-        let now = Local::now();
+        let now = clock::now();
         let time_str = now.format("%H:%M").to_string();
         let date_str = format!(
             "{} {} {}",
@@ -2783,7 +2784,7 @@ impl Renderer {
     ) {
         let theme = &state.theme;
         let pointer = state.pointer_pos;
-        let today = Local::now().date_naive();
+        let today = clock::now().date_naive();
         let view_year = state.calendar_year;
         let view_month = state.calendar_month;
         let viewing_current = view_year == today.year() && view_month == today.month();
@@ -3079,7 +3080,7 @@ impl Renderer {
                 .divider
                 .with_alpha((theme.divider.a as f32 / 255.0) * alpha),
         );
-        let mut parts: Vec<String> = vec![format!("Local {}", Local::now().format("%H:%M"))];
+        let mut parts: Vec<String> = vec![format!("Local {}", clock::now().format("%H:%M"))];
         if let Some(b) = state.brightness_percent {
             parts.push(format!("Brillo {b}%"));
         }
@@ -4227,7 +4228,7 @@ fn format_reset_countdown(rfc3339: Option<&str>) -> String {
     let Ok(target) = chrono::DateTime::parse_from_rfc3339(raw) else {
         return String::new();
     };
-    let secs = target.timestamp() - chrono::Utc::now().timestamp();
+    let secs = target.timestamp() - clock::now_utc().timestamp();
     if secs <= 60 {
         return "reinicia pronto".to_string();
     }

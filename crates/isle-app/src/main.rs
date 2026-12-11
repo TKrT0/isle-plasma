@@ -1,6 +1,8 @@
 mod clipboard_wl;
 mod icons;
 mod renderer;
+#[cfg(test)]
+mod snapshot_tests;
 mod wayland;
 
 use isle_core::{Config, ResolvedTheme};
