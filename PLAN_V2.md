@@ -9,7 +9,7 @@ Plan arquitectónico y por fases para llevar **`isle-plasma`** (`https://github.
 > - **Métricas:** ver [métricas](./README.md#rendimiento) (medidas con `scripts/bench.sh`). SQLite **WAL**, `Nice=5`, `RUST_LOG=warn` y `config.toml` en `0600`.
 > - **Ajustes del sistema aplicados:** OSD nativo de Plasma desactivado en `~/.config/plasmarc` (`[OSD] Enabled=false`), OBS WebSocket configurado y pill ajustada para mostrar OBS + micro + pulso rojo únicamente al grabar activamente.
 > - **Pendiente (siguiente sesión):**
->   1. **Fase 7** — Notificaciones v2 (SQLite WAL, DND propio, *click-to-focus* y captura de apps silenciosas).
+>   1. ~~**Fase 7** — Notificaciones v2~~ ✅ (historial, DND, *click-to-focus*, `DEMANDS_ATTENTION`, `isle notify`; queda opcional el puente `StatusNotifierWatcher`).
 >   2. **Fase 8** — Pestaña `Control` + **Mini-Pill lateral** de Actividades y Escritorios KDE (al completarla se retirará el panel de barra de tareas de Plasma).
 >   3. **Ajustes finos de animación** (curvas/pulsos) una vez cerradas Fases 7–8.
 

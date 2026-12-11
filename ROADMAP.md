@@ -44,8 +44,14 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
   - `renderer.rs` (4k líneas) dividido en `renderer/` y estado por superficie en `surface.rs` (`IslandSurface`), listo para la mini-pill.
   - `scripts/bench.sh` para medir CPU, wakeups y memoria; cifras centralizadas en el README.
 
+- **Fase 7 — Notificaciones v2 y Apps Silenciosas ✅:**
+  - Historial persistente (SQLite, últimas 50), No Molestar persistente, descartar por tarjeta, scroll y clic para enfocar la ventana de la app (`org_kde_plasma_window::set_state`).
+  - Ventanas que piden atención (`DEMANDS_ATTENTION`) como notificaciones, con debounce de 30 s, exclusiones y sin duplicar una notificación real de la misma app.
+  - CLI `isle notify` sobre `$XDG_RUNTIME_DIR/isle.sock` (fuente calloop, 0 coste en reposo).
+  - De `zickrian/isle`: agrupación de ráfagas («N nuevas») y resumen de lo recibido durante pantalla completa.
+  - Pendiente opcional: puente `StatusNotifierWatcher` (`NeedsAttention` de iconos de bandeja); `DEMANDS_ATTENTION` ya cubre la mayoría de casos.
+
 ## Próximas fases (ver detalle completo en [`PLAN_V2.md`](./PLAN_V2.md))
 
-- **Fase 7 — Notificaciones v2 y Apps Silenciosas:** Historial persistente en SQLite, botón No Molestar (DND), clic para enfocar ventana (`org_kde_plasma_window`) y captura de apps sin notificaciones nativas (`DEMANDS_ATTENTION`, `StatusNotifierWatcher` y CLI `isle notify`).
 - **Fase 8 — Panel de Control + Mini-Pill de Actividades y Escritorios KDE:** Pestaña `Control` en la pill central (Wi-Fi, Bluetooth, DND, Luz Nocturna, Perfil de Energía, Mic, Grabación) + segunda superficie `layer-shell` lateral para Actividades nativas (`org.kde.ActivityManager`) y Escritorios Virtuales, permitiendo retirar el panel de barra de tareas de Plasma.
 - **Pulido final de animaciones:** Ajustes finos de curvas, velocidades de pulso y micro-transiciones.

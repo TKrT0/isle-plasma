@@ -1,5 +1,6 @@
 mod clipboard_wl;
 mod icons;
+mod ipc;
 mod renderer;
 #[cfg(test)]
 mod snapshot_tests;
@@ -12,6 +13,19 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 fn main() {
+    // `isle notify ...` is a one-shot client: send to the running isle and exit.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("notify") {
+        let code = match ipc::parse_notify_args(&args[1..]).and_then(|req| ipc::send(&req)) {
+            Ok(()) => 0,
+            Err(msg) => {
+                eprintln!("{msg}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

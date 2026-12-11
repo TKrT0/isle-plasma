@@ -13,6 +13,8 @@ chrono.workspace = true
 cosmic-text.workspace = true
 isle-core = { path = "../isle-core" }
 isle-integrations = { path = "../isle-integrations" }
+serde.workspace = true
+serde_json.workspace = true
 smithay-client-toolkit.workspace = true
 tiny-skia.workspace = true
 tracing.workspace = true

@@ -15,6 +15,8 @@ use isle_integrations::{
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Event as ChannelEvent};
+use smithay_client_toolkit::reexports::calloop::generic::Generic;
+use smithay_client_toolkit::reexports::calloop::{Interest, Mode, PostAction};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -357,6 +359,34 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
             }
         })
         .map_err(|e| format!("failed to insert system event channel: {e}"))?;
+
+    // `isle notify` socket: woken only when a client connects.
+    match crate::ipc::bind() {
+        Ok(listener) => {
+            let qh_ipc = qh.clone();
+            loop_handle
+                .insert_source(
+                    Generic::new(listener, Interest::READ, Mode::Level),
+                    move |_, listener, app| {
+                        while let Ok((stream, _)) = listener.accept() {
+                            if let Some(req) = crate::ipc::read_request(stream) {
+                                app.push_notification(
+                                    req.app.unwrap_or_else(|| "Terminal".to_string()),
+                                    req.title,
+                                    req.body,
+                                    None,
+                                    &qh_ipc,
+                                );
+                            }
+                        }
+                        Ok(PostAction::Continue)
+                    },
+                )
+                .map_err(|e| format!("failed to insert isle.sock listener: {e}"))?;
+            info!("listening for `isle notify` on $XDG_RUNTIME_DIR/isle.sock");
+        }
+        Err(err) => warn!("isle notify socket unavailable: {err}"),
+    }
 
     // Exact-deadline adaptive maintenance timer: sleeps until the next minute when idle,
     // or tightens automatically for breathing pulse / transient expiry / Pomodoro 1Hz.
