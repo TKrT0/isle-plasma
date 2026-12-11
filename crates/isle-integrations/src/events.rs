@@ -1,6 +1,6 @@
 use isle_core::{
-    AgyUsageState, BatteryStatus, BluetoothStatus, ClipboardEntry, NetworkStatus, NightLightStatus,
-    PowerProfileStatus, RecordingStatus,
+    AgyUsageState, BatteryStatus, BluetoothStatus, ClipboardEntry, MenuNode, NetworkStatus,
+    NightLightStatus, PowerProfileStatus, RecordingStatus, TrayItem,
 };
 use std::sync::Arc;
 
@@ -8,6 +8,14 @@ use std::sync::Arc;
 pub enum SystemEvent {
     ConfigOrThemeChanged,
     Network(NetworkStatus),
+    Tray(Vec<TrayItem>),
+    /// Menu of a tray item (`None`: it has none or it failed).
+    TrayMenu {
+        key: String,
+        menu: Option<MenuNode>,
+    },
+    /// A tray item switched to `NeedsAttention` (its title).
+    TrayAttention(String),
     Bluetooth(Option<BluetoothStatus>),
     NightLight(Option<NightLightStatus>),
     PowerProfile(Option<PowerProfileStatus>),

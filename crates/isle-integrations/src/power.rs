@@ -127,9 +127,11 @@ pub fn spawn_runtime_monitors(
     RecorderController,
     AsyncPipeIo,
     crate::control::ControlController,
+    crate::tray::TrayController,
 ) {
     let (clipboard_ctrl, clipboard_rx) = ClipboardController::new();
     let (control_ctrl, control_rx) = crate::control::ControlController::new();
+    let (tray_ctrl, tray_rx) = crate::tray::TrayController::new();
     let (recorder_ctrl, recorder_rx) = RecorderController::new_channel();
 
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -144,6 +146,7 @@ pub fn spawn_runtime_monitors(
                 recorder_ctrl,
                 AsyncPipeIo { handle: None },
                 control_ctrl,
+                tray_ctrl,
             );
         }
     };
@@ -166,6 +169,7 @@ pub fn spawn_runtime_monitors(
                     crate::control::watch_night_light(sink.clone()),
                     crate::control::watch_power_profile(sink.clone()),
                     crate::control::run_control_loop(control_rx),
+                    crate::tray::run_tray(sink.clone(), tray_rx),
                     async move {
                         if opts.osd_enabled {
                             watch_screen_brightness(sink_b).await;
@@ -194,7 +198,13 @@ pub fn spawn_runtime_monitors(
         })
         .expect("failed to spawn isle-runtime thread");
 
-    (clipboard_ctrl, recorder_ctrl, pipe_io, control_ctrl)
+    (
+        clipboard_ctrl,
+        recorder_ctrl,
+        pipe_io,
+        control_ctrl,
+        tray_ctrl,
+    )
 }
 
 /// Spawns a single lightweight Tokio runtime thread hosting only the D-Bus listeners.

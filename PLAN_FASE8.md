@@ -93,7 +93,10 @@ Mosaicos (toggle + subtítulo) y deslizadores:
 - NetworkManager, BlueZ, PowerProfiles y NightLight van al runtime `isle-runtime` (zbus, `PropertiesChanged`), sin hilos nuevos.
 - Arrastrar en un deslizador: el valor se aplica con un límite de ~30 Hz mientras se arrastra y exacto al soltar.
 
-### 8.3 — Bandeja del sistema (StatusNotifierHost)
+### 8.3 — Bandeja del sistema (StatusNotifierHost) ✅
+
+> Hecho: isle es un `StatusNotifierHost` más (convive con el panel). Iconos de apps en la píldora de estado (pixmap o nombre del tema de iconos de KDE, SVG con `resvg` 0.45 —misma tiny-skia— o PNG; caché por icono y tamaño). Clic izquierdo = `Activate` (o el menú si la app solo tiene menú o `Activate` falla), derecho = menú, central = `SecondaryActivate`, rueda = `Scroll`. Menús dbusmenu dentro de la píldora: submenús por navegación, separadores, casillas, radio, desactivados y scroll; se cierran con Esc o al hacer clic fuera, y se refrescan si la app los cambia. `NeedsAttention` lanza un aviso una vez. `[status_pill] tray_hidden` oculta ids. La superficie solo crece mientras hay un menú abierto. Queda opcional: registrar un watcher propio si kded6 no estuviera.
+
 
 - isle se registra como host (`RegisterStatusNotifierHost`) y escucha `StatusNotifierItemRegistered/Unregistered` del watcher de kded6. Si no hubiera watcher, isle registra `org.kde.StatusNotifierWatcher` él mismo.
 - Por elemento: `Id`, `Title`, `Status` (`Passive` se oculta, `NeedsAttention` → alerta Peek una vez), `IconPixmap` o `IconName` (+ `IconThemePath`), `ToolTip`, `Menu`, `ItemIsMenu`; se actualiza con `NewIcon` / `NewStatus` / `NewToolTip`.

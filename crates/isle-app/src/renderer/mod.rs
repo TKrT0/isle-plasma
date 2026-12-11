@@ -7,7 +7,7 @@ use isle_core::clock;
 use isle_core::state::{HitAction, HitTarget};
 use isle_core::{
     BatteryChargeState, ClipboardFilter, ClipboardKind, ExpandedTab, IslandMode, IslandState,
-    PillRect, ResolvedTheme, Rgba, TransientEvent,
+    MenuNode, PillRect, ResolvedTheme, Rgba, TransientEvent,
 };
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -26,7 +26,8 @@ mod paint;
 mod status;
 mod text;
 
-pub use status::{STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH};
+pub use status::{
+    STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
 
 use format::*;
 use paint::*;
@@ -144,6 +145,8 @@ pub struct Renderer {
     font_family: String,
     capsule_cache: Option<CapsuleCache>,
     status_capsule: Option<CapsuleCache>,
+    status_menu_capsule: Option<CapsuleCache>,
+    tray_icons: crate::tray_icons::IconLoader,
     island_frame: FrameBuffers,
     status_frame: FrameBuffers,
     text_cache: HashMap<u32, HashMap<String, CachedText>>,
@@ -160,6 +163,8 @@ impl Renderer {
             font_family: font_family.to_string(),
             capsule_cache: None,
             status_capsule: None,
+            status_menu_capsule: None,
+            tray_icons: Default::default(),
             island_frame: FrameBuffers::default(),
             status_frame: FrameBuffers::default(),
             text_cache: HashMap::new(),

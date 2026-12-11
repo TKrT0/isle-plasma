@@ -234,6 +234,8 @@ pub struct StatusPillConfig {
     pub enabled: bool,
     /// Distance from the right screen edge in logical px.
     pub offset_x: i32,
+    /// Tray icons to hide, by StatusNotifierItem id (isle already shows these).
+    pub tray_hidden: Vec<String>,
 }
 
 impl Default for StatusPillConfig {
@@ -241,6 +243,7 @@ impl Default for StatusPillConfig {
         Self {
             enabled: true,
             offset_x: 8,
+            tray_hidden: vec!["nm-applet".into(), "blueman".into(), "pasystray".into()],
         }
     }
 }
@@ -337,6 +340,7 @@ attention_exclude = []     # app_id a ignorar, p. ej. ["org.kde.konsole"]
 [status_pill]
 enabled = true             # Píldora de estado arriba a la derecha (red, volumen, batería)
 offset_x = 8               # Distancia al borde derecho (px lógicos)
+tray_hidden = ["nm-applet", "blueman", "pasystray"]  # Iconos de bandeja ocultos (por id)
 
 [recorder]
 enabled = true

@@ -1,14 +1,15 @@
 use crate::clipboard_wl::{CapturedClip, WaylandClipboardStore};
-use crate::renderer::{Renderer, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH};
+use crate::renderer::{
+    Renderer, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
 use crate::surface::{IslandSurface, SurfaceGlobals, SurfaceKind};
 use chrono::Timelike;
 use isle_core::{
-    CANVAS_HEIGHT, CANVAS_WIDTH, Config, ControlAction, ExpandedTab, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
+    CANVAS_HEIGHT, CANVAS_WIDTH, Config, ControlAction, ExpandedTab, TrayAction, TrayMenu, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
     LayerKind, PillRect, PositionAnchor, PositionConfig, ResolvedTheme, NotificationMutation, NotificationRecord, NotificationStore, TaskMutation, TaskStore,
     TransientEvent, load_local_ics_event_days,
 };
 use isle_integrations::{
-    AgyUsageController, AsyncPipeIo, AudioController, ClipboardController, ControlController, ConfigWatcher, EventSink,
+    AgyUsageController, AsyncPipeIo, AudioController, ClipboardController, ControlController, TrayController, ConfigWatcher, EventSink,
     RecorderController, RuntimeMonitorOptions, SystemEvent, spawn_agy_usage_monitor,
     spawn_audio_monitor, spawn_runtime_monitors,
 };
@@ -23,7 +24,7 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers};
 use smithay_client_toolkit::seat::pointer::{
-    BTN_LEFT, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -108,7 +109,14 @@ pub struct IsleApp {
     status: Option<IslandSurface>,
     /// What the status pill shows now, to skip identical redraws.
     status_drawn: Option<StatusView>,
-    status_pill: Option<PillRect>,
+    status_frame: StatusFrame,
+    /// Hit under the pointer on the status surface (hover redraws only when it changes).
+    status_hover: Option<StatusHitKind>,
+    status_has_focus: bool,
+    status_release_pending: bool,
+    /// The island asked for keyboard focus (Exclusive) after opening without a click.
+    island_grab_pending: bool,
+    tray: TrayController,
     layer_shell: LayerShell,
     viewporter: Option<WpViewporter>,
     fractional_mgr: Option<WpFractionalScaleManagerV1>,
@@ -255,7 +263,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     } else {
         None
     };
-    let (clipboard, recorder, pipe_io, control) = spawn_runtime_monitors(
+    let (clipboard, recorder, pipe_io, control, tray) = spawn_runtime_monitors(
         RuntimeMonitorOptions {
             osd_enabled: config.modules.osd,
             notifications_enabled: config.modules.notifications,
@@ -305,7 +313,12 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         island,
         status: None,
         status_drawn: None,
-        status_pill: None,
+        status_frame: StatusFrame::default(),
+        status_hover: None,
+        status_has_focus: false,
+        status_release_pending: false,
+        island_grab_pending: false,
+        tray,
         layer_shell,
         viewporter,
         fractional_mgr,
@@ -576,6 +589,45 @@ impl IsleApp {
                     .collect();
                 self.apply_command(IslandCommand::UpdateAudioOutputs(outputs, default), qh);
             }
+            SystemEvent::Tray(items) => {
+                if let Some(menu) = &self.state.tray_menu
+                    && !items.iter().any(|i| i.key == menu.key)
+                {
+                    self.state.tray_menu = None;
+                }
+                self.state.tray_items = items;
+                self.redraw_status_if_changed(qh);
+            }
+            SystemEvent::TrayMenu { key, menu } => {
+                match (menu, &mut self.state.tray_menu) {
+                    (Some(root), Some(open)) if open.key == key => open.replace_root(root),
+                    (Some(root), _) => {
+                        let title = self
+                            .state
+                            .tray_items
+                            .iter()
+                            .find(|i| i.key == key)
+                            .map(|i| i.title.clone())
+                            .unwrap_or_default();
+                        self.state.tray_menu = Some(TrayMenu::new(key, title, root));
+                    }
+                    (None, _) => {
+                        if self.state.tray_menu.as_ref().is_some_and(|m| m.key == key) {
+                            self.state.tray_menu = None;
+                        }
+                    }
+                }
+                self.redraw_status_if_changed(qh);
+            }
+            SystemEvent::TrayAttention(title) => {
+                self.push_notification(
+                    title,
+                    "Requiere tu atención".to_string(),
+                    String::new(),
+                    None,
+                    qh,
+                );
+            }
             SystemEvent::Bluetooth(status) => {
                 self.apply_command(IslandCommand::UpdateBluetooth(status), qh);
             }
@@ -760,7 +812,13 @@ impl IsleApp {
                 // to the previously active desktop window.
                 self.set_kbd_interactivity(KeyboardInteractivity::None);
                 self.release_focus_pending = true;
-            } else if is_expanded {
+            } else if is_expanded && !was_expanded && !self.has_keyboard_focus {
+                // Opened without a click on it (status pill, `isle open`): take focus so Esc
+                // and a click elsewhere close it as usual.
+                self.release_focus_pending = false;
+                self.island_grab_pending = true;
+                self.set_kbd_interactivity(KeyboardInteractivity::Exclusive);
+            } else if is_expanded && !self.island_grab_pending {
                 self.release_focus_pending = false;
                 self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
             }
@@ -805,7 +863,7 @@ impl IsleApp {
             if self.status.take().is_some() {
                 info!("status pill disabled");
             }
-            self.status_pill = None;
+            self.status_frame = StatusFrame::default();
             return;
         }
         if self.status.is_none() {
@@ -828,7 +886,7 @@ impl IsleApp {
                 layer,
                 "isle-status",
                 STATUS_CANVAS_WIDTH,
-                STATUS_CANVAS_HEIGHT,
+                STATUS_PILL_CANVAS_HEIGHT,
             ) {
                 Ok(surface) => self.status = Some(surface),
                 Err(err) => {
@@ -866,45 +924,39 @@ impl IsleApp {
             return;
         }
         let view = self.state.status_view();
+        // Tall canvas only while a tray menu is open; the next configure redraws.
+        let height = if view.tray_menu.is_some() {
+            STATUS_CANVAS_HEIGHT
+        } else {
+            STATUS_PILL_CANVAS_HEIGHT
+        };
+        if status.height() != height {
+            status.resize(&self.shm, STATUS_CANVAS_WIDTH, height);
+            return;
+        }
         let scale = status.scale();
         let (buf_w, buf_h) = status.buffer_size();
         let Some((buffer, canvas)) = status.create_buffer() else {
             return;
         };
-        let (pill, damage) =
+        let (frame, damage) =
             self.renderer
                 .render_status(&view, &self.state.theme, canvas, buf_w, buf_h, scale);
-        let input = pill.map_or(
-            RectI32 {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            },
-            |p| RectI32 {
+        let shapes: Vec<PillRect> = frame.pill.into_iter().chain(frame.menu).collect();
+        let input: Vec<RectI32> = shapes
+            .iter()
+            .map(|p| RectI32 {
                 x: p.x.floor() as i32,
                 y: p.y.floor() as i32,
                 width: p.width.ceil() as i32,
                 height: p.height.ceil() as i32,
-            },
-        );
-        status.sync_input_region(&self.compositor_state, input);
-        let want_blur = self.blur_capable && self.state.theme.blur_enabled && pill.is_some();
-        let empty = PillRect {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 0.0,
-            radius: 0.0,
-        };
-        status.sync_blur_region(
-            &self.compositor_state,
-            pill.unwrap_or(empty),
-            want_blur,
-            false,
-        );
+            })
+            .collect();
+        status.sync_input_region(&self.compositor_state, &input);
+        let want_blur = self.blur_capable && self.state.theme.blur_enabled;
+        status.sync_blur_region(&self.compositor_state, &shapes, want_blur, false);
         status.present(qh, buffer, damage, false);
-        self.status_pill = pill;
+        self.status_frame = frame;
         self.status_drawn = Some(view);
     }
 
@@ -1058,12 +1110,12 @@ impl IsleApp {
             self.state.config.position.anchor.is_bottom(),
         );
         self.island
-            .sync_input_region(&self.compositor_state, input_rect);
+            .sync_input_region(&self.compositor_state, &[input_rect]);
 
         let want_blur = self.blur_capable && self.state.theme.blur_enabled && !pill.is_empty();
         let animating = self.state.is_animating();
         self.island
-            .sync_blur_region(&self.compositor_state, pill, want_blur, animating);
+            .sync_blur_region(&self.compositor_state, &[pill], want_blur, animating);
     }
 
     fn recompute_fullscreen(&mut self, qh: &QueueHandle<Self>) {
@@ -1195,7 +1247,10 @@ impl LayerShellHandler for IsleApp {
         if let Some(status) = &mut self.status
             && &status.layer == layer
         {
-            status.configured = true;
+            if !status.configured {
+                status.configured = true;
+                status.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
+            }
             self.draw_status(qh);
             return;
         }
@@ -1316,29 +1371,123 @@ impl PointerHandler for IsleApp {
 
 impl IsleApp {
     fn status_pointer_event(&mut self, event: &PointerEvent, qh: &QueueHandle<Self>) {
+        let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+        let hit = self.status_frame.hit(x, y);
         match event.kind {
-            PointerEventKind::Enter { .. } => self.state.status_hovered = true,
-            PointerEventKind::Leave { .. } => self.state.status_hovered = false,
-            // Wheel over the status pill: volume, like the Plasma tray icon.
+            PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                self.state.status_hovered = true;
+                if hit != self.status_hover {
+                    self.status_hover = hit;
+                    self.state.status_pointer = Some((x, y));
+                }
+            }
+            PointerEventKind::Leave { .. } => {
+                self.state.status_hovered = false;
+                self.state.status_pointer = None;
+                self.status_hover = None;
+            }
             PointerEventKind::Axis { vertical, .. } => {
                 self.scroll_accum += vertical.absolute;
                 while self.scroll_accum.abs() >= 15.0 {
                     let step = self.scroll_accum.signum();
                     self.scroll_accum -= step * 15.0;
-                    self.audio.adjust_volume(if step > 0.0 { -5 } else { 5 });
+                    match hit {
+                        Some(StatusHitKind::Tray(i)) => {
+                            if let Some(item) = self.state.status_view().tray.get(i) {
+                                self.tray.send(TrayAction::Scroll {
+                                    key: item.key.clone(),
+                                    delta: if step > 0.0 { 120 } else { -120 },
+                                });
+                            }
+                        }
+                        Some(
+                            StatusHitKind::Menu
+                            | StatusHitKind::MenuRow(_)
+                            | StatusHitKind::MenuBack,
+                        ) => {
+                            let visible = self.status_frame.menu_rows_visible;
+                            if let Some(menu) = &mut self.state.tray_menu {
+                                menu.scroll_by(step as i32, visible);
+                            }
+                        }
+                        // Wheel over the rest of the pill: volume, like the Plasma tray.
+                        _ => self.audio.adjust_volume(if step > 0.0 { -5 } else { 5 }),
+                    }
                 }
             }
-            PointerEventKind::Press {
-                button: BTN_LEFT, ..
-            } => {
-                let (x, y) = (event.position.0 as f32, event.position.1 as f32);
-                if self.status_pill.is_some_and(|p| p.contains(x, y)) {
-                    self.apply_command(IslandCommand::OpenTab(ExpandedTab::Control), qh);
-                }
-            }
+            PointerEventKind::Press { button, .. } => self.status_click(hit, button, qh),
             _ => {}
         }
         self.redraw_status_if_changed(qh);
+    }
+
+    fn status_click(&mut self, hit: Option<StatusHitKind>, button: u32, qh: &QueueHandle<Self>) {
+        let tray = self.state.status_view().tray;
+        match hit {
+            Some(StatusHitKind::Tray(i)) => {
+                let Some(item) = tray.get(i) else { return };
+                let key = item.key.clone();
+                let menu_open = self.state.tray_menu.as_ref().is_some_and(|m| m.key == key);
+                if menu_open {
+                    self.close_tray_menu();
+                } else if button == BTN_RIGHT || (button == BTN_LEFT && item.item_is_menu) {
+                    self.close_tray_menu();
+                    self.tray.send(TrayAction::OpenMenu { key, x: 0, y: 0 });
+                    // Keep keyboard focus: clicking elsewhere closes the menu.
+                    return;
+                } else if button == BTN_LEFT {
+                    self.close_tray_menu();
+                    self.tray.send(TrayAction::Activate { key, x: 0, y: 0 });
+                } else if button == BTN_MIDDLE {
+                    self.tray
+                        .send(TrayAction::SecondaryActivate { key, x: 0, y: 0 });
+                }
+            }
+            Some(StatusHitKind::MenuRow(id)) if button == BTN_LEFT => {
+                let Some(menu) = &mut self.state.tray_menu else {
+                    return;
+                };
+                let key = menu.key.clone();
+                if menu.enter(id) {
+                    self.tray.send(TrayAction::MenuAboutToShow { key, id });
+                    return;
+                }
+                self.tray.send(TrayAction::MenuClicked { key, id });
+                self.state.tray_menu = None;
+            }
+            Some(StatusHitKind::MenuBack) if button == BTN_LEFT => {
+                if let Some(menu) = &mut self.state.tray_menu {
+                    menu.back();
+                }
+                return;
+            }
+            Some(StatusHitKind::Menu | StatusHitKind::MenuRow(_) | StatusHitKind::MenuBack) => {
+                return;
+            }
+            Some(StatusHitKind::Pill) if button == BTN_LEFT => {
+                self.close_tray_menu();
+                self.apply_command(IslandCommand::OpenTab(ExpandedTab::Control), qh);
+            }
+            _ => {}
+        }
+        self.release_status_focus();
+    }
+
+    fn close_tray_menu(&mut self) {
+        if self.state.tray_menu.take().is_some() {
+            self.tray.send(TrayAction::MenuClosed);
+        }
+    }
+
+    /// Hands keyboard focus back to the previous window after a status pill click.
+    fn release_status_focus(&mut self) {
+        if let Some(status) = &mut self.status
+            && self.status_has_focus
+        {
+            status.set_kbd_interactivity(KeyboardInteractivity::None);
+            status.wl_surface().commit();
+            self.status_release_pending = true;
+        }
     }
 }
 
@@ -1356,6 +1505,14 @@ impl KeyboardHandler for IsleApp {
         if self.island.is(surface) {
             self.has_keyboard_focus = true;
             debug!("keyboard focus entered isle");
+            if self.island_grab_pending {
+                // Focus taken: go back to OnDemand so a click elsewhere collapses it.
+                self.island_grab_pending = false;
+                self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
+                self.island.wl_surface().commit();
+            }
+        } else if self.status.as_ref().is_some_and(|s| s.is(surface)) {
+            self.status_has_focus = true;
         }
     }
 
@@ -1379,6 +1536,18 @@ impl KeyboardHandler for IsleApp {
                 self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
                 self.island.wl_surface().commit();
             }
+        } else if let Some(status) = &mut self.status
+            && status.is(surface)
+        {
+            self.status_has_focus = false;
+            if self.status_release_pending {
+                self.status_release_pending = false;
+                status.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
+                status.wl_surface().commit();
+            }
+            // Clicked somewhere else: close the tray menu.
+            self.close_tray_menu();
+            self.redraw_status_if_changed(qh);
         }
     }
 
@@ -1391,6 +1560,11 @@ impl KeyboardHandler for IsleApp {
         event: KeyEvent,
     ) {
         match event.keysym {
+            Keysym::Escape if self.status_has_focus => {
+                self.close_tray_menu();
+                self.release_status_focus();
+                self.redraw_status_if_changed(qh);
+            }
             Keysym::Escape => {
                 self.apply_command(IslandCommand::Escape, qh);
             }

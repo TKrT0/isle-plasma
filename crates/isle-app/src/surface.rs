@@ -44,7 +44,7 @@ pub(crate) enum SurfaceKind {
 }
 
 /// Blur geometry last sent to KWin, to skip identical region updates.
-type BlurKey = (i32, i32, i32, i32, i32, bool);
+type BlurKey = (Vec<(i32, i32, i32, i32, i32)>, bool);
 
 pub(crate) struct IslandSurface {
     pub layer: LayerSurface,
@@ -60,7 +60,7 @@ pub(crate) struct IslandSurface {
     pub frame_pending: bool,
     pub needs_redraw: bool,
     last_blur_key: Option<BlurKey>,
-    last_input_rect: Option<RectI32>,
+    last_input_rects: Option<Vec<RectI32>>,
     last_kbd_interactivity: KeyboardInteractivity,
 }
 
@@ -119,9 +119,34 @@ impl IslandSurface {
             frame_pending: false,
             needs_redraw: true,
             last_blur_key: None,
-            last_input_rect: None,
+            last_input_rects: None,
             last_kbd_interactivity: KeyboardInteractivity::None,
         })
+    }
+
+    /// Logical height of the surface.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Resizes the surface (redraw after the next configure). Shrinking also replaces the
+    /// SHM pool, so the memory a large frame used is given back.
+    pub fn resize(&mut self, shm: &Shm, width: u32, height: u32) {
+        if (width, height) == (self.width, self.height) {
+            return;
+        }
+        let shrinking = width * height < self.width * self.height;
+        self.width = width;
+        self.height = height;
+        if shrinking && let Ok(pool) = SlotPool::new((width * height * 4 * 4) as usize, shm) {
+            self.pool = pool;
+        }
+        self.layer.set_size(width, height);
+        self.invalidate_regions();
+        self.needs_redraw = true;
+        // No buffer of the new size until the compositor configures it.
+        self.configured = false;
+        self.layer.commit();
     }
 
     pub fn wl_surface(&self) -> &wl_surface::WlSurface {
@@ -148,7 +173,7 @@ impl IslandSurface {
     /// Forgets the regions sent to KWin so the next frame re-sends them (after a reload).
     pub fn invalidate_regions(&mut self) {
         self.last_blur_key = None;
-        self.last_input_rect = None;
+        self.last_input_rects = None;
     }
 
     /// Clamped output scale used for buffer sizing.
@@ -180,71 +205,63 @@ impl IslandSurface {
         }
     }
 
-    /// Input region: clicks outside `rect` pass through to the windows below.
-    pub fn sync_input_region(&mut self, compositor: &CompositorState, rect: RectI32) {
-        if self.last_input_rect == Some(rect) {
+    /// Input region: clicks outside `rects` pass through to the windows below.
+    pub fn sync_input_region(&mut self, compositor: &CompositorState, rects: &[RectI32]) {
+        if self.last_input_rects.as_deref() == Some(rects) {
             return;
         }
         let Ok(region) = Region::new(compositor) else {
             return;
         };
-        if rect.width > 0 && rect.height > 0 {
+        for rect in rects.iter().filter(|r| r.width > 0 && r.height > 0) {
             region.add(rect.x, rect.y, rect.width, rect.height);
         }
         self.layer
             .wl_surface()
             .set_input_region(Some(region.wl_region()));
-        self.last_input_rect = Some(rect);
+        self.last_input_rects = Some(rects.to_vec());
     }
 
-    /// Native KWin blur behind `pill` via ext_background_effect_v1. While springs move the
+    /// Native KWin blur behind `pills` via ext_background_effect_v1. While springs move the
     /// region is quantized to 4 px steps so KWin does not rebuild ~64 scanline rects every
     /// frame; it snaps to exact 1 px geometry once the motion settles.
     pub fn sync_blur_region(
         &mut self,
         compositor: &CompositorState,
-        pill: PillRect,
+        pills: &[PillRect],
         want_blur: bool,
         animating: bool,
     ) {
-        let quant = |v: f32, step: i32| -> i32 { ((v.round() as i32) / step) * step };
-        let (bx, by, bw, bh, br) = if !want_blur {
-            (0, 0, 0, 0, 0)
-        } else if animating {
-            (
-                quant(pill.x, 2),
-                pill.y.round() as i32,
-                quant(pill.width, 4).max(4),
-                quant(pill.height, 4).max(4),
-                quant(pill.radius, 4),
-            )
+        let shapes: Vec<(i32, i32, i32, i32, i32)> = if want_blur {
+            pills
+                .iter()
+                .filter(|p| !p.is_empty())
+                .map(|p| blur_shape(*p, animating))
+                .collect()
         } else {
-            (
-                pill.x.round() as i32,
-                pill.y.round() as i32,
-                pill.width.round() as i32,
-                pill.height.round() as i32,
-                pill.radius.round() as i32,
-            )
+            Vec::new()
         };
-        let key = (bx, by, bw, bh, br, want_blur);
-        if self.last_blur_key == Some(key) {
+        let want_blur = want_blur && !shapes.is_empty();
+        let key = (shapes, want_blur);
+        if self.last_blur_key.as_ref() == Some(&key) {
             return;
         }
         let Some(bg_surface) = &self.bg_effect else {
             return;
         };
         if want_blur {
-            let q_pill = PillRect {
-                x: bx as f32,
-                y: by as f32,
-                width: bw as f32,
-                height: bh as f32,
-                radius: br as f32,
-            };
             if let Ok(region) = Region::new(compositor) {
-                for r in q_pill.blur_region_rects() {
-                    region.add(r.x, r.y, r.width, r.height);
+                for &(bx, by, bw, bh, br) in &key.0 {
+                    let q_pill = PillRect {
+                        x: bx as f32,
+                        y: by as f32,
+                        width: bw as f32,
+                        height: bh as f32,
+                        radius: br as f32,
+                    };
+                    for r in q_pill.blur_region_rects() {
+                        region.add(r.x, r.y, r.width, r.height);
+                    }
                 }
                 bg_surface.set_blur_region(Some(region.wl_region()));
             }
@@ -281,5 +298,27 @@ impl IslandSurface {
             return;
         }
         wl_surface.commit();
+    }
+}
+
+/// Blur shape for one pill: exact once still, 4 px steps while it animates.
+fn blur_shape(pill: PillRect, animating: bool) -> (i32, i32, i32, i32, i32) {
+    let quant = |v: f32, step: i32| -> i32 { ((v.round() as i32) / step) * step };
+    if animating {
+        (
+            quant(pill.x, 2),
+            pill.y.round() as i32,
+            quant(pill.width, 4).max(4),
+            quant(pill.height, 4).max(4),
+            quant(pill.radius, 4),
+        )
+    } else {
+        (
+            pill.x.round() as i32,
+            pill.y.round() as i32,
+            pill.width.round() as i32,
+            pill.height.round() as i32,
+            pill.radius.round() as i32,
+        )
     }
 }

@@ -7,6 +7,7 @@ use crate::geometry::PillRect;
 use crate::motion::Spring1D;
 use crate::storage::TaskItem;
 use crate::theme::ResolvedTheme;
+use crate::tray::{TrayItem, TrayMenu, TrayStatus};
 use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -112,6 +113,11 @@ pub struct NetworkStatus {
 /// Everything the status pill shows; it redraws only when this changes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusView {
+    /// Tray icons to show (passive and hidden ones filtered out).
+    pub tray: Vec<TrayItem>,
+    pub tray_menu: Option<TrayMenu>,
+    /// Pointer over the status surface, for hover feedback.
+    pub pointer: Option<(f32, f32)>,
     pub network: Option<NetworkStatus>,
     pub volume: Option<(u8, bool)>,
     pub battery: Option<BatteryStatus>,
@@ -438,6 +444,9 @@ pub struct IslandState {
     pub battery: Option<BatteryStatus>,
     pub network: Option<NetworkStatus>,
     pub status_hovered: bool,
+    pub status_pointer: Option<(f32, f32)>,
+    pub tray_items: Vec<TrayItem>,
+    pub tray_menu: Option<TrayMenu>,
     pub bluetooth: Option<BluetoothStatus>,
     pub audio_outputs: Vec<AudioOutput>,
     /// Default output's sink name.
@@ -520,6 +529,9 @@ impl IslandState {
             battery: None,
             network: None,
             status_hovered: false,
+            status_pointer: None,
+            tray_items: Vec::new(),
+            tray_menu: None,
             bluetooth: None,
             audio_outputs: Vec::new(),
             audio_default: String::new(),
@@ -701,7 +713,16 @@ impl IslandState {
     }
 
     pub fn status_view(&self) -> StatusView {
+        let hidden = &self.config.status_pill.tray_hidden;
         StatusView {
+            tray: self
+                .tray_items
+                .iter()
+                .filter(|i| i.status != TrayStatus::Passive && !hidden.contains(&i.id))
+                .cloned()
+                .collect(),
+            tray_menu: self.tray_menu.clone(),
+            pointer: self.status_pointer,
             network: self.network.clone(),
             volume: self.volume_percent.map(|p| (p, self.volume_muted)),
             battery: self.battery,

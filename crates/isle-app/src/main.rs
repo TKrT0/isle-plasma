@@ -5,6 +5,7 @@ mod renderer;
 #[cfg(test)]
 mod snapshot_tests;
 mod surface;
+mod tray_icons;
 mod wayland;
 mod windows;
 

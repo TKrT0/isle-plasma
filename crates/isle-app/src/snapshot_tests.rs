@@ -387,6 +387,9 @@ fn render_status(view: &StatusView, theme: &ResolvedTheme, scale: f32) -> Pixmap
 fn snapshot_status_pill() {
     let (st, _) = frozen_state();
     let mut view = StatusView {
+        tray: Vec::new(),
+        tray_menu: None,
+        pointer: None,
         network: Some(NetworkStatus {
             kind: NetworkKind::Wifi,
             bars: 3,
@@ -421,4 +424,77 @@ fn snapshot_status_pill() {
         "status-offline-dnd@1.25",
         &render_status(&view, &st.theme, 1.25),
     );
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_status_tray_menu() {
+    use isle_core::{MenuNode, MenuToggle, TrayIcon, TrayItem, TrayMenu, TrayStatus};
+    let (st, _) = frozen_state();
+    // A 16×16 orange disc as the app icon (pixmaps keep the golden machine-independent).
+    let mut rgba = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16 {
+        for x in 0..16 {
+            let d = ((x as f32 - 7.5).powi(2) + (y as f32 - 7.5).powi(2)).sqrt();
+            rgba.extend_from_slice(&[255, 140, 0, if d < 7.0 { 255 } else { 0 }]);
+        }
+    }
+    let item = |key: &str| TrayItem {
+        key: key.into(),
+        id: key.into(),
+        title: "Actualizaciones".into(),
+        status: TrayStatus::Active,
+        icon: TrayIcon::Pixmap {
+            width: 16,
+            height: 16,
+            rgba: rgba.clone(),
+        },
+        attention_icon: TrayIcon::None,
+        has_menu: true,
+        item_is_menu: false,
+    };
+    let node = |id, label: &str, toggle, children: Vec<MenuNode>| MenuNode {
+        id,
+        label: label.into(),
+        enabled: id != 4,
+        visible: true,
+        separator: label.is_empty(),
+        toggle,
+        children,
+    };
+    let root = node(
+        0,
+        "root",
+        MenuToggle::None,
+        vec![
+            node(1, "29 actualizaciones", MenuToggle::None, vec![]),
+            node(
+                2,
+                "Paquetes (27)",
+                MenuToggle::None,
+                vec![node(9, "x", MenuToggle::None, vec![])],
+            ),
+            node(3, "", MenuToggle::None, vec![]),
+            node(4, "Última comprobación hace 5 h", MenuToggle::None, vec![]),
+            node(5, "Avisar al terminar", MenuToggle::Check(true), vec![]),
+            node(6, "Salir", MenuToggle::None, vec![]),
+        ],
+    );
+    let view = StatusView {
+        tray: vec![item("a"), item("b")],
+        tray_menu: Some(TrayMenu::new("a".into(), "Actualizaciones".into(), root)),
+        pointer: Some((300.0, 112.0)),
+        network: Some(NetworkStatus {
+            kind: NetworkKind::Wired,
+            bars: 0,
+            name: "cable".into(),
+            wifi_enabled: true,
+        }),
+        volume: Some((70, false)),
+        battery: None,
+        dnd: false,
+        hovered: true,
+        hidden: false,
+    };
+    assert_snapshot("status-tray-menu", &render_status(&view, &st.theme, 1.0));
 }

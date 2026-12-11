@@ -6,6 +6,7 @@ pub mod motion;
 pub mod state;
 pub mod storage;
 pub mod theme;
+pub mod tray;
 
 pub use config::{
     Config, IdleMode, LayerKind, ModulesConfig, NotificationsConfig, PositionAnchor,
@@ -26,3 +27,4 @@ pub use state::{
 };
 pub use storage::{NotificationStore, TaskItem, TaskStore, load_local_ics_event_days};
 pub use theme::{ResolvedTheme, Rgba};
+pub use tray::{MenuNode, MenuToggle, TrayAction, TrayIcon, TrayItem, TrayMenu, TrayStatus};

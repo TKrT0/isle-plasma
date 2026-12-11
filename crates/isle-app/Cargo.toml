@@ -13,6 +13,8 @@ chrono.workspace = true
 cosmic-text.workspace = true
 isle-core = { path = "../isle-core" }
 isle-integrations = { path = "../isle-integrations" }
+dirs.workspace = true
+resvg = { version = "0.45", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 smithay-client-toolkit.workspace = true

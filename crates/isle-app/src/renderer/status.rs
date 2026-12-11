@@ -1,12 +1,67 @@
-//! Status pill at the top-right corner: network, volume, battery and Do Not Disturb.
-//! It is its own layer surface, drawn only when [`StatusView`] changes.
+//! Status pill at the top-right corner: tray icons, network, volume, battery and Do Not
+//! Disturb, plus the open tray menu below it. It is its own layer surface, drawn only when
+//! [`StatusView`] changes.
 
 use super::*;
-use isle_core::{NetworkKind, StatusView};
+use isle_core::{MenuToggle, NetworkKind, StatusView, TrayMenu};
 
-/// Logical canvas of the status surface (pill plus shadow room).
-pub const STATUS_CANVAS_WIDTH: u32 = 240;
-pub const STATUS_CANVAS_HEIGHT: u32 = 48;
+/// Logical canvas of the status surface: the pill, an open tray menu and shadow room.
+/// Only the drawn areas are touched, so the empty canvas costs no memory.
+pub const STATUS_CANVAS_WIDTH: u32 = 420;
+pub const STATUS_CANVAS_HEIGHT: u32 = 440;
+/// Canvas height while no menu is open (pill plus shadow).
+pub const STATUS_PILL_CANVAS_HEIGHT: u32 = 48;
+
+const MENU_W: f32 = 264.0;
+const MENU_HEADER: f32 = 30.0;
+const MENU_ROW: f32 = 26.0;
+const MENU_SEP: f32 = 9.0;
+const MENU_PAD: f32 = 6.0;
+
+/// What a click on the status surface hits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StatusHitKind {
+    /// The pill outside any tray icon: opens the Control tab.
+    Pill,
+    /// Tray icon by index in `StatusView::tray`.
+    Tray(usize),
+    MenuRow(i32),
+    MenuBack,
+    /// Menu background (swallows clicks between rows).
+    Menu,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StatusHit {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub kind: StatusHitKind,
+}
+
+impl StatusHit {
+    fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+/// Result of drawing the status surface.
+#[derive(Debug, Clone, Default)]
+pub struct StatusFrame {
+    pub pill: Option<PillRect>,
+    pub menu: Option<PillRect>,
+    /// Topmost first.
+    pub hits: Vec<StatusHit>,
+    /// Menu rows that fit, for wheel scrolling.
+    pub menu_rows_visible: usize,
+}
+
+impl StatusFrame {
+    pub fn hit(&self, x: f32, y: f32) -> Option<StatusHitKind> {
+        self.hits.iter().find(|h| h.contains(x, y)).map(|h| h.kind)
+    }
+}
 
 const PILL_HEIGHT: f32 = 32.0;
 /// Room for the drop shadow to the right of the pill.
@@ -17,6 +72,7 @@ const GAP: f32 = 11.0;
 const PCT_FONT: f32 = 12.2;
 
 enum Item {
+    Tray(usize),
     Network,
     Volume,
     Battery(String),
@@ -24,7 +80,7 @@ enum Item {
 }
 
 fn items(view: &StatusView) -> Vec<Item> {
-    let mut out = Vec::with_capacity(4);
+    let mut out: Vec<Item> = (0..view.tray.len()).map(Item::Tray).collect();
     if view.network.is_some() {
         out.push(Item::Network);
     }
@@ -45,6 +101,7 @@ fn item_width(item: &Item) -> f32 {
         // Monospace UI font: ~0.6 em per glyph.
         Item::Battery(text) => 17.0 + 4.0 + text.chars().count() as f32 * PCT_FONT * 0.6,
         Item::Dnd => 13.0,
+        Item::Tray(_) => 16.0,
         _ => ICON,
     }
 }
@@ -78,18 +135,244 @@ impl Renderer {
         buf_w: u32,
         buf_h: u32,
         scale: f32,
-    ) -> (Option<PillRect>, Option<PixelRect>) {
+    ) -> (StatusFrame, Option<PixelRect>) {
+        let mut frame = StatusFrame::default();
         let Some(mut pixmap) = self.status_frame.begin(buf_w, buf_h) else {
             dst_argb8888.fill(0);
-            return (None, None);
+            return (frame, None);
         };
-        let pill = status_pill_rect(view);
-        let dirty = pill.and_then(|pill| {
-            self.draw_status(&mut pixmap, view, theme, pill, scale);
-            pill_dirty_rect(pill, scale, buf_w, buf_h)
-        });
+        frame.pill = status_pill_rect(view);
+        let mut dirty = None;
+        if let Some(pill) = frame.pill {
+            if let Some(menu) = &view.tray_menu {
+                self.draw_tray_menu(&mut pixmap, view, menu, theme, pill, scale, &mut frame);
+            }
+            self.draw_status(&mut pixmap, view, theme, pill, scale, &mut frame);
+            dirty = pill_dirty_rect(pill, scale, buf_w, buf_h);
+            if let Some(menu) = frame.menu
+                && let Some(m) = pill_dirty_rect(menu, scale, buf_w, buf_h)
+            {
+                dirty = Some(dirty.map_or(m, |d| d.union(m)));
+            }
+        }
         let damage = self.status_frame.finish(pixmap, dst_argb8888, buf_w, dirty);
-        (pill, damage)
+        (frame, damage)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tray_menu(
+        &mut self,
+        pixmap: &mut Pixmap,
+        view: &StatusView,
+        menu: &TrayMenu,
+        theme: &ResolvedTheme,
+        pill: PillRect,
+        scale: f32,
+        frame: &mut StatusFrame,
+    ) {
+        let x = (pill.x + pill.width - MENU_W).max(8.0);
+        let y = pill.y + pill.height + 8.0;
+        let max_h = STATUS_CANVAS_HEIGHT as f32 - y - 16.0;
+        let rows: Vec<&MenuNode> = menu.rows().collect();
+        let row_h = |n: &MenuNode| if n.separator { MENU_SEP } else { MENU_ROW };
+
+        // Rows that fit from the scroll offset.
+        let mut used = MENU_HEADER + MENU_PAD * 2.0;
+        let mut shown = Vec::new();
+        for node in rows.iter().skip(menu.scroll) {
+            if used + row_h(node) > max_h {
+                break;
+            }
+            used += row_h(node);
+            shown.push(*node);
+        }
+        frame.menu_rows_visible = shown.len();
+        let h = used;
+        let rect = PillRect {
+            x,
+            y,
+            width: MENU_W,
+            height: h,
+            radius: 14.0,
+        };
+        frame.menu = Some(rect);
+
+        ensure_capsule(
+            &mut self.status_menu_capsule,
+            theme,
+            rect,
+            1.0,
+            false,
+            scale,
+        );
+        if let Some(cap) = &self.status_menu_capsule {
+            let dst_x = (rect.x * scale).round() as i32 - cap.pad_px;
+            let dst_y = (rect.y * scale).round() as i32 - cap.pad_px;
+            copy_pixmap_opaque(pixmap, &cap.pixmap, dst_x, dst_y);
+        }
+
+        let pointer = view.pointer;
+        let hovered = |rx: f32, ry: f32, rw: f32, rh: f32| {
+            pointer.is_some_and(|(px, py)| px >= rx && px <= rx + rw && py >= ry && py <= ry + rh)
+        };
+        let fg = theme.text_primary;
+
+        // Header: app name, or "‹ Submenu" to go back.
+        let hy = y + MENU_PAD;
+        if menu.depth() > 0 {
+            let hov = hovered(x + 4.0, hy, MENU_W - 8.0, MENU_HEADER - 4.0);
+            if hov
+                && let Some(p) = rounded_rect_path(
+                    (x + 4.0) * scale,
+                    hy * scale,
+                    (MENU_W - 8.0) * scale,
+                    (MENU_HEADER - 4.0) * scale,
+                    8.0 * scale,
+                )
+            {
+                fill_path(pixmap, &p, Rgba::rgb(255, 255, 255).with_alpha(0.10));
+            }
+            let label = format!("‹  {}", truncate(&menu.current().label, 30));
+            self.draw_text(pixmap, &label, x + 12.0, hy + 6.0, 12.0, true, fg, scale);
+            frame.hits.push(StatusHit {
+                x: x + 4.0,
+                y: hy,
+                w: MENU_W - 8.0,
+                h: MENU_HEADER - 4.0,
+                kind: StatusHitKind::MenuBack,
+            });
+        } else {
+            self.draw_text(
+                pixmap,
+                &truncate(&menu.title, 32),
+                x + 12.0,
+                hy + 6.0,
+                11.0,
+                true,
+                theme.text_secondary.with_alpha(0.8),
+                scale,
+            );
+        }
+
+        let has_toggles = rows.iter().any(|n| n.toggle != MenuToggle::None);
+        let text_x = x + if has_toggles { 32.0 } else { 14.0 };
+        let mut ry = y + MENU_PAD + MENU_HEADER;
+        for node in &shown {
+            let rh = row_h(node);
+            if node.separator {
+                fill_rect(
+                    pixmap,
+                    (x + 12.0) * scale,
+                    (ry + rh * 0.5) * scale,
+                    (MENU_W - 24.0) * scale,
+                    1.0_f32.max(scale.round()),
+                    Rgba::rgb(255, 255, 255).with_alpha(0.12),
+                );
+                ry += rh;
+                continue;
+            }
+            let a = if node.enabled { 1.0 } else { 0.4 };
+            if node.enabled
+                && hovered(x + 4.0, ry, MENU_W - 8.0, rh)
+                && let Some(p) = rounded_rect_path(
+                    (x + 4.0) * scale,
+                    ry * scale,
+                    (MENU_W - 8.0) * scale,
+                    rh * scale,
+                    8.0 * scale,
+                )
+            {
+                fill_path(pixmap, &p, Rgba::rgb(255, 255, 255).with_alpha(0.12));
+            }
+            match node.toggle {
+                MenuToggle::Check(true) => self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::Check,
+                    (x + 18.0) * scale,
+                    (ry + rh * 0.5) * scale,
+                    12.0 * scale,
+                    fg.with_alpha(a),
+                ),
+                MenuToggle::Radio(on) => {
+                    let c = Rgba::rgb(255, 255, 255);
+                    draw_circle(
+                        pixmap,
+                        (x + 18.0) * scale,
+                        (ry + rh * 0.5) * scale,
+                        4.5 * scale,
+                        c.with_alpha(0.35 * a),
+                    );
+                    if on {
+                        draw_circle(
+                            pixmap,
+                            (x + 18.0) * scale,
+                            (ry + rh * 0.5) * scale,
+                            2.6 * scale,
+                            c.with_alpha(a),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            self.draw_text(
+                pixmap,
+                &truncate(&node.label, 32),
+                text_x,
+                ry + 6.5,
+                12.0,
+                false,
+                fg.with_alpha(a),
+                scale,
+            );
+            if node.is_submenu() {
+                self.draw_text(
+                    pixmap,
+                    "›",
+                    x + MENU_W - 22.0,
+                    ry + 5.5,
+                    13.0,
+                    true,
+                    fg.with_alpha(0.7 * a),
+                    scale,
+                );
+            }
+            if node.enabled {
+                frame.hits.push(StatusHit {
+                    x: x + 4.0,
+                    y: ry,
+                    w: MENU_W - 8.0,
+                    h: rh,
+                    kind: StatusHitKind::MenuRow(node.id),
+                });
+            }
+            ry += rh;
+        }
+
+        // Slim scroll indicator when the level has more rows than fit.
+        if rows.len() > shown.len() && !rows.is_empty() {
+            let track_y = y + MENU_PAD + MENU_HEADER;
+            let track_h = h - MENU_PAD * 2.0 - MENU_HEADER;
+            let thumb_h = (track_h * shown.len() as f32 / rows.len() as f32).max(14.0);
+            let thumb_y = track_y
+                + (track_h - thumb_h) * menu.scroll as f32
+                    / (rows.len() - shown.len()).max(1) as f32;
+            if let Some(p) = rounded_rect_path(
+                (x + MENU_W - 6.0) * scale,
+                thumb_y * scale,
+                3.0 * scale,
+                thumb_h * scale,
+                1.5 * scale,
+            ) {
+                fill_path(pixmap, &p, Rgba::rgb(255, 255, 255).with_alpha(0.35));
+            }
+        }
+        frame.hits.push(StatusHit {
+            x,
+            y,
+            w: MENU_W,
+            h,
+            kind: StatusHitKind::Menu,
+        });
     }
 
     fn draw_status(
@@ -99,6 +382,7 @@ impl Renderer {
         theme: &ResolvedTheme,
         pill: PillRect,
         scale: f32,
+        frame: &mut StatusFrame,
     ) {
         ensure_capsule(
             &mut self.status_capsule,
@@ -120,6 +404,47 @@ impl Renderer {
         for item in items(view) {
             let w = item_width(&item);
             match &item {
+                Item::Tray(i) => {
+                    let tray = &view.tray[*i];
+                    let (ix, iy) = (x - 4.0, cy - 12.0);
+                    let hovered = view.pointer.is_some_and(|(px, py)| {
+                        px >= ix && px <= ix + 24.0 && py >= iy && py <= iy + 24.0
+                    });
+                    let open = view.tray_menu.as_ref().is_some_and(|m| m.key == tray.key);
+                    if (hovered || open)
+                        && let Some(p) =
+                            PathBuilder::from_circle((x + 8.0) * scale, cy * scale, 12.0 * scale)
+                    {
+                        fill_path(pixmap, &p, Rgba::rgb(255, 255, 255).with_alpha(0.14));
+                    }
+                    let size = (16.0 * scale).round().max(1.0) as u32;
+                    if let Some(icon) = self.tray_icons.get(tray.shown_icon(), size) {
+                        pixmap.draw_pixmap(
+                            (x * scale).round() as i32,
+                            ((cy - 8.0) * scale).round() as i32,
+                            icon.as_ref(),
+                            &tiny_skia::PixmapPaint::default(),
+                            Transform::identity(),
+                            None,
+                        );
+                    } else {
+                        // Unknown icon: a neutral dot, still clickable.
+                        draw_circle(
+                            pixmap,
+                            (x + 8.0) * scale,
+                            cy * scale,
+                            4.0 * scale,
+                            fg.with_alpha(0.6),
+                        );
+                    }
+                    frame.hits.push(StatusHit {
+                        x: ix,
+                        y: pill.y,
+                        w: 24.0,
+                        h: pill.height,
+                        kind: StatusHitKind::Tray(*i),
+                    });
+                }
                 Item::Network => {
                     let net = view.network.as_ref().expect("network item implies status");
                     let icx = (x + ICON * 0.5) * scale;
@@ -198,6 +523,13 @@ impl Renderer {
             }
             x += w + GAP;
         }
+        frame.hits.push(StatusHit {
+            x: pill.x,
+            y: pill.y,
+            w: pill.width,
+            h: pill.height,
+            kind: StatusHitKind::Pill,
+        });
     }
 }
 
@@ -208,6 +540,9 @@ mod tests {
 
     fn view() -> StatusView {
         StatusView {
+            tray: Vec::new(),
+            tray_menu: None,
+            pointer: None,
             network: Some(NetworkStatus {
                 kind: NetworkKind::Wifi,
                 bars: 3,
@@ -236,6 +571,9 @@ mod tests {
         hidden.hidden = true;
         assert!(status_pill_rect(&hidden).is_none());
         let empty = StatusView {
+            tray: Vec::new(),
+            tray_menu: None,
+            pointer: None,
             network: None,
             volume: None,
             battery: None,
