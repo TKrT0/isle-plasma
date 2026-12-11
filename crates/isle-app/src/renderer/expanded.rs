@@ -228,10 +228,36 @@ impl Renderer {
         let row_cy = tab_y + tab_h * 0.5;
         let white = Rgba::rgb(255, 255, 255);
 
+        // Record button size, full (with the elapsed time while recording) or minimal.
+        let rec = state.recording_active.as_ref();
+        let elapsed = rec.map(|r| format!("{:02}:{:02}", r.elapsed_secs / 60, r.elapsed_secs % 60));
+        let rec_full_w = elapsed
+            .as_ref()
+            .map_or(tab_h, |e| 30.0 + char_w(e, 11.6) + 10.0);
+        let rec_min_w = if elapsed.is_some() { 30.0 } else { tab_h };
+
         // Clock chip: a soft glass capsule, the pomodoro ring inside only while it runs.
+        // When the tabs leave too little room (recording, long tab label), the date goes
+        // first, then the elapsed time.
         let ring_w = if state.pomodoro.running { 18.0 } else { 0.0 };
-        let chip_w = 12.0 + ring_w + date_w + 14.0 + time_w + 12.0;
-        let chip_x = pill.x + pill.width - 16.0 - chip_w;
+        let tabs_end = geo.last().map_or(pill.x, |&(x, w, _)| x + w) + 8.0;
+        let right = pill.x + pill.width - 16.0;
+        let rec_gap = |w: f32| {
+            if state.config.recorder.enabled {
+                6.0 + w
+            } else {
+                0.0
+            }
+        };
+        let chip_for =
+            |date: bool| 12.0 + ring_w + if date { date_w + 14.0 } else { 0.0 } + time_w + 12.0;
+        let (show_date, rec_w) = [(true, rec_full_w), (false, rec_full_w), (false, rec_min_w)]
+            .into_iter()
+            .find(|&(d, w)| right - chip_for(d) - rec_gap(w) >= tabs_end)
+            .unwrap_or((false, rec_min_w));
+        let show_elapsed = rec_w > rec_min_w;
+        let chip_w = chip_for(show_date);
+        let chip_x = right - chip_w;
         if let Some(chip) = rounded_rect_path(
             chip_x * scale,
             tab_y * scale,
@@ -260,25 +286,27 @@ impl Renderer {
             );
             cx += ring_w;
         }
-        self.draw_text(
-            pixmap,
-            &date_str,
-            cx,
-            tab_y + 5.5,
-            12.0,
-            false,
-            white.with_alpha(0.72 * alpha),
-            scale,
-        );
-        cx += date_w + 7.0;
-        draw_circle(
-            pixmap,
-            cx * scale,
-            row_cy * scale,
-            1.4 * scale,
-            white.with_alpha(0.35 * alpha),
-        );
-        cx += 7.0;
+        if show_date {
+            self.draw_text(
+                pixmap,
+                &date_str,
+                cx,
+                tab_y + 5.5,
+                12.0,
+                false,
+                white.with_alpha(0.72 * alpha),
+                scale,
+            );
+            cx += date_w + 7.0;
+            draw_circle(
+                pixmap,
+                cx * scale,
+                row_cy * scale,
+                1.4 * scale,
+                white.with_alpha(0.35 * alpha),
+            );
+            cx += 7.0;
+        }
         self.draw_text(
             pixmap,
             &time_str,
@@ -293,12 +321,6 @@ impl Renderer {
         // Record button: the classic ring-and-dot glyph; while recording it turns into a red
         // capsule with a stop square and the elapsed time.
         if state.config.recorder.enabled {
-            let rec = state.recording_active.as_ref();
-            let elapsed =
-                rec.map(|r| format!("{:02}:{:02}", r.elapsed_secs / 60, r.elapsed_secs % 60));
-            let rec_w = elapsed
-                .as_ref()
-                .map_or(tab_h, |e| 30.0 + char_w(e, 11.6) + 10.0);
             let rec_x = chip_x - 6.0 - rec_w;
             let rec_hov = pointer.is_some_and(|(px, py)| {
                 px >= rec_x && px <= rec_x + rec_w && py >= tab_y && py <= tab_y + tab_h
@@ -320,7 +342,11 @@ impl Renderer {
             }
             match &elapsed {
                 Some(text) => {
-                    let sq_cx = rec_x + 15.0;
+                    let sq_cx = if show_elapsed {
+                        rec_x + 15.0
+                    } else {
+                        rec_x + rec_w * 0.5
+                    };
                     if let Some(sq) = rounded_rect_path(
                         (sq_cx - 4.0) * scale,
                         (row_cy - 4.0) * scale,
@@ -330,16 +356,18 @@ impl Renderer {
                     ) {
                         fill_path(pixmap, &sq, white.with_alpha(0.96 * alpha));
                     }
-                    self.draw_text(
-                        pixmap,
-                        text,
-                        rec_x + 27.0,
-                        tab_y + 6.0,
-                        11.6,
-                        true,
-                        white.with_alpha(0.95 * alpha),
-                        scale,
-                    );
+                    if show_elapsed {
+                        self.draw_text(
+                            pixmap,
+                            text,
+                            rec_x + 27.0,
+                            tab_y + 6.0,
+                            11.6,
+                            true,
+                            white.with_alpha(0.95 * alpha),
+                            scale,
+                        );
+                    }
                 }
                 None => {
                     let rcx = rec_x + rec_w * 0.5;

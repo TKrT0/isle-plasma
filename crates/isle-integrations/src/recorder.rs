@@ -66,7 +66,37 @@ struct LocalProcess {
     label: String,
     child: Child,
     output_path: PathBuf,
-    started_at: Instant,
+    /// When footage started reaching the file. gpu-screen-recorder first waits for the
+    /// screen-picker portal, so until then nothing is being recorded.
+    started_at: Option<Instant>,
+}
+
+/// The file holds actual footage (beyond the container header).
+fn has_footage(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > 4096)
+}
+
+/// Announces how a local recording ended: saved, or cancelled (nothing recorded, e.g. the
+/// screen picker was dismissed) with its empty file removed.
+fn announce_end(sink: &EventSink, lp: &LocalProcess) {
+    if has_footage(&lp.output_path) {
+        let file = lp
+            .output_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Video guardado")
+            .to_string();
+        sink(SystemEvent::InfoToast {
+            title: "Grabación guardada".to_string(),
+            subtitle: file,
+        });
+    } else {
+        let _ = std::fs::remove_file(&lp.output_path);
+        sink(SystemEvent::InfoToast {
+            title: "Grabación cancelada".to_string(),
+            subtitle: "No se grabó nada".to_string(),
+        });
+    }
 }
 
 fn find_bin(name: &str) -> Option<PathBuf> {
@@ -138,13 +168,15 @@ pub(crate) async fn run_recorder_loop(
                 replay_active: obs_replay_active,
             })
         } else {
-            local_proc.as_ref().map(|lp| RecordingStatus {
-                backend: lp.backend.clone(),
-                label: lp.label.clone(),
-                elapsed_secs: lp.started_at.elapsed().as_secs(),
-                paused: false,
-                can_pause: false,
-                replay_active: false,
+            local_proc.as_ref().and_then(|lp| {
+                Some(RecordingStatus {
+                    backend: lp.backend.clone(),
+                    label: lp.label.clone(),
+                    elapsed_secs: lp.started_at?.elapsed().as_secs(),
+                    paused: false,
+                    can_pause: false,
+                    replay_active: false,
+                })
             })
         };
         sink(SystemEvent::RecorderUpdated {
@@ -213,7 +245,12 @@ pub(crate) async fn run_recorder_loop(
 
         let need_recording_tick = local_proc.is_some()
             || (obs_connected && (obs_recording || obs_streaming) && !obs_paused);
-        let timer_dur: Option<Duration> = if need_recording_tick {
+        let waiting_for_footage = local_proc
+            .as_ref()
+            .is_some_and(|lp| lp.started_at.is_none());
+        let timer_dur: Option<Duration> = if waiting_for_footage {
+            Some(Duration::from_millis(250))
+        } else if need_recording_tick {
             Some(Duration::from_secs(1))
         } else if want_obs && obs_ws.is_none() {
             Some(
@@ -495,20 +532,14 @@ pub(crate) async fn run_recorder_loop(
                 if let Some(lp) = local_proc.as_mut() {
                     match lp.child.try_wait() {
                         Ok(Some(_)) => {
-                            let file = lp
-                                .output_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Grabación finalizada")
-                                .to_string();
+                            announce_end(&sink, lp);
                             local_proc = None;
-                            sink(SystemEvent::InfoToast {
-                                title: "Grabación guardada".to_string(),
-                                subtitle: file,
-                            });
                             emit_status(&sink, &local_proc, obs_connected, obs_recording, obs_paused, obs_streaming, obs_replay_active, obs_elapsed_base, obs_started_at);
                         }
                         Ok(None) => {
+                            if lp.started_at.is_none() && has_footage(&lp.output_path) {
+                                lp.started_at = Some(Instant::now());
+                            }
                             // Tick live MM:SS elapsed counter on the pill
                             emit_status(&sink, &local_proc, obs_connected, obs_recording, obs_paused, obs_streaming, obs_replay_active, obs_elapsed_base, obs_started_at);
                         }
@@ -578,16 +609,7 @@ async fn handle_local_action(
                 }
                 let _ = lp.child.kill();
                 let _ = lp.child.wait();
-                let fname = lp
-                    .output_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Video guardado")
-                    .to_string();
-                sink(SystemEvent::InfoToast {
-                    title: "Grabación guardada".to_string(),
-                    subtitle: fname,
-                });
+                announce_end(sink, &lp);
                 return;
             }
 
@@ -627,7 +649,7 @@ async fn handle_local_action(
                             label: "Grabando".to_string(),
                             child,
                             output_path: out_path,
-                            started_at: Instant::now(),
+                            started_at: None,
                         });
                     }
                     Err(err) => {
@@ -657,7 +679,8 @@ async fn handle_local_action(
                             label: "Grabando".to_string(),
                             child,
                             output_path: webm_path,
-                            started_at: Instant::now(),
+                            // Spectacle writes the file only at the end: count from launch.
+                            started_at: Some(Instant::now()),
                         });
                     }
                     Err(err) => {

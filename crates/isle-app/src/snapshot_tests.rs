@@ -605,6 +605,9 @@ fn snapshot_expanded_header_busy() {
     st.apply(IslandCommand::ToggleExpand, t0);
     st.apply(IslandCommand::SelectTab(ExpandedTab::Control), t0);
     assert_snapshot("expanded-header-busy", &render(&mut st, t0, 1.0));
+    // Longest tab label: the date gives way so nothing overlaps the tabs.
+    st.apply(IslandCommand::SelectTab(ExpandedTab::Notifications), t0);
+    assert_snapshot("expanded-header-busy-long-tab", &render(&mut st, t0, 1.0));
 }
 
 /// Writes frame-by-frame PNGs of the main transitions to `$ISLE_FILMSTRIP_DIR`, for tuning
