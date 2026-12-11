@@ -1,5 +1,6 @@
 use crate::clipboard_wl::{CapturedClip, WaylandClipboardStore};
 use crate::renderer::Renderer;
+use crate::surface::{IslandSurface, SurfaceGlobals};
 use chrono::Timelike;
 use isle_core::{
     CANVAS_HEIGHT, CANVAS_WIDTH, Config, IdleMode, IslandCommand, IslandMode, IslandState,
@@ -11,7 +12,7 @@ use isle_integrations::{
     RecorderController, RuntimeMonitorOptions, SystemEvent, spawn_agy_usage_monitor,
     spawn_audio_monitor, spawn_runtime_monitors,
 };
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Event as ChannelEvent};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -28,7 +29,6 @@ use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
 };
-use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::{
     self, ExtBackgroundEffectManagerV1,
@@ -90,13 +90,10 @@ pub struct IsleApp {
     output_state: OutputState,
     compositor_state: CompositorState,
     shm: Shm,
-    pool: SlotPool,
 
-    layer: LayerSurface,
-    viewport: Option<WpViewport>,
-    _fractional_scale: Option<WpFractionalScaleV1>,
+    /// The island pill surface (Phase 8 adds the workspace mini-pill beside it).
+    island: IslandSurface,
     _bg_effect_manager: Option<ExtBackgroundEffectManagerV1>,
-    bg_effect_surface: Option<ExtBackgroundEffectSurfaceV1>,
     blur_capable: bool,
 
     _window_mgmt: Option<OrgKdePlasmaWindowManagement>,
@@ -114,15 +111,8 @@ pub struct IsleApp {
     has_keyboard_focus: bool,
     release_focus_pending: bool,
 
-    scale_factor: f32,
-    configured: bool,
     exit: bool,
-    frame_pending: bool,
-    needs_redraw: bool,
     last_frame_instant: Instant,
-    last_blur_key: Option<(i32, i32, i32, i32, i32, bool)>,
-    last_input_rect: Option<isle_core::RectI32>,
-    last_kbd_interactivity: KeyboardInteractivity,
     last_clock_key: (u32, u32),
     loop_handle: LoopHandle<'static, IsleApp>,
     timer_token: Option<RegistrationToken>,
@@ -192,37 +182,35 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         .ok();
     let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
 
-    let surface = compositor_state.create_surface(&qh);
-
-    let bg_effect_surface = bg_effect_manager
-        .as_ref()
-        .map(|mgr| mgr.get_background_effect(&surface, &qh, ()));
-
-    let (viewport, fractional_scale) = match (viewporter.as_ref(), fractional_mgr.as_ref()) {
-        (Some(vp), Some(fs)) => {
-            let v = vp.get_viewport(&surface, &qh, ());
-            let f = fs.get_fractional_scale(&surface, &qh, ());
-            info!("bound wp_fractional_scale_v1 + wp_viewport for HiDPI");
-            (Some(v), Some(f))
-        }
-        _ => (None, None),
-    };
-
     let target_layer = match config.general.layer {
         LayerKind::Overlay => Layer::Overlay,
         LayerKind::Top => Layer::Top,
     };
 
-    let layer = layer_shell.create_layer_surface(&qh, surface, target_layer, Some("isle"), None);
-    apply_layer_position(&layer, &config.position, config.general.exclusive_zone);
-    // Start with None so KWin never steals focus on startup/autostart; after the first configure
-    // we switch to OnDemand so clicking the pill immediately grants focus (Esc + click-outside collapse).
-    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-    layer.set_size(CANVAS_WIDTH, CANVAS_HEIGHT);
-    layer.commit();
-
-    let initial_pool_bytes = (CANVAS_WIDTH * CANVAS_HEIGHT * 4 * 4) as usize;
-    let pool = SlotPool::new(initial_pool_bytes, &shm)?;
+    let surface_globals = SurfaceGlobals {
+        compositor: &compositor_state,
+        layer_shell: &layer_shell,
+        shm: &shm,
+        viewporter: viewporter.as_ref(),
+        fractional: fractional_mgr.as_ref(),
+        bg_effect: bg_effect_manager.as_ref(),
+        qh: &qh,
+    };
+    // After the first configure the pill switches to OnDemand keyboard focus so clicking it
+    // grants focus immediately (Esc + click-outside collapse).
+    let island = IslandSurface::create(
+        &surface_globals,
+        target_layer,
+        "isle",
+        CANVAS_WIDTH,
+        CANVAS_HEIGHT,
+    )?;
+    apply_layer_position(
+        &island.layer,
+        &config.position,
+        config.general.exclusive_zone,
+    );
+    island.layer.commit();
 
     let (sys_tx, sys_rx) = channel::channel::<SystemEvent>();
     let (clip_tx, clip_rx) = channel::channel::<CapturedClip>();
@@ -274,12 +262,8 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         output_state,
         compositor_state,
         shm,
-        pool,
-        layer,
-        viewport,
-        _fractional_scale: fractional_scale,
+        island,
         _bg_effect_manager: bg_effect_manager,
-        bg_effect_surface,
         blur_capable: false,
         _window_mgmt: window_mgmt,
         tracked_windows: HashMap::new(),
@@ -293,15 +277,8 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         modifiers: Modifiers::default(),
         has_keyboard_focus: false,
         release_focus_pending: false,
-        scale_factor: 1.0,
-        configured: false,
         exit: false,
-        frame_pending: false,
-        needs_redraw: true,
         last_frame_instant: Instant::now(),
-        last_blur_key: None,
-        last_input_rect: None,
-        last_kbd_interactivity: KeyboardInteractivity::None,
         last_clock_key: (99, 99),
         loop_handle: loop_handle.clone(),
         timer_token: None,
@@ -467,7 +444,7 @@ impl IsleApp {
         }
         info!("reloading isle config & theme");
         apply_layer_position(
-            &self.layer,
+            &self.island.layer,
             &new_cfg.position,
             new_cfg.general.exclusive_zone,
         );
@@ -492,8 +469,7 @@ impl IsleApp {
             IslandCommand::ReloadConfig(Box::new(new_cfg), Box::new(new_theme)),
             now,
         );
-        self.last_blur_key = None;
-        self.last_input_rect = None;
+        self.island.invalidate_regions();
         self.schedule_draw(qh);
         self.ensure_timer_within(now, qh);
     }
@@ -588,7 +564,7 @@ impl IsleApp {
         if self.release_focus_pending && !self.has_keyboard_focus {
             self.release_focus_pending = false;
             self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
-            self.layer.wl_surface().commit();
+            self.island.wl_surface().commit();
         }
 
         let dt = now.duration_since(self.last_frame_instant).as_secs_f32();
@@ -709,94 +685,31 @@ impl IsleApp {
     }
 
     fn set_kbd_interactivity(&mut self, desired: KeyboardInteractivity) {
-        if desired != self.last_kbd_interactivity {
-            self.layer.set_keyboard_interactivity(desired);
-            self.last_kbd_interactivity = desired;
-        }
+        self.island.set_kbd_interactivity(desired);
     }
 
     fn schedule_draw(&mut self, qh: &QueueHandle<Self>) {
-        self.needs_redraw = true;
-        if self.configured && !self.frame_pending {
+        self.island.needs_redraw = true;
+        if self.island.configured && !self.island.frame_pending {
             self.draw(qh);
         }
     }
 
     fn update_regions(&mut self, pill: PillRect) {
-        let wl_surface = self.layer.wl_surface();
-
-        // 1. Dynamic wl_surface input region: clicks outside the pill pass through to KWin windows below.
+        // Clicks outside the pill pass through to KWin windows below.
         let autohide_strip = self.state.config.general.idle_mode == IdleMode::Autohide
             && !self.state.fullscreen_hidden;
         let input_rect = pill.input_rect(
             autohide_strip,
             self.state.config.position.anchor.is_bottom(),
         );
-        if self.last_input_rect != Some(input_rect)
-            && let Ok(region) = Region::new(&self.compositor_state)
-        {
-            if input_rect.width > 0 && input_rect.height > 0 {
-                region.add(
-                    input_rect.x,
-                    input_rect.y,
-                    input_rect.width,
-                    input_rect.height,
-                );
-            }
-            wl_surface.set_input_region(Some(region.wl_region()));
-            self.last_input_rect = Some(input_rect);
-        }
+        self.island
+            .sync_input_region(&self.compositor_state, input_rect);
 
-        // 2. Native KWin blur region via ext_background_effect_v1.
-        // Quantize to 4px steps during fast spring morphs to avoid forcing KWin to rebuild
-        // ~64 scanline rects 60 times/sec; snap to exact 1px geometry once springs settle.
         let want_blur = self.blur_capable && self.state.theme.blur_enabled && !pill.is_empty();
         let animating = self.state.is_animating();
-        let quant = |v: f32, step: i32| -> i32 { ((v.round() as i32) / step) * step };
-        let (bx, by, bw, bh, br) = if want_blur {
-            if animating {
-                (
-                    quant(pill.x, 2),
-                    pill.y.round() as i32,
-                    quant(pill.width, 4).max(4),
-                    quant(pill.height, 4).max(4),
-                    quant(pill.radius, 4),
-                )
-            } else {
-                (
-                    pill.x.round() as i32,
-                    pill.y.round() as i32,
-                    pill.width.round() as i32,
-                    pill.height.round() as i32,
-                    pill.radius.round() as i32,
-                )
-            }
-        } else {
-            (0, 0, 0, 0, 0)
-        };
-        let blur_key = (bx, by, bw, bh, br, want_blur);
-        if self.last_blur_key != Some(blur_key)
-            && let Some(bg_surface) = &self.bg_effect_surface
-        {
-            if want_blur {
-                let q_pill = PillRect {
-                    x: bx as f32,
-                    y: by as f32,
-                    width: bw as f32,
-                    height: bh as f32,
-                    radius: br as f32,
-                };
-                if let Ok(region) = Region::new(&self.compositor_state) {
-                    for r in q_pill.blur_region_rects() {
-                        region.add(r.x, r.y, r.width, r.height);
-                    }
-                    bg_surface.set_blur_region(Some(region.wl_region()));
-                }
-            } else {
-                bg_surface.set_blur_region(None);
-            }
-            self.last_blur_key = Some(blur_key);
-        }
+        self.island
+            .sync_blur_region(&self.compositor_state, pill, want_blur, animating);
     }
 
     fn recompute_fullscreen(&mut self, qh: &QueueHandle<Self>) {
@@ -808,63 +721,29 @@ impl IsleApp {
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>) {
-        if !self.configured {
+        if !self.island.configured {
             return;
         }
-        self.needs_redraw = false;
+        self.island.needs_redraw = false;
 
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_instant).as_secs_f32();
         self.last_frame_instant = now;
         let _ = self.state.tick(dt, now);
 
-        let scale = self.scale_factor.clamp(1.0, 4.0);
-        let buf_w = ((CANVAS_WIDTH as f32) * scale).round().max(1.0) as u32;
-        let buf_h = ((CANVAS_HEIGHT as f32) * scale).round().max(1.0) as u32;
-        let stride = (buf_w * 4) as i32;
-
-        let (buffer, canvas) = match self.pool.create_buffer(
-            buf_w as i32,
-            buf_h as i32,
-            stride,
-            wl_shm::Format::Argb8888,
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                warn!("failed to allocate shm buffer: {err}");
-                return;
-            }
+        let scale = self.island.scale();
+        let (buf_w, buf_h) = self.island.buffer_size();
+        let Some((buffer, canvas)) = self.island.create_buffer() else {
+            return;
         };
-
         let (pill, damage) = self
             .renderer
             .render(&mut self.state, canvas, buf_w, buf_h, scale);
         self.update_regions(pill);
 
-        let wl_surface = self.layer.wl_surface();
-        if let Some(vp) = &self.viewport {
-            vp.set_destination(CANVAS_WIDTH as i32, CANVAS_HEIGHT as i32);
-        } else {
-            wl_surface.set_buffer_scale(scale.round().max(1.0) as i32);
-        }
-
-        if let Some(d) = damage {
-            wl_surface.damage_buffer(d.x0 as i32, d.y0 as i32, d.width(), d.height());
-        }
-
-        // Request next compositor frame callback ONLY while springs are actively moving.
-        if self.state.is_animating() {
-            wl_surface.frame(qh, wl_surface.clone());
-            self.frame_pending = true;
-        } else {
-            self.frame_pending = false;
-        }
-
-        if let Err(err) = buffer.attach_to(wl_surface) {
-            warn!("failed to attach buffer: {err}");
-            return;
-        }
-        wl_surface.commit();
+        // Request the next compositor frame callback ONLY while springs are actively moving.
+        let animating = self.state.is_animating();
+        self.island.present(qh, buffer, damage, animating);
     }
 }
 
@@ -876,8 +755,8 @@ impl CompositorHandler for IsleApp {
         _surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        if self.viewport.is_none() {
-            self.scale_factor = new_factor.max(1) as f32;
+        if !self.island.has_viewport() {
+            self.island.scale_factor = new_factor.max(1) as f32;
             self.schedule_draw(qh);
         }
     }
@@ -898,8 +777,8 @@ impl CompositorHandler for IsleApp {
         _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        self.frame_pending = false;
-        if self.state.is_animating() || self.needs_redraw {
+        self.island.frame_pending = false;
+        if self.state.is_animating() || self.island.needs_redraw {
             self.draw(qh);
         }
     }
@@ -947,8 +826,8 @@ impl LayerShellHandler for IsleApp {
         _serial: u32,
     ) {
         debug!("layer surface configured: {:?}", configure.new_size);
-        let first = !self.configured;
-        self.configured = true;
+        let first = !self.island.configured;
+        self.island.configured = true;
         if first {
             self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
         }
@@ -1018,7 +897,7 @@ impl PointerHandler for IsleApp {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if &event.surface != self.layer.wl_surface() {
+            if !self.island.is(&event.surface) {
                 continue;
             }
             let (x, y) = (event.position.0 as f32, event.position.1 as f32);
@@ -1056,7 +935,7 @@ impl KeyboardHandler for IsleApp {
         _: &[u32],
         _: &[Keysym],
     ) {
-        if surface == self.layer.wl_surface() {
+        if self.island.is(surface) {
             self.has_keyboard_focus = true;
             debug!("keyboard focus entered isle");
         }
@@ -1070,7 +949,7 @@ impl KeyboardHandler for IsleApp {
         surface: &wl_surface::WlSurface,
         _: u32,
     ) {
-        if surface == self.layer.wl_surface() {
+        if self.island.is(surface) {
             self.has_keyboard_focus = false;
             self.state.task_input_focused = false;
             debug!("keyboard focus left isle (click outside)");
@@ -1080,7 +959,7 @@ impl KeyboardHandler for IsleApp {
             if self.release_focus_pending {
                 self.release_focus_pending = false;
                 self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
-                self.layer.wl_surface().commit();
+                self.island.wl_surface().commit();
             }
         }
     }
@@ -1172,7 +1051,7 @@ impl Dispatch<ExtBackgroundEffectManagerV1, ()> for IsleApp {
             debug!("ext_background_effect_manager_v1 blur capability = {capable}");
             if state.blur_capable != capable {
                 state.blur_capable = capable;
-                state.last_blur_key = None;
+                state.island.invalidate_regions();
                 state.schedule_draw(qh);
             }
         }
@@ -1214,9 +1093,9 @@ impl Dispatch<WpFractionalScaleV1, ()> for IsleApp {
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             let next = (scale as f32 / 120.0).clamp(1.0, 4.0);
-            if (state.scale_factor - next).abs() > 0.001 {
+            if (state.island.scale_factor - next).abs() > 0.001 {
                 debug!("fractional scale changed to {next:.3}");
-                state.scale_factor = next;
+                state.island.scale_factor = next;
                 state.schedule_draw(qh);
             }
         }

@@ -3,6 +3,7 @@ mod icons;
 mod renderer;
 #[cfg(test)]
 mod snapshot_tests;
+mod surface;
 mod wayland;
 
 use isle_core::{Config, ResolvedTheme};
