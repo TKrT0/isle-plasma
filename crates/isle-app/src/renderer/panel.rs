@@ -37,13 +37,18 @@ pub fn panel_shapes(pills: &[PillRect], bar_w: f32, bar_h: f32, t: f32) -> Vec<P
                 let next = sorted[i + 1];
                 (p.x + p.width + next.x) * 0.5
             };
-            let lerp = |a: f32, b: f32| a + (b - a) * t;
+            // Stretch as capsules (round ends) until neighbours touch at 80%, like two drops
+            // fusing; then flatten into the bar over the last stretch.
+            let reach = (t / 0.8).min(1.0);
+            let lerp = |a: f32, b: f32| a + (b - a) * reach;
+            let height = lerp(p.height, bar_h);
+            let flat = smoothstep((t - 0.8) / 0.2);
             PillRect {
                 x: lerp(p.x, left),
                 y: lerp(p.y, 0.0),
                 width: lerp(p.width, right - left),
-                height: lerp(p.height, bar_h),
-                radius: lerp(p.radius, 0.0),
+                height,
+                radius: height * 0.5 * (1.0 - flat),
             }
         })
         .collect()
