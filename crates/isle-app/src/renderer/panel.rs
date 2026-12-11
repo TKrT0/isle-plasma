@@ -54,6 +54,65 @@ pub fn panel_shapes(pills: &[PillRect], bar_w: f32, bar_h: f32, t: f32) -> Vec<P
         .collect()
 }
 
+/// How close (px) two capsules get before a neck starts pulling them together.
+const BRIDGE_REACH: f32 = 70.0;
+
+/// A gooey neck between two neighbouring capsules about to fuse: it runs between their
+/// cap centres, `neck` is its half-thickness at the middle (0 far apart … full when they
+/// touch), so they join without a V-shaped notch.
+struct Bridge {
+    x0: f32,
+    x1: f32,
+    a: PillRect,
+    b: PillRect,
+    neck: f32,
+}
+
+fn bridges(shapes: &[PillRect]) -> Vec<Bridge> {
+    shapes
+        .windows(2)
+        .filter_map(|w| {
+            let (a, b) = (w[0], w[1]);
+            if a.radius <= 1.0 || b.radius <= 1.0 {
+                return None;
+            }
+            let gap = b.x - (a.x + a.width);
+            let k = smoothstep(1.0 - gap / BRIDGE_REACH);
+            (k > 0.01).then(|| Bridge {
+                x0: a.x + a.width - a.radius,
+                x1: b.x + b.radius,
+                a,
+                b,
+                neck: a.height.min(b.height) * 0.5 * k,
+            })
+        })
+        .collect()
+}
+
+/// Blur region for the panel: the shapes and necks, inset 1 px so the region's pixel
+/// staircase always hides under the anti-aliased edge of the fill.
+pub fn panel_blur_shapes(shapes: &[PillRect]) -> Vec<PillRect> {
+    let inset = |p: PillRect| PillRect {
+        x: p.x + 1.0,
+        y: p.y + 1.0,
+        width: (p.width - 2.0).max(0.0),
+        height: (p.height - 2.0).max(0.0),
+        radius: (p.radius - 1.0).max(0.0),
+    };
+    let mut out: Vec<PillRect> = shapes.iter().map(|&p| inset(p)).collect();
+    for br in bridges(shapes) {
+        let cy = (br.a.y + br.a.height * 0.5 + br.b.y + br.b.height * 0.5) * 0.5;
+        out.push(inset(PillRect {
+            x: br.x0,
+            y: cy - br.neck,
+            width: br.x1 - br.x0,
+            height: br.neck * 2.0,
+            radius: 0.0,
+        }));
+    }
+    out
+}
+
 impl Renderer {
     /// Draws the panel; the whole canvas is damaged (it only redraws while melting).
     pub fn render_panel(
@@ -69,16 +128,43 @@ impl Renderer {
             dst_argb8888.fill(0);
             return None;
         };
+        // One path, filled once: overlapping capsules and necks never double the glass.
+        let mut pb = PathBuilder::new();
         for s in shapes {
-            if let Some(p) = rounded_rect_path(
+            append_rounded_rect(
+                &mut pb,
                 s.x * scale,
                 s.y * scale,
                 s.width * scale,
                 s.height * scale,
                 s.radius * scale,
-            ) {
-                fill_path(&mut pixmap, &p, theme.surface);
-            }
+            );
+        }
+        for br in bridges(shapes) {
+            // Concave top and bottom edges: quadratic curves whose middle sits `neck` from
+            // the centre line (control point = 2·mid − ends/2).
+            let (ta, tb) = (br.a.y, br.b.y);
+            let (ba, bb) = (br.a.y + br.a.height, br.b.y + br.b.height);
+            let cy = (ta + ba + tb + bb) * 0.25;
+            let xm = (br.x0 + br.x1) * 0.5;
+            pb.move_to(br.x0 * scale, ta * scale);
+            pb.quad_to(
+                xm * scale,
+                (2.0 * (cy - br.neck) - (ta + tb) * 0.5) * scale,
+                br.x1 * scale,
+                tb * scale,
+            );
+            pb.line_to(br.x1 * scale, bb * scale);
+            pb.quad_to(
+                xm * scale,
+                (2.0 * (cy + br.neck) - (ba + bb) * 0.5) * scale,
+                br.x0 * scale,
+                ba * scale,
+            );
+            pb.close();
+        }
+        if let Some(p) = pb.finish() {
+            fill_path(&mut pixmap, &p, theme.surface);
         }
         // A hairline along the bottom once it is a bar, so it reads against light windows.
         if let [bar] = shapes

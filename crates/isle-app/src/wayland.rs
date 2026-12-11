@@ -1,6 +1,6 @@
 use crate::clipboard_wl::{CapturedClip, WaylandClipboardStore};
 use crate::renderer::{
-    Renderer, WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH, WorkspaceFrame, WorkspaceHitKind, panel_shapes, status_pill_rect, workspace_pill_rect, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
+    Renderer, WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH, WorkspaceFrame, WorkspaceHitKind, panel_blur_shapes, panel_shapes, status_pill_rect, workspace_pill_rect, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
 use crate::surface::{IslandSurface, SurfaceGlobals, SurfaceKind};
 use chrono::Timelike;
 use isle_core::{
@@ -1730,7 +1730,12 @@ impl IsleApp {
             self.renderer
                 .render_panel(&shapes, &self.state.theme, canvas, buf_w, buf_h, scale);
         let want_blur = self.blur_capable && self.state.theme.blur_enabled && !shapes.is_empty();
-        panel.sync_blur_region(&self.compositor_state, &shapes, want_blur, false);
+        panel.sync_blur_region(
+            &self.compositor_state,
+            &panel_blur_shapes(&shapes),
+            want_blur,
+            false,
+        );
         panel.present(qh, buffer, damage, false);
         self.panel_drawn = Some(shapes);
     }

@@ -28,7 +28,7 @@ mod status;
 mod text;
 mod workspace;
 
-pub use panel::panel_shapes;
+pub use panel::{panel_blur_shapes, panel_shapes};
 pub use status::{
     STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame,
     StatusHitKind, status_pill_rect,
