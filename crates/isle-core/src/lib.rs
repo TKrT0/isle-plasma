@@ -7,10 +7,12 @@ pub mod state;
 pub mod storage;
 pub mod theme;
 pub mod tray;
+pub mod workspace;
 
 pub use config::{
     Config, IdleMode, LayerKind, ModulesConfig, NotificationsConfig, PositionAnchor,
     PositionConfig, RecorderBackend, RecorderConfig, StatusPillConfig, ThemeConfig, ThemePreset,
+    WorkspacePillConfig,
 };
 pub use control::{
     AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PowerProfile,
@@ -28,3 +30,4 @@ pub use state::{
 pub use storage::{NotificationStore, TaskItem, TaskStore, load_local_ics_event_days};
 pub use theme::{ResolvedTheme, Rgba};
 pub use tray::{MenuNode, MenuToggle, TrayAction, TrayIcon, TrayItem, TrayMenu, TrayStatus};
+pub use workspace::{Desktop, KdeActivity, WorkspaceView};

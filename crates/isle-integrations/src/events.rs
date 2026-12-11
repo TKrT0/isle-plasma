@@ -8,6 +8,11 @@ use std::sync::Arc;
 pub enum SystemEvent {
     ConfigOrThemeChanged,
     Network(NetworkStatus),
+    /// KDE activities as (id, name) and the current activity id.
+    Activities {
+        list: Vec<(String, String)>,
+        current: String,
+    },
     Tray(Vec<TrayItem>),
     /// Menu of a tray item (`None`: it has none or it failed).
     TrayMenu {

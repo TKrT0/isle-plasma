@@ -498,3 +498,48 @@ fn snapshot_status_tray_menu() {
     };
     assert_snapshot("status-tray-menu", &render_status(&view, &st.theme, 1.0));
 }
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_workspace_pill() {
+    use crate::renderer::{WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH};
+    use isle_core::{Desktop, KdeActivity, WorkspaceView};
+    let (st, _) = frozen_state();
+    let desk = |n: &str, active| Desktop {
+        id: n.into(),
+        name: n.into(),
+        active,
+    };
+    let view = WorkspaceView {
+        desktops: vec![
+            desk("1", false),
+            desk("2", true),
+            desk("3", false),
+            desk("4", false),
+        ],
+        activities: vec![
+            KdeActivity {
+                id: "a".into(),
+                name: "Trabajo".into(),
+            },
+            KdeActivity {
+                id: "b".into(),
+                name: "Casa".into(),
+            },
+        ],
+        current_activity: "a".into(),
+        hidden: false,
+        pointer: Some((60, 16)),
+    };
+    let scale = 1.25;
+    let bw = (WORKSPACE_CANVAS_WIDTH as f32 * scale).round() as u32;
+    let bh = (WORKSPACE_CANVAS_HEIGHT as f32 * scale).round() as u32;
+    let mut buf = vec![0u8; (bw * bh * 4) as usize];
+    let mut renderer = Renderer::new(&st.theme.font_family);
+    renderer.render_workspace(&view, &st.theme, &mut buf, bw, bh, scale);
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let pixmap = Pixmap::from_vec(buf, IntSize::from_wh(bw, bh).unwrap()).unwrap();
+    assert_snapshot("workspace@1.25", &pixmap);
+}

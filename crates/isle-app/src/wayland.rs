@@ -1,10 +1,11 @@
 use crate::clipboard_wl::{CapturedClip, WaylandClipboardStore};
 use crate::renderer::{
-    Renderer, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
+    Renderer, WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH, WorkspaceFrame, WorkspaceHitKind, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
 use crate::surface::{IslandSurface, SurfaceGlobals, SurfaceKind};
 use chrono::Timelike;
 use isle_core::{
-    CANVAS_HEIGHT, CANVAS_WIDTH, Config, ControlAction, ExpandedTab, TrayAction, TrayMenu, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
+    CANVAS_HEIGHT, CANVAS_WIDTH, Config, ControlAction, Desktop, ExpandedTab, KdeActivity,
+    TrayAction, TrayMenu, WorkspaceView, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
     LayerKind, PillRect, PositionAnchor, PositionConfig, ResolvedTheme, NotificationMutation, NotificationRecord, NotificationStore, TaskMutation, TaskStore,
     TransientEvent, load_local_ics_event_days,
 };
@@ -68,6 +69,12 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols_plasma::plasma_virtual_desktop::client::org_kde_plasma_virtual_desktop::{
+    self, OrgKdePlasmaVirtualDesktop,
+};
+use wayland_protocols_plasma::plasma_virtual_desktop::client::org_kde_plasma_virtual_desktop_management::{
+    self, OrgKdePlasmaVirtualDesktopManagement,
+};
 use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window::{
     self, OrgKdePlasmaWindow,
 };
@@ -117,6 +124,14 @@ pub struct IsleApp {
     /// The island asked for keyboard focus (Exclusive) after opening without a click.
     island_grab_pending: bool,
     tray: TrayController,
+    /// Workspace pill at the top-left corner, only while there is something to switch.
+    workspace: Option<IslandSurface>,
+    workspace_drawn: Option<WorkspaceView>,
+    workspace_frame: WorkspaceFrame,
+    workspace_hover: Option<WorkspaceHitKind>,
+    _desktop_mgmt: Option<OrgKdePlasmaVirtualDesktopManagement>,
+    /// Virtual desktops in KWin's order.
+    desktops: Vec<(OrgKdePlasmaVirtualDesktop, Desktop)>,
     layer_shell: LayerShell,
     viewporter: Option<WpViewporter>,
     fractional_mgr: Option<WpFractionalScaleManagerV1>,
@@ -199,6 +214,10 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     } else {
         debug!("org_kde_plasma_window_management not bound; fullscreen auto-hide inactive");
     }
+
+    let desktop_mgmt = globals
+        .bind::<OrgKdePlasmaVirtualDesktopManagement, _, _>(&qh, 1..=2, ())
+        .ok();
 
     let data_control_mgr = if config.modules.clipboard {
         let mgr = globals
@@ -319,6 +338,12 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         status_release_pending: false,
         island_grab_pending: false,
         tray,
+        workspace: None,
+        workspace_drawn: None,
+        workspace_frame: WorkspaceFrame::default(),
+        workspace_hover: None,
+        _desktop_mgmt: desktop_mgmt,
+        desktops: Vec::new(),
         layer_shell,
         viewporter,
         fractional_mgr,
@@ -573,6 +598,8 @@ impl IsleApp {
         self.schedule_draw(qh);
         self.status_drawn = None;
         self.sync_status_surface(qh);
+        self.workspace_drawn = None;
+        self.sync_workspace_surface(qh);
         self.ensure_timer_within(now, qh);
     }
 
@@ -588,6 +615,15 @@ impl IsleApp {
                     .map(|(name, description)| isle_core::AudioOutput { name, description })
                     .collect();
                 self.apply_command(IslandCommand::UpdateAudioOutputs(outputs, default), qh);
+            }
+            SystemEvent::Activities { list, current } => {
+                self.state.workspaces.activities = list
+                    .into_iter()
+                    .map(|(id, name)| KdeActivity { id, name })
+                    .collect();
+                self.state.workspaces.current_activity = current;
+                self.sync_workspace_surface(qh);
+                self.redraw_workspace_if_changed(qh);
             }
             SystemEvent::Tray(items) => {
                 if let Some(menu) = &self.state.tray_menu
@@ -830,6 +866,160 @@ impl IsleApp {
             self.run_control(action);
         }
         self.redraw_status_if_changed(qh);
+        self.redraw_workspace_if_changed(qh);
+    }
+
+    /// Creates or removes the workspace pill: enabled and more than one desktop/activity.
+    fn sync_workspace_surface(&mut self, qh: &QueueHandle<Self>) {
+        let cfg = &self.state.config;
+        let wanted = cfg.workspace_pill.enabled && self.state.workspaces.worth_showing();
+        if !wanted {
+            if self.workspace.take().is_some() {
+                self.workspace_frame = WorkspaceFrame::default();
+                self.workspace_drawn = None;
+            }
+            return;
+        }
+        if self.workspace.is_none() {
+            let globals = SurfaceGlobals {
+                compositor: &self.compositor_state,
+                layer_shell: &self.layer_shell,
+                shm: &self.shm,
+                viewporter: self.viewporter.as_ref(),
+                fractional: self.fractional_mgr.as_ref(),
+                bg_effect: self.bg_effect_manager.as_ref(),
+                qh,
+            };
+            let layer = match cfg.general.layer {
+                LayerKind::Overlay => Layer::Overlay,
+                LayerKind::Top => Layer::Top,
+            };
+            match IslandSurface::create(
+                &globals,
+                SurfaceKind::Workspace,
+                layer,
+                "isle-workspaces",
+                WORKSPACE_CANVAS_WIDTH,
+                WORKSPACE_CANVAS_HEIGHT,
+            ) {
+                Ok(surface) => self.workspace = Some(surface),
+                Err(err) => {
+                    warn!("workspace pill unavailable: {err}");
+                    return;
+                }
+            }
+        }
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        ws.layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        ws.layer
+            .set_exclusive_zone(if cfg.position.ignore_panels { -1 } else { 0 });
+        ws.layer
+            .set_margin(cfg.position.offset_y, 0, 0, cfg.workspace_pill.offset_x);
+        ws.invalidate_regions();
+        ws.layer.commit();
+        self.workspace_drawn = None;
+    }
+
+    fn redraw_workspace_if_changed(&mut self, qh: &QueueHandle<Self>) {
+        if self.workspace.is_some()
+            && self.workspace_drawn.as_ref() != Some(&self.state.workspace_view())
+        {
+            self.draw_workspace(qh);
+        }
+    }
+
+    fn draw_workspace(&mut self, qh: &QueueHandle<Self>) {
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        if !ws.configured {
+            return;
+        }
+        let view = self.state.workspace_view();
+        let scale = ws.scale();
+        let (buf_w, buf_h) = ws.buffer_size();
+        let Some((buffer, canvas)) = ws.create_buffer() else {
+            return;
+        };
+        let (frame, damage) =
+            self.renderer
+                .render_workspace(&view, &self.state.theme, canvas, buf_w, buf_h, scale);
+        let shapes: Vec<PillRect> = frame.pill.into_iter().collect();
+        let input: Vec<RectI32> = shapes
+            .iter()
+            .map(|p| RectI32 {
+                x: p.x.floor() as i32,
+                y: p.y.floor() as i32,
+                width: p.width.ceil() as i32,
+                height: p.height.ceil() as i32,
+            })
+            .collect();
+        ws.sync_input_region(&self.compositor_state, &input);
+        let want_blur = self.blur_capable && self.state.theme.blur_enabled;
+        ws.sync_blur_region(&self.compositor_state, &shapes, want_blur, false);
+        ws.present(qh, buffer, damage, false);
+        self.workspace_frame = frame;
+        self.workspace_drawn = Some(view);
+    }
+
+    fn sync_desktops(&mut self, qh: &QueueHandle<Self>) {
+        self.state.workspaces.desktops = self.desktops.iter().map(|(_, d)| d.clone()).collect();
+        self.sync_workspace_surface(qh);
+        self.redraw_workspace_if_changed(qh);
+    }
+
+    fn workspace_pointer_event(&mut self, event: &PointerEvent, qh: &QueueHandle<Self>) {
+        let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+        let hit = self.workspace_frame.hit(x, y);
+        match event.kind {
+            PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                if hit != self.workspace_hover || self.state.workspaces.pointer.is_none() {
+                    self.workspace_hover = hit;
+                    self.state.workspaces.pointer = Some((x as i32, y as i32));
+                }
+            }
+            PointerEventKind::Leave { .. } => {
+                self.workspace_hover = None;
+                self.state.workspaces.pointer = None;
+            }
+            PointerEventKind::Press {
+                button: BTN_LEFT, ..
+            } => match hit {
+                Some(WorkspaceHitKind::Desktop(i)) => {
+                    if let Some((proxy, _)) = self.desktops.get(i) {
+                        proxy.request_activate();
+                    }
+                }
+                Some(WorkspaceHitKind::Activity) => {
+                    if let Some(next) = self.state.workspaces.next_activity() {
+                        self.control
+                            .send(ControlAction::SetActivity(next.id.clone()));
+                    }
+                }
+                None => {}
+            },
+            PointerEventKind::Axis { vertical, .. } => {
+                self.scroll_accum += vertical.absolute;
+                while self.scroll_accum.abs() >= 15.0 {
+                    let step = self.scroll_accum.signum() as i32;
+                    self.scroll_accum -= step as f64 * 15.0;
+                    let target = self
+                        .state
+                        .workspaces
+                        .desktop_after(step)
+                        .map(|d| d.id.clone());
+                    if let Some(id) = target
+                        && let Some((proxy, _)) = self.desktops.iter().find(|(_, d)| d.id == id)
+                    {
+                        proxy.request_activate();
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.redraw_workspace_if_changed(qh);
     }
 
     /// Audio and settings run here; D-Bus toggles go to the `isle-runtime` thread.
@@ -1161,6 +1351,15 @@ impl CompositorHandler for IsleApp {
         surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
+        if let Some(ws) = &mut self.workspace
+            && ws.is(surface)
+        {
+            if !ws.has_viewport() {
+                ws.scale_factor = new_factor.max(1) as f32;
+                self.draw_workspace(qh);
+            }
+            return;
+        }
         if let Some(status) = &mut self.status
             && status.is(surface)
         {
@@ -1244,6 +1443,13 @@ impl LayerShellHandler for IsleApp {
         _serial: u32,
     ) {
         debug!("layer surface configured: {:?}", configure.new_size);
+        if let Some(ws) = &mut self.workspace
+            && &ws.layer == layer
+        {
+            ws.configured = true;
+            self.draw_workspace(qh);
+            return;
+        }
         if let Some(status) = &mut self.status
             && &status.layer == layer
         {
@@ -1329,6 +1535,12 @@ impl PointerHandler for IsleApp {
                 && status.is(&event.surface)
             {
                 self.status_pointer_event(event, qh);
+                continue;
+            }
+            if let Some(ws) = &self.workspace
+                && ws.is(&event.surface)
+            {
+                self.workspace_pointer_event(event, qh);
                 continue;
             }
             if !self.island.is(&event.surface) {
@@ -1693,6 +1905,14 @@ impl Dispatch<WpFractionalScaleV1, SurfaceKind> for IsleApp {
                         state.schedule_draw(qh);
                     }
                 }
+                SurfaceKind::Workspace => {
+                    if let Some(ws) = &mut state.workspace
+                        && (ws.scale_factor - next).abs() > 0.001
+                    {
+                        ws.scale_factor = next;
+                        state.draw_workspace(qh);
+                    }
+                }
                 SurfaceKind::Status => {
                     if let Some(status) = &mut state.status
                         && (status.scale_factor - next).abs() > 0.001
@@ -1727,6 +1947,70 @@ impl Dispatch<WpViewport, ()> for IsleApp {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<OrgKdePlasmaVirtualDesktopManagement, ()> for IsleApp {
+    fn event(
+        state: &mut Self,
+        proxy: &OrgKdePlasmaVirtualDesktopManagement,
+        event: org_kde_plasma_virtual_desktop_management::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            org_kde_plasma_virtual_desktop_management::Event::DesktopCreated {
+                desktop_id,
+                position,
+            } => {
+                let desktop = proxy.get_virtual_desktop(desktop_id.clone(), qh, desktop_id.clone());
+                let at = (position as usize).min(state.desktops.len());
+                state.desktops.insert(
+                    at,
+                    (
+                        desktop,
+                        Desktop {
+                            id: desktop_id.clone(),
+                            name: desktop_id,
+                            active: false,
+                        },
+                    ),
+                );
+            }
+            org_kde_plasma_virtual_desktop_management::Event::DesktopRemoved { desktop_id } => {
+                state.desktops.retain(|(_, d)| d.id != desktop_id);
+                state.sync_desktops(qh);
+            }
+            org_kde_plasma_virtual_desktop_management::Event::Done => state.sync_desktops(qh),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<OrgKdePlasmaVirtualDesktop, String> for IsleApp {
+    fn event(
+        state: &mut Self,
+        _proxy: &OrgKdePlasmaVirtualDesktop,
+        event: org_kde_plasma_virtual_desktop::Event,
+        id: &String,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some((_, desktop)) = state.desktops.iter_mut().find(|(_, d)| &d.id == id) else {
+            return;
+        };
+        match event {
+            org_kde_plasma_virtual_desktop::Event::Name { name } => desktop.name = name,
+            org_kde_plasma_virtual_desktop::Event::Activated => desktop.active = true,
+            org_kde_plasma_virtual_desktop::Event::Deactivated => desktop.active = false,
+            org_kde_plasma_virtual_desktop::Event::Done => state.sync_desktops(qh),
+            org_kde_plasma_virtual_desktop::Event::Removed => {
+                state.desktops.retain(|(_, d)| &d.id != id);
+                state.sync_desktops(qh);
+            }
+            _ => {}
+        }
     }
 }
 

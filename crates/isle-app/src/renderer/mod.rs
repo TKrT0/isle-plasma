@@ -25,9 +25,15 @@ mod pages;
 mod paint;
 mod status;
 mod text;
+mod workspace;
 
 pub use status::{
-    STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
+    STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame,
+    StatusHitKind,
+};
+pub use workspace::{
+    WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH, WorkspaceFrame, WorkspaceHitKind,
+};
 
 use format::*;
 use paint::*;
@@ -146,6 +152,8 @@ pub struct Renderer {
     capsule_cache: Option<CapsuleCache>,
     status_capsule: Option<CapsuleCache>,
     status_menu_capsule: Option<CapsuleCache>,
+    workspace_capsule: Option<CapsuleCache>,
+    workspace_frame: FrameBuffers,
     tray_icons: crate::tray_icons::IconLoader,
     island_frame: FrameBuffers,
     status_frame: FrameBuffers,
@@ -164,6 +172,8 @@ impl Renderer {
             capsule_cache: None,
             status_capsule: None,
             status_menu_capsule: None,
+            workspace_capsule: None,
+            workspace_frame: FrameBuffers::default(),
             tray_icons: Default::default(),
             island_frame: FrameBuffers::default(),
             status_frame: FrameBuffers::default(),

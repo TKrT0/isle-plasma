@@ -8,6 +8,7 @@ use crate::motion::Spring1D;
 use crate::storage::TaskItem;
 use crate::theme::ResolvedTheme;
 use crate::tray::{TrayItem, TrayMenu, TrayStatus};
+use crate::workspace::WorkspaceView;
 use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -446,6 +447,8 @@ pub struct IslandState {
     pub status_hovered: bool,
     pub status_pointer: Option<(f32, f32)>,
     pub tray_items: Vec<TrayItem>,
+    /// Desktops and activities (the workspace pill reads them with `fullscreen_hidden`).
+    pub workspaces: WorkspaceView,
     pub tray_menu: Option<TrayMenu>,
     pub bluetooth: Option<BluetoothStatus>,
     pub audio_outputs: Vec<AudioOutput>,
@@ -531,6 +534,7 @@ impl IslandState {
             status_hovered: false,
             status_pointer: None,
             tray_items: Vec::new(),
+            workspaces: WorkspaceView::default(),
             tray_menu: None,
             bluetooth: None,
             audio_outputs: Vec::new(),
@@ -729,6 +733,13 @@ impl IslandState {
             dnd: self.dnd,
             hovered: self.status_hovered,
             hidden: self.fullscreen_hidden,
+        }
+    }
+
+    pub fn workspace_view(&self) -> WorkspaceView {
+        WorkspaceView {
+            hidden: self.fullscreen_hidden,
+            ..self.workspaces.clone()
         }
     }
 

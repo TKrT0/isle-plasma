@@ -146,6 +146,8 @@ pub enum ControlAction {
     ToggleMute,
     ToggleMicMute,
     SetBrightness(u8),
+    /// Switch to this KDE activity (by id).
+    SetActivity(String),
     OpenSettings(&'static str),
 }
 

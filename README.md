@@ -42,6 +42,7 @@ El lenguaje visual (*frosted glass* con borde especular, dimensiones `600×216` 
   - Ráfagas de 3 o más se agrupan en una sola alerta («4 nuevas») y las que llegan con una app a pantalla completa se resumen al salir de ella.
   - **Apps sin notificaciones:** una ventana inactiva que pide atención (`DEMANDS_ATTENTION` de KWin) aparece como notificación; configurable en `[notifications]` (`window_attention`, `attention_exclude`).
   - **Píldora de estado** arriba a la derecha: red (Wi-Fi con barras, cable o sin conexión), volumen, batería y No molestar; clic para abrir la isla. Configurable en `[status_pill]` (`enabled`, `offset_x`).
+  - **Escritorios y actividades** arriba a la izquierda (solo si tienes más de uno): clic para cambiar, rueda para pasar al siguiente.
   - **Bandeja del sistema** en la píldora de estado: iconos de las apps (Discord, Steam, actualizadores…) con su menú; clic derecho abre el menú, clic izquierdo activa la app.
   - **Pestaña Control:** Wi-Fi, Bluetooth, No molestar, luz nocturna, perfil de energía y micrófono (clic derecho abre su página de Ajustes), deslizadores de volumen y brillo, y batería. `isle open control` la abre o cierra: asígnalo a un atajo global en Ajustes del sistema → Atajos.
   - **`isle notify`** para scripts, compilaciones y hooks: `isle notify --app cargo "Compilación terminada" "28 pruebas en verde"` (socket `$XDG_RUNTIME_DIR/isle.sock`, modo 0600).

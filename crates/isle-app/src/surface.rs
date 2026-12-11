@@ -41,6 +41,7 @@ pub(crate) struct SurfaceGlobals<'a> {
 pub(crate) enum SurfaceKind {
     Island,
     Status,
+    Workspace,
 }
 
 /// Blur geometry last sent to KWin, to skip identical region updates.

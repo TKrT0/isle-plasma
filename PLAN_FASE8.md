@@ -105,7 +105,10 @@ Mosaicos (toggle + subtítulo) y deslizadores:
 - Menús (`com.canonical.dbusmenu`): `GetLayout` + `LayoutUpdated` / `ItemsPropertiesUpdated`; se dibujan en una lista dentro de la status pill expandida, con submenús por navegación (entrar / volver), separadores, casillas y elementos deshabilitados; `Event("clicked")` + `AboutToShow`.
 - Se ocultan los elementos que isle ya cubre (red, volumen, batería, Bluetooth, notificaciones, portapapeles) si alguna app los publica.
 
-### 8.4 — Workspace pill
+### 8.4 — Workspace pill ✅
+
+> Hecho: píldora arriba a la izquierda (`[workspace_pill]`). Escritorios por `org_kde_plasma_virtual_desktop_management` (Wayland, sin sondeo): un chip por escritorio, el activo iluminado; clic = activar, rueda = anterior/siguiente. Actividades por `org.kde.ActivityManager` (solo señales): nombre de la actual, clic = siguiente. Solo existe con más de un escritorio o actividad; con 1 y 1 no se crea la superficie.
+
 
 - Escritorios virtuales vía `org_kde_plasma_virtual_desktop_management` (Wayland): lista, activo, clic para cambiar, rueda para pasar.
 - Actividad actual vía `org.kde.ActivityManager` (solo si hay más de una).

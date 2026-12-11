@@ -168,6 +168,7 @@ pub fn spawn_runtime_monitors(
                     crate::control::watch_bluetooth(sink.clone()),
                     crate::control::watch_night_light(sink.clone()),
                     crate::control::watch_power_profile(sink.clone()),
+                    crate::control::watch_activities(sink.clone()),
                     crate::control::run_control_loop(control_rx),
                     crate::tray::run_tray(sink.clone(), tray_rx),
                     async move {

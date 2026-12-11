@@ -248,6 +248,25 @@ impl Default for StatusPillConfig {
     }
 }
 
+/// Workspace pill at the top-left corner (virtual desktops and activities). Even when
+/// enabled it only appears with more than one desktop or activity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspacePillConfig {
+    pub enabled: bool,
+    /// Distance from the left screen edge in logical px.
+    pub offset_x: i32,
+}
+
+impl Default for WorkspacePillConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            offset_x: 8,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecorderConfig {
@@ -285,6 +304,7 @@ pub struct Config {
     pub modules: ModulesConfig,
     pub notifications: NotificationsConfig,
     pub status_pill: StatusPillConfig,
+    pub workspace_pill: WorkspacePillConfig,
     pub recorder: RecorderConfig,
 }
 
@@ -341,6 +361,10 @@ attention_exclude = []     # app_id a ignorar, p. ej. ["org.kde.konsole"]
 enabled = true             # Píldora de estado arriba a la derecha (red, volumen, batería)
 offset_x = 8               # Distancia al borde derecho (px lógicos)
 tray_hidden = ["nm-applet", "blueman", "pasystray"]  # Iconos de bandeja ocultos (por id)
+
+[workspace_pill]
+enabled = true             # Escritorios y actividades arriba a la izquierda (solo si hay más de uno)
+offset_x = 8
 
 [recorder]
 enabled = true

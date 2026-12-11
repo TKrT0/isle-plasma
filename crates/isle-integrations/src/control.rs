@@ -19,6 +19,9 @@ const BLUEZ: &str = "org.bluez";
 const KWIN: &str = "org.kde.KWin";
 const NIGHT_LIGHT_PATH: &str = "/org/kde/KWin/NightLight";
 const NIGHT_LIGHT_IFACE: &str = "org.kde.KWin.NightLight";
+const ACTIVITIES: &str = "org.kde.ActivityManager";
+const ACTIVITIES_PATH: &str = "/ActivityManager/Activities";
+const ACTIVITIES_IFACE: &str = "org.kde.ActivityManager.Activities";
 const PROFILES: &str = "org.freedesktop.UPower.PowerProfiles";
 const PROFILES_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
 
@@ -241,6 +244,86 @@ async fn read_power_profile(conn: &Connection) -> Option<PowerProfileStatus> {
     Some(PowerProfileStatus { active, available })
 }
 
+/// KDE activities: list and current one. Woken by activity signals only.
+pub async fn watch_activities(sink: EventSink) {
+    let Ok(conn) = Connection::session().await else {
+        return;
+    };
+    let mut streams = Vec::new();
+    for rule in [
+        MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .sender(ACTIVITIES)
+            .and_then(|b| b.interface(ACTIVITIES_IFACE))
+            .map(|b| b.build()),
+        owner_rule(ACTIVITIES),
+    ] {
+        match subscribe(&conn, rule).await {
+            Some(s) => streams.push(s),
+            None => return,
+        }
+    }
+    let mut stream = futures_util::stream::select_all(streams);
+    let mut last = None;
+    loop {
+        let current = read_activities(&conn).await;
+        if last != Some(current.clone()) {
+            sink(SystemEvent::Activities {
+                list: current.0.clone(),
+                current: current.1.clone(),
+            });
+            last = Some(current);
+        }
+        if stream.next().await.is_none() {
+            return;
+        }
+    }
+}
+
+async fn read_activities(conn: &Connection) -> (Vec<(String, String)>, String) {
+    let call = |method: &'static str, arg: Option<String>| async move {
+        match arg {
+            Some(a) => {
+                conn.call_method(
+                    Some(ACTIVITIES),
+                    ACTIVITIES_PATH,
+                    Some(ACTIVITIES_IFACE),
+                    method,
+                    &(a,),
+                )
+                .await
+            }
+            None => {
+                conn.call_method(
+                    Some(ACTIVITIES),
+                    ACTIVITIES_PATH,
+                    Some(ACTIVITIES_IFACE),
+                    method,
+                    &(),
+                )
+                .await
+            }
+        }
+    };
+    let ids: Vec<String> = match call("ListActivities", None).await {
+        Ok(r) => r.body().deserialize().unwrap_or_default(),
+        Err(_) => return (Vec::new(), String::new()),
+    };
+    let mut list = Vec::with_capacity(ids.len());
+    for id in ids {
+        let name = match call("ActivityName", Some(id.clone())).await {
+            Ok(r) => r.body().deserialize::<String>().unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        list.push((id, name));
+    }
+    let current = match call("CurrentActivity", None).await {
+        Ok(r) => r.body().deserialize::<String>().unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    (list, current)
+}
+
 // ── Actions ───────────────────────────────────────────────────────────────────
 
 /// Carries out D-Bus control actions. Holds the Night Light inhibit cookie: KWin drops
@@ -250,7 +333,7 @@ pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>) {
     let mut session: Option<Connection> = None;
     let mut night_light_cookie: Option<u32> = None;
     while let Some(action) = rx.recv().await {
-        let result = match action {
+        let result = match action.clone() {
             ControlAction::SetWifi(on) => match system_conn(&mut system).await {
                 Some(conn) => {
                     set_prop(
@@ -327,6 +410,19 @@ pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>) {
                     None => Ok(()),
                 }
             }
+            ControlAction::SetActivity(id) => match session_conn(&mut session).await {
+                Some(conn) => conn
+                    .call_method(
+                        Some(ACTIVITIES),
+                        ACTIVITIES_PATH,
+                        Some(ACTIVITIES_IFACE),
+                        "SetCurrentActivity",
+                        &(id.as_str(),),
+                    )
+                    .await
+                    .map(|_| ()),
+                None => Ok(()),
+            },
             ControlAction::SetBrightness(percent) => match session_conn(&mut session).await {
                 Some(conn) => set_brightness(conn, percent).await,
                 None => Ok(()),
