@@ -361,27 +361,21 @@ pub(crate) async fn eject_usb(conn: &Connection, block: &str) -> zbus::Result<()
 // ── Camera ──
 
 /// Watches /dev/video* opens and closes (inotify, on the tokio reactor: no extra thread),
-/// then checks whether any process still holds one. Cameras plugged in later are picked up
-/// after a restart.
-// ponytail: fixed device list at start; watch /dev for CREATE if hotplugged cams matter.
+/// then checks whether any process still holds one. /dev itself is watched for new
+/// device nodes, so a webcam plugged in later is followed too.
 pub async fn watch_camera(sink: EventSink) {
     use inotify::{Inotify, WatchMask};
     let Ok(inotify) = Inotify::init() else {
         return;
     };
-    let mut watched = 0;
-    for entry in std::fs::read_dir("/dev").into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().starts_with("video")
-            && inotify
-                .watches()
-                .add(entry.path(), WatchMask::OPEN | WatchMask::CLOSE)
-                .is_ok()
-        {
-            watched += 1;
-        }
-    }
-    if watched == 0 {
+    let Ok(dev_dir) = inotify.watches().add("/dev", WatchMask::CREATE) else {
         return;
+    };
+    let mask = WatchMask::OPEN | WatchMask::CLOSE;
+    for entry in std::fs::read_dir("/dev").into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("video") {
+            let _ = inotify.watches().add(entry.path(), mask);
+        }
     }
     let Ok(mut events) = inotify.into_event_stream([0u8; 1024]) else {
         return;
@@ -395,8 +389,19 @@ pub async fn watch_camera(sink: EventSink) {
             sink(SystemEvent::CameraInUse(in_use));
             last = Some(in_use);
         }
-        if !matches!(events.next().await, Some(Ok(_))) {
-            return;
+        // Wait for an open/close on a camera; new nodes in /dev only add a watch.
+        loop {
+            let Some(Ok(event)) = events.next().await else {
+                return;
+            };
+            if event.wd != dev_dir {
+                break;
+            }
+            if let Some(name) = event.name.as_ref().and_then(|n| n.to_str())
+                && name.starts_with("video")
+            {
+                let _ = events.watches().add(format!("/dev/{name}"), mask);
+            }
         }
         // PipeWire probes devices with quick open/close pairs: let them pass.
         tokio::time::sleep(Duration::from_millis(400)).await;

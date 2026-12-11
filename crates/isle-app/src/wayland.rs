@@ -645,6 +645,9 @@ impl IsleApp {
                 self.state.camera_in_use = in_use;
                 self.redraw_status_if_changed(qh);
             }
+            SystemEvent::BatteryTime(minutes) => {
+                self.apply_command(IslandCommand::UpdateBatteryTime(minutes), qh);
+            }
             SystemEvent::Phone(status) => {
                 self.apply_command(IslandCommand::UpdatePhone(status), qh);
             }

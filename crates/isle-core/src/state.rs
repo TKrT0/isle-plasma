@@ -336,6 +336,7 @@ pub enum IslandCommand {
     UpdateNightLight(Option<NightLightStatus>),
     UpdatePowerProfile(Option<PowerProfileStatus>),
     UpdatePhone(Option<PhoneStatus>),
+    UpdateBatteryTime(Option<u32>),
     /// Left button released (ends a slider drag).
     LeftRelease,
     PomodoroToggle,
@@ -461,6 +462,8 @@ pub struct IslandState {
     pub keyboard_layout: usize,
     pub camera_in_use: bool,
     pub phone: Option<PhoneStatus>,
+    /// Minutes to empty or to full (see `battery`), rounded to 5.
+    pub battery_minutes: Option<u32>,
     pub usb_drives: Vec<UsbDrive>,
     pub tray_menu: Option<TrayMenu>,
     pub bluetooth: Option<BluetoothStatus>,
@@ -552,6 +555,7 @@ impl IslandState {
             keyboard_layout: 0,
             camera_in_use: false,
             phone: None,
+            battery_minutes: None,
             usb_drives: Vec::new(),
             tray_menu: None,
             bluetooth: None,
@@ -1140,6 +1144,11 @@ impl IslandState {
                 let changed = self.audio_outputs != outputs || self.audio_default != default;
                 self.audio_outputs = outputs;
                 self.audio_default = default;
+                changed && self.mode == IslandMode::Expanded
+            }
+            IslandCommand::UpdateBatteryTime(minutes) => {
+                let changed = self.battery_minutes != minutes;
+                self.battery_minutes = minutes;
                 changed && self.mode == IslandMode::Expanded
             }
             IslandCommand::UpdatePhone(status) => {

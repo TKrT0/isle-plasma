@@ -14,6 +14,8 @@ pub enum SystemEvent {
         current: usize,
     },
     Phone(Option<PhoneStatus>),
+    /// Minutes to empty (discharging) or to full (charging).
+    BatteryTime(Option<u32>),
     Usb(Vec<UsbDrive>),
     CameraInUse(bool),
     /// KDE activities as (id, name) and the current activity id.

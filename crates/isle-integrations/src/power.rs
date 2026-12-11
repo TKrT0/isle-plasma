@@ -57,6 +57,23 @@ trait UPowerDisplayDevice {
 
     #[zbus(property)]
     fn state(&self) -> zbus::Result<u32>;
+
+    #[zbus(property)]
+    fn time_to_empty(&self) -> zbus::Result<i64>;
+
+    #[zbus(property)]
+    fn time_to_full(&self) -> zbus::Result<i64>;
+}
+
+/// Minutes left (to empty while discharging, to full while charging), in 5 minute steps so
+/// the Control tab does not redraw for every UPower estimate.
+fn battery_minutes(state: BatteryChargeState, to_empty: i64, to_full: i64) -> Option<u32> {
+    let secs = match state {
+        BatteryChargeState::Discharging => to_empty,
+        BatteryChargeState::Charging => to_full,
+        _ => 0,
+    };
+    (secs > 0).then(|| (((secs as f64 / 60.0) / 5.0).round() as u32 * 5).max(5))
 }
 
 #[derive(Debug, Clone)]
@@ -599,6 +616,13 @@ async fn watch_upower_battery(sink: EventSink) {
 
     let mut pct_stream = proxy.receive_percentage_changed().await;
     let mut state_stream = proxy.receive_state_changed().await;
+    // Same PropertiesChanged signals as the streams above: no extra wakeups.
+    let mut tte_stream = proxy.receive_time_to_empty_changed().await;
+    let mut ttf_stream = proxy.receive_time_to_full_changed().await;
+    let mut to_empty = proxy.time_to_empty().await.unwrap_or(0);
+    let mut to_full = proxy.time_to_full().await.unwrap_or(0);
+    let mut last_minutes = battery_minutes(last_state, to_empty, to_full);
+    sink(SystemEvent::BatteryTime(last_minutes));
 
     loop {
         tokio::select! {
@@ -643,7 +667,33 @@ async fn watch_upower_battery(sink: EventSink) {
                     }
                 }
             }
+            Some(change) = tte_stream.next() => {
+                to_empty = change.get().await.unwrap_or(to_empty);
+            }
+            Some(change) = ttf_stream.next() => {
+                to_full = change.get().await.unwrap_or(to_full);
+            }
             else => break,
         }
+        let minutes = battery_minutes(last_state, to_empty, to_full);
+        if minutes != last_minutes {
+            last_minutes = minutes;
+            sink(SystemEvent::BatteryTime(minutes));
+        }
+    }
+}
+
+#[cfg(test)]
+mod battery_time_tests {
+    use super::*;
+
+    #[test]
+    fn rounds_to_five_minutes_for_the_current_direction() {
+        use BatteryChargeState::*;
+        assert_eq!(battery_minutes(Discharging, 2673, 0), Some(45));
+        assert_eq!(battery_minutes(Charging, 2673, 600), Some(10));
+        assert_eq!(battery_minutes(Charging, 0, 60), Some(5));
+        assert_eq!(battery_minutes(Full, 2673, 0), None);
+        assert_eq!(battery_minutes(Discharging, 0, 0), None);
     }
 }

@@ -370,11 +370,17 @@ impl Renderer {
                 charging,
                 color.with_alpha(alpha),
             );
-            let label = match battery.state {
-                BatteryChargeState::Charging => "Cargando",
-                BatteryChargeState::Full => "Carga completa",
-                BatteryChargeState::Discharging => "Con batería",
-                BatteryChargeState::Unknown => "Batería",
+            let label = match (battery.state, state.battery_minutes) {
+                (BatteryChargeState::Charging, Some(m)) => {
+                    format!("Llena en {}", duration_label(m))
+                }
+                (BatteryChargeState::Discharging, Some(m)) => {
+                    format!("Quedan {}", duration_label(m))
+                }
+                (BatteryChargeState::Charging, None) => "Cargando".into(),
+                (BatteryChargeState::Full, _) => "Carga completa".into(),
+                (BatteryChargeState::Discharging, None) => "Con batería".into(),
+                (BatteryChargeState::Unknown, _) => "Batería".into(),
             };
             self.draw_text(
                 pixmap,
@@ -388,7 +394,7 @@ impl Renderer {
             );
             self.draw_text(
                 pixmap,
-                label,
+                &label,
                 rx + 28.0 + 7.5 * format!("{}%", battery.percent).len() as f32 + 6.0,
                 cy - 6.6,
                 11.0,
@@ -504,5 +510,14 @@ impl Renderer {
             height: 22.0,
             action: HitAction::Slider(slider),
         });
+    }
+}
+
+/// "45 min", "2 h", "2 h 15 min".
+fn duration_label(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
     }
 }

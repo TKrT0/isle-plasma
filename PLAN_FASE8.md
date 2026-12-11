@@ -15,9 +15,9 @@ Objetivo: retirar el panel superior de Plasma (bandeja, reloj y adornos) y que *
 | Wi-Fi, Bluetooth | **8.2** ✅ |
 | Volumen (deslizador y salida), brillo | **8.2** ✅ |
 | Perfil de energía, luz nocturna | **8.2** ✅ |
-| Batería (detalle) | **8.2** ✅ |
-| Iconos de apps (`vicinae`, `Cachy-Update`, futuras Discord/Steam…) | **8.3** ✅ (clic real pendiente de probar a mano) |
-| Unidades USB (device notifier) | **8.5** ✅ (probado con datos simulados; falta una memoria real) |
+| Batería (detalle) | **8.2** ✅ (con tiempo restante o hasta carga completa) |
+| Iconos de apps (`vicinae`, `Cachy-Update`, futuras Discord/Steam…) | **8.3** ✅ |
+| Unidades USB (device notifier) | **8.5** ✅ |
 | Distribución de teclado | **8.5** ✅ (oculto: hay una sola) |
 | KDE Connect | **8.5** ✅ |
 | Indicador de cámara | **8.5** ✅ |
@@ -116,7 +116,7 @@ Mosaicos (toggle + subtítulo) y deslizadores:
 
 ### 8.5 — Resto de funciones del panel ✅
 
-> Hecho: **USB** (UDisks2, señales con nombre): aviso al conectar e icono en la píldora de estado mientras haya unidades; su menú tiene *Abrir* (monta si hace falta y abre el gestor de archivos) y *Expulsar* (desmonta y apaga la unidad). En vez de botones dentro del aviso, las acciones viven en ese menú de la píldora. **Teclado** (`org.kde.keyboard`): código de la distribución en la píldora solo con más de una; clic = siguiente. **KDE Connect**: batería del móvil alcanzable en Control. Solo se escuchan señales concretas, porque `mprisremote` emite cada ~2 s. **Cámara**: punto verde en la píldora mientras algún proceso tenga `/dev/video*` abierto; se detecta con inotify sobre el reactor de tokio y luego un escaneo de `/proc` solo cuando hay evento. Cámaras conectadas después se detectan tras reiniciar isle.
+> Hecho: **USB** (UDisks2, señales con nombre): aviso al conectar e icono en la píldora de estado mientras haya unidades; su menú tiene *Abrir* (monta si hace falta y abre el gestor de archivos) y *Expulsar* (desmonta y apaga la unidad). En vez de botones dentro del aviso, las acciones viven en ese menú de la píldora. **Teclado** (`org.kde.keyboard`): código de la distribución en la píldora solo con más de una; clic = siguiente. **KDE Connect**: batería del móvil alcanzable en Control. Solo se escuchan señales concretas, porque `mprisremote` emite cada ~2 s. **Cámara**: punto verde en la píldora mientras algún proceso tenga `/dev/video*` abierto; se detecta con inotify sobre el reactor de tokio y luego un escaneo de `/proc` solo cuando hay evento. También sigue cámaras conectadas después del arranque (vigila `/dev` por nodos nuevos).
 
 
 - **Unidades USB** (UDisks2): alerta Peek al conectar con *Abrir* (`xdg-open` del punto de montaje, montando si hace falta) y *Expulsar*; lista en Control mientras haya alguna.
