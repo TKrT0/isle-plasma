@@ -2,6 +2,8 @@
 Description=Isle Dynamic Island for KDE Plasma 6 (Wayland)
 PartOf=graphical-session.target
 After=graphical-session.target plasma-workspace.target
+# Keep retrying after a suspend or output change instead of giving up after 5 tries.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

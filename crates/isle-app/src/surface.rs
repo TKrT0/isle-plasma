@@ -147,6 +147,7 @@ impl IslandSurface {
         self.needs_redraw = true;
         // No buffer of the new size until the compositor configures it.
         self.configured = false;
+        self.frame_pending = false;
         self.layer.commit();
     }
 
@@ -287,13 +288,17 @@ impl IslandSurface {
         } else {
             wl_surface.set_buffer_scale(self.scale().round().max(1.0) as i32);
         }
-        if let Some(d) = damage {
-            wl_surface.damage_buffer(d.x0 as i32, d.y0 as i32, d.width(), d.height());
+        match damage {
+            Some(d) => wl_surface.damage_buffer(d.x0 as i32, d.y0 as i32, d.width(), d.height()),
+            // Some damage so KWin repaints and the frame callback below does come.
+            None => wl_surface.damage_buffer(0, 0, 1, 1),
         }
-        if animating {
-            wl_surface.frame(qh, wl_surface.clone());
-        }
-        self.frame_pending = animating;
+        // Always ask for a frame callback, and draw again only after it: while the screen
+        // is off or locked KWin keeps the buffers it was given, and every unthrottled
+        // redraw would take a fresh one from the pool (hundreds of MB after a suspend).
+        let _ = animating;
+        wl_surface.frame(qh, wl_surface.clone());
+        self.frame_pending = true;
         if let Err(err) = buffer.attach_to(wl_surface) {
             warn!("failed to attach buffer: {err}");
             return;

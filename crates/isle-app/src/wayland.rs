@@ -128,9 +128,6 @@ pub struct IsleApp {
     collapse_check_at: Option<Instant>,
     /// Set while a status pill click opens the island (its keyboard focus stays there).
     opening_from_status: bool,
-    /// The island got keyboard focus while collapsed (KWin hands it over when another of
-    /// our surfaces lets go). Give it back at this time unless it opened meanwhile.
-    stray_focus_check_at: Option<Instant>,
     tray: TrayController,
     /// The first drive list arrived (later additions raise a notification).
     usb_seen: bool,
@@ -164,6 +161,7 @@ pub struct IsleApp {
     release_focus_pending: bool,
 
     exit: bool,
+    closed_by_compositor: bool,
     last_frame_instant: Instant,
     last_clock_key: (u32, u32),
     loop_handle: LoopHandle<'static, IsleApp>,
@@ -349,7 +347,6 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         island_grab_pending: false,
         collapse_check_at: None,
         opening_from_status: false,
-        stray_focus_check_at: None,
         tray,
         usb_seen: false,
         workspace: None,
@@ -376,6 +373,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         has_keyboard_focus: false,
         release_focus_pending: false,
         exit: false,
+        closed_by_compositor: false,
         last_frame_instant: Instant::now(),
         last_clock_key: (99, 99),
         loop_handle: loop_handle.clone(),
@@ -476,7 +474,9 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     while !app.exit {
         event_loop.dispatch(None, &mut app)?;
     }
-
+    if app.closed_by_compositor {
+        return Err("the compositor closed the island surface".into());
+    }
     Ok(())
 }
 
@@ -533,10 +533,7 @@ impl IsleApp {
         if self.release_focus_pending {
             delay = delay.min(Duration::from_millis(50));
         }
-        for at in [self.collapse_check_at, self.stray_focus_check_at]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(at) = self.collapse_check_at {
             delay = delay.min(at.saturating_duration_since(now));
         }
         if let Some(reload_at) = self.pending_config_reload_at {
@@ -835,16 +832,6 @@ impl IsleApp {
             }
         }
 
-        if self.stray_focus_check_at.is_some_and(|at| now >= at) {
-            self.stray_focus_check_at = None;
-            if self.has_keyboard_focus && self.state.mode != IslandMode::Expanded {
-                debug!("returning stray keyboard focus");
-                self.set_kbd_interactivity(KeyboardInteractivity::None);
-                self.island.wl_surface().commit();
-                self.release_focus_pending = true;
-            }
-        }
-
         // After releasing keyboard focus on Esc/collapse, restore OnDemand so the next click grabs focus cleanly.
         if self.release_focus_pending && !self.has_keyboard_focus {
             self.release_focus_pending = false;
@@ -927,6 +914,12 @@ impl IsleApp {
 
             let is_expanded = self.state.mode == IslandMode::Expanded;
             if was_expanded && !is_expanded {
+                // Never keep the exclusive grab of an opening that never got focus: a
+                // collapsed island holding every key press would freeze the keyboard.
+                if self.island_grab_pending {
+                    self.island_grab_pending = false;
+                    self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
+                }
                 // Opened from the status pill: hand its keyboard focus back too.
                 self.collapse_check_at = None;
                 self.release_status_focus();
@@ -1029,6 +1022,11 @@ impl IsleApp {
         if !ws.configured {
             return;
         }
+        if ws.frame_pending {
+            ws.needs_redraw = true;
+            return;
+        }
+        ws.needs_redraw = false;
         let view = self.state.workspace_view();
         let scale = ws.scale();
         let (buf_w, buf_h) = ws.buffer_size();
@@ -1205,6 +1203,11 @@ impl IsleApp {
         if !status.configured {
             return;
         }
+        if status.frame_pending {
+            status.needs_redraw = true;
+            return;
+        }
+        status.needs_redraw = false;
         let view = self.state.status_view();
         // Tall canvas only while a tray menu is open; the next configure redraws.
         let height = if view.tray_menu.is_some() {
@@ -1412,6 +1415,11 @@ impl IsleApp {
         if !self.island.configured {
             return;
         }
+        if self.island.frame_pending {
+            // The frame callback draws it.
+            self.island.needs_redraw = true;
+            return;
+        }
         self.island.needs_redraw = false;
 
         let now = Instant::now();
@@ -1483,6 +1491,24 @@ impl CompositorHandler for IsleApp {
         surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        if let Some(status) = &mut self.status
+            && status.is(surface)
+        {
+            status.frame_pending = false;
+            if status.needs_redraw {
+                self.draw_status(qh);
+            }
+            return;
+        }
+        if let Some(ws) = &mut self.workspace
+            && ws.is(surface)
+        {
+            ws.frame_pending = false;
+            if ws.needs_redraw {
+                self.draw_workspace(qh);
+            }
+            return;
+        }
         if !self.island.is(surface) {
             return;
         }
@@ -1522,8 +1548,28 @@ impl OutputHandler for IsleApp {
 }
 
 impl LayerShellHandler for IsleApp {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
-        self.exit = true;
+    fn closed(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        // KWin closes layer surfaces when their output goes away (suspend, TTY switch,
+        // monitor changes). The pills are recreated on the next sync; losing the island
+        // means starting over, so exit with an error and let systemd restart isle.
+        if self.status.as_ref().is_some_and(|s| &s.layer == layer) {
+            warn!("status pill closed by the compositor; recreating it");
+            self.status = None;
+            self.status_drawn = None;
+            self.status_frame = StatusFrame::default();
+            self.status_has_focus = false;
+            self.status_release_pending = false;
+            self.state.tray_menu = None;
+            self.sync_status_surface(qh);
+        } else if self.workspace.as_ref().is_some_and(|w| &w.layer == layer) {
+            self.workspace = None;
+            self.workspace_drawn = None;
+            self.sync_workspace_surface(qh);
+        } else {
+            warn!("island closed by the compositor; exiting so systemd restarts isle");
+            self.closed_by_compositor = true;
+            self.exit = true;
+        }
     }
 
     fn configure(
@@ -1860,7 +1906,7 @@ impl KeyboardHandler for IsleApp {
     fn enter(
         &mut self,
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         surface: &wl_surface::WlSurface,
         _: u32,
@@ -1871,10 +1917,6 @@ impl KeyboardHandler for IsleApp {
             self.has_keyboard_focus = true;
             debug!("keyboard focus entered isle");
             self.collapse_check_at = None;
-            if self.state.mode != IslandMode::Expanded {
-                self.stray_focus_check_at = Some(Instant::now() + Duration::from_millis(120));
-                self.ensure_timer_within(Instant::now(), qh);
-            }
             if self.island_grab_pending {
                 // Focus taken: go back to OnDemand so a click elsewhere collapses it.
                 self.island_grab_pending = false;
