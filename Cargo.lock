@@ -602,6 +602,8 @@ dependencies = [
  "cosmic-text",
  "isle-core",
  "isle-integrations",
+ "serde",
+ "serde_json",
  "smithay-client-toolkit",
  "tiny-skia",
  "tracing",
