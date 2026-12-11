@@ -245,8 +245,8 @@ impl Renderer {
         let mut rows: Vec<f32> = Vec::new();
         let has_brightness = state.brightness_percent.is_some();
         let has_battery = state.battery.is_some();
-        let n = 1 + has_brightness as usize + has_battery as usize;
-        let row_h = 44.0;
+        let n = 1 + has_brightness as usize + has_battery as usize + state.phone.is_some() as usize;
+        let row_h = (h / n as f32).min(44.0);
         let top = y + (h - row_h * n as f32) * 0.5 + row_h * 0.5;
         for i in 0..n {
             rows.push(top + i as f32 * row_h);
@@ -390,6 +390,46 @@ impl Renderer {
                 pixmap,
                 label,
                 rx + 28.0 + 7.5 * format!("{}%", battery.percent).len() as f32 + 6.0,
+                cy - 6.6,
+                11.0,
+                false,
+                theme.text_secondary.with_alpha(0.85 * alpha),
+                scale,
+            );
+        }
+        if let Some(phone) = &state.phone
+            && let Some(cy) = row.next()
+        {
+            let low = phone.percent <= 20 && !phone.charging;
+            let color = if low {
+                theme.negative
+            } else {
+                theme.text_primary
+            };
+            icons::draw_battery(
+                pixmap,
+                (rx + 9.0) * scale,
+                cy * scale,
+                18.0 * scale,
+                phone.percent,
+                phone.charging,
+                color.with_alpha(alpha),
+            );
+            let pct = format!("{}%", phone.percent);
+            self.draw_text(
+                pixmap,
+                &pct,
+                rx + 28.0,
+                cy - 7.4,
+                12.4,
+                true,
+                color.with_alpha(alpha),
+                scale,
+            );
+            self.draw_text(
+                pixmap,
+                &truncate(&phone.name, 18),
+                rx + 28.0 + 7.5 * pct.len() as f32 + 6.0,
                 cy - 6.6,
                 11.0,
                 false,

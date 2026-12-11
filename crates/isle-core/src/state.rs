@@ -1,7 +1,7 @@
 use crate::config::{Config, IdleMode};
 use crate::control::{
-    AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PowerProfileStatus,
-    Slider, next_audio_output, slider_percent,
+    AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PhoneStatus,
+    PowerProfileStatus, Slider, UsbDrive, next_audio_output, slider_percent,
 };
 use crate::geometry::PillRect;
 use crate::motion::Spring1D;
@@ -117,6 +117,12 @@ pub struct StatusView {
     /// Tray icons to show (passive and hidden ones filtered out).
     pub tray: Vec<TrayItem>,
     pub tray_menu: Option<TrayMenu>,
+    /// Short name of the keyboard layout, only with more than one.
+    pub layout: Option<String>,
+    /// Some app has the camera open.
+    pub camera: bool,
+    /// Removable drives plugged in.
+    pub usb: usize,
     /// Pointer over the status surface, for hover feedback.
     pub pointer: Option<(f32, f32)>,
     pub network: Option<NetworkStatus>,
@@ -329,6 +335,7 @@ pub enum IslandCommand {
     UpdateAudioOutputs(Vec<AudioOutput>, String),
     UpdateNightLight(Option<NightLightStatus>),
     UpdatePowerProfile(Option<PowerProfileStatus>),
+    UpdatePhone(Option<PhoneStatus>),
     /// Left button released (ends a slider drag).
     LeftRelease,
     PomodoroToggle,
@@ -449,6 +456,12 @@ pub struct IslandState {
     pub tray_items: Vec<TrayItem>,
     /// Desktops and activities (the workspace pill reads them with `fullscreen_hidden`).
     pub workspaces: WorkspaceView,
+    /// Keyboard layouts (short names) and the current index.
+    pub keyboard_layouts: Vec<String>,
+    pub keyboard_layout: usize,
+    pub camera_in_use: bool,
+    pub phone: Option<PhoneStatus>,
+    pub usb_drives: Vec<UsbDrive>,
     pub tray_menu: Option<TrayMenu>,
     pub bluetooth: Option<BluetoothStatus>,
     pub audio_outputs: Vec<AudioOutput>,
@@ -535,6 +548,11 @@ impl IslandState {
             status_pointer: None,
             tray_items: Vec::new(),
             workspaces: WorkspaceView::default(),
+            keyboard_layouts: Vec::new(),
+            keyboard_layout: 0,
+            camera_in_use: false,
+            phone: None,
+            usb_drives: Vec::new(),
             tray_menu: None,
             bluetooth: None,
             audio_outputs: Vec::new(),
@@ -726,6 +744,11 @@ impl IslandState {
                 .cloned()
                 .collect(),
             tray_menu: self.tray_menu.clone(),
+            layout: (self.keyboard_layouts.len() > 1)
+                .then(|| self.keyboard_layouts.get(self.keyboard_layout).cloned())
+                .flatten(),
+            camera: self.camera_in_use,
+            usb: self.usb_drives.len(),
             pointer: self.status_pointer,
             network: self.network.clone(),
             volume: self.volume_percent.map(|p| (p, self.volume_muted)),
@@ -1117,6 +1140,11 @@ impl IslandState {
                 let changed = self.audio_outputs != outputs || self.audio_default != default;
                 self.audio_outputs = outputs;
                 self.audio_default = default;
+                changed && self.mode == IslandMode::Expanded
+            }
+            IslandCommand::UpdatePhone(status) => {
+                let changed = self.phone != status;
+                self.phone = status;
                 changed && self.mode == IslandMode::Expanded
             }
             IslandCommand::UpdateBluetooth(status) => {

@@ -663,6 +663,19 @@ pub fn draw_sliders(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgb
 }
 
 /// Wired network: one box on top linked to two boxes below.
+/// USB stick: body with a connector on top.
+pub fn draw_usb(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
+    let s = size / 16.0;
+    let x0 = cx - 8.0 * s;
+    let y0 = cy - 8.0 * s;
+    if let Some(path) = rounded_rect(x0 + 4.5 * s, y0 + 5.5 * s, 7.0 * s, 9.5 * s, 1.6 * s) {
+        fill(pixmap, &path, color);
+    }
+    if let Some(path) = rounded_rect(x0 + 5.75 * s, y0 + 1.0 * s, 4.5 * s, 4.0 * s, 0.6 * s) {
+        stroke_safe(pixmap, &path, color, 1.2 * s);
+    }
+}
+
 pub fn draw_ethernet(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
     let s = size / 16.0;
     let x0 = cx - 8.0 * s;

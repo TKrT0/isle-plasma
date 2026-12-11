@@ -114,7 +114,10 @@ Mosaicos (toggle + subtítulo) y deslizadores:
 - Actividad actual vía `org.kde.ActivityManager` (solo si hay más de una).
 - `[workspace_pill]` en `config.toml` (`enabled = "auto"`): se muestra solo con más de un escritorio o actividad.
 
-### 8.5 — Resto de funciones del panel
+### 8.5 — Resto de funciones del panel ✅
+
+> Hecho: **USB** (UDisks2, señales con nombre): aviso al conectar e icono en la píldora de estado mientras haya unidades; su menú tiene *Abrir* (monta si hace falta y abre el gestor de archivos) y *Expulsar* (desmonta y apaga la unidad). En vez de botones dentro del aviso, las acciones viven en ese menú de la píldora. **Teclado** (`org.kde.keyboard`): código de la distribución en la píldora solo con más de una; clic = siguiente. **KDE Connect**: batería del móvil alcanzable en Control. Solo se escuchan señales concretas, porque `mprisremote` emite cada ~2 s. **Cámara**: punto verde en la píldora mientras algún proceso tenga `/dev/video*` abierto; se detecta con inotify sobre el reactor de tokio y luego un escaneo de `/proc` solo cuando hay evento. Cámaras conectadas después se detectan tras reiniciar isle.
+
 
 - **Unidades USB** (UDisks2): alerta Peek al conectar con *Abrir* (`xdg-open` del punto de montaje, montando si hace falta) y *Expulsar*; lista en Control mientras haya alguna.
 - **Distribución de teclado** (`org.kde.keyboard`): indicador en la status pill solo con más de una distribución; clic para cambiar.

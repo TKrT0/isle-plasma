@@ -389,6 +389,9 @@ fn snapshot_status_pill() {
     let mut view = StatusView {
         tray: Vec::new(),
         tray_menu: None,
+        layout: None,
+        camera: false,
+        usb: 0,
         pointer: None,
         network: Some(NetworkStatus {
             kind: NetworkKind::Wifi,
@@ -483,6 +486,9 @@ fn snapshot_status_tray_menu() {
     let view = StatusView {
         tray: vec![item("a"), item("b")],
         tray_menu: Some(TrayMenu::new("a".into(), "Actualizaciones".into(), root)),
+        layout: None,
+        camera: false,
+        usb: 0,
         pointer: Some((300.0, 112.0)),
         network: Some(NetworkStatus {
             kind: NetworkKind::Wired,
@@ -542,4 +548,30 @@ fn snapshot_workspace_pill() {
     }
     let pixmap = Pixmap::from_vec(buf, IntSize::from_wh(bw, bh).unwrap()).unwrap();
     assert_snapshot("workspace@1.25", &pixmap);
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_status_devices() {
+    let (st, _) = frozen_state();
+    let view = StatusView {
+        tray: Vec::new(),
+        tray_menu: None,
+        layout: Some("ES".into()),
+        camera: true,
+        usb: 1,
+        pointer: None,
+        network: Some(NetworkStatus {
+            kind: NetworkKind::Wifi,
+            bars: 3,
+            name: "casa".into(),
+            wifi_enabled: true,
+        }),
+        volume: Some((40, false)),
+        battery: None,
+        dnd: false,
+        hovered: false,
+        hidden: false,
+    };
+    assert_snapshot("status-devices", &render_status(&view, &st.theme, 1.0));
 }

@@ -115,6 +115,23 @@ pub fn next_audio_output<'a>(outputs: &'a [AudioOutput], current: &str) -> Optio
     outputs.get(i % outputs.len())
 }
 
+/// Phone paired through KDE Connect (battery shown in Control).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneStatus {
+    pub name: String,
+    pub percent: u8,
+    pub charging: bool,
+}
+
+/// Removable drive (USB stick, SD card) from UDisks2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbDrive {
+    /// UDisks2 block device object path.
+    pub key: String,
+    pub label: String,
+    pub mount_point: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothStatus {
     pub powered: bool,
@@ -148,6 +165,11 @@ pub enum ControlAction {
     SetBrightness(u8),
     /// Switch to this KDE activity (by id).
     SetActivity(String),
+    SetKeyboardLayout(u32),
+    /// Mount if needed, then open in the file manager (UDisks2 block path).
+    OpenUsb(String),
+    /// Unmount and power off, so it can be pulled out.
+    EjectUsb(String),
     OpenSettings(&'static str),
 }
 

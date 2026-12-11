@@ -15,8 +15,8 @@ pub use config::{
     WorkspacePillConfig,
 };
 pub use control::{
-    AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PowerProfile,
-    PowerProfileStatus, Slider,
+    AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PhoneStatus,
+    PowerProfile, PowerProfileStatus, Slider, UsbDrive,
 };
 pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};
 pub use motion::{CubicBezier, Spring1D};

@@ -25,6 +25,8 @@ pub enum StatusHitKind {
     Pill,
     /// Tray icon by index in `StatusView::tray`.
     Tray(usize),
+    Layout,
+    Usb,
     MenuRow(i32),
     MenuBack,
     /// Menu background (swallows clicks between rows).
@@ -72,7 +74,10 @@ const GAP: f32 = 11.0;
 const PCT_FONT: f32 = 12.2;
 
 enum Item {
+    Camera,
     Tray(usize),
+    Usb,
+    Layout(String),
     Network,
     Volume,
     Battery(String),
@@ -80,7 +85,17 @@ enum Item {
 }
 
 fn items(view: &StatusView) -> Vec<Item> {
-    let mut out: Vec<Item> = (0..view.tray.len()).map(Item::Tray).collect();
+    let mut out = Vec::new();
+    if view.camera {
+        out.push(Item::Camera);
+    }
+    out.extend((0..view.tray.len()).map(Item::Tray));
+    if view.usb > 0 {
+        out.push(Item::Usb);
+    }
+    if let Some(layout) = &view.layout {
+        out.push(Item::Layout(layout.clone()));
+    }
     if view.network.is_some() {
         out.push(Item::Network);
     }
@@ -102,6 +117,8 @@ fn item_width(item: &Item) -> f32 {
         Item::Battery(text) => 17.0 + 4.0 + text.chars().count() as f32 * PCT_FONT * 0.6,
         Item::Dnd => 13.0,
         Item::Tray(_) => 16.0,
+        Item::Camera => 7.0,
+        Item::Layout(text) => text.chars().count() as f32 * PCT_FONT * 0.6,
         _ => ICON,
     }
 }
@@ -445,6 +462,42 @@ impl Renderer {
                         kind: StatusHitKind::Tray(*i),
                     });
                 }
+                Item::Camera => {
+                    // Privacy dot: some app has the camera open.
+                    draw_circle(
+                        pixmap,
+                        (x + 3.5) * scale,
+                        cy * scale,
+                        3.5 * scale,
+                        theme.signal_green,
+                    );
+                }
+                Item::Usb => {
+                    icons::draw_usb(
+                        pixmap,
+                        (x + ICON * 0.5) * scale,
+                        cy * scale,
+                        ICON * scale,
+                        fg,
+                    );
+                    frame.hits.push(StatusHit {
+                        x: x - 4.0,
+                        y: pill.y,
+                        w: ICON + 8.0,
+                        h: pill.height,
+                        kind: StatusHitKind::Usb,
+                    });
+                }
+                Item::Layout(text) => {
+                    self.draw_text(pixmap, text, x, cy - 7.6, PCT_FONT, true, fg, scale);
+                    frame.hits.push(StatusHit {
+                        x: x - 4.0,
+                        y: pill.y,
+                        w: w + 8.0,
+                        h: pill.height,
+                        kind: StatusHitKind::Layout,
+                    });
+                }
                 Item::Network => {
                     let net = view.network.as_ref().expect("network item implies status");
                     let icx = (x + ICON * 0.5) * scale;
@@ -542,6 +595,9 @@ mod tests {
         StatusView {
             tray: Vec::new(),
             tray_menu: None,
+            layout: None,
+            camera: false,
+            usb: 0,
             pointer: None,
             network: Some(NetworkStatus {
                 kind: NetworkKind::Wifi,
@@ -573,6 +629,9 @@ mod tests {
         let empty = StatusView {
             tray: Vec::new(),
             tray_menu: None,
+            layout: None,
+            camera: false,
+            usb: 0,
             pointer: None,
             network: None,
             volume: None,

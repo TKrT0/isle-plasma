@@ -124,6 +124,8 @@ pub struct IsleApp {
     /// The island asked for keyboard focus (Exclusive) after opening without a click.
     island_grab_pending: bool,
     tray: TrayController,
+    /// The first drive list arrived (later additions raise a notification).
+    usb_seen: bool,
     /// Workspace pill at the top-left corner, only while there is something to switch.
     workspace: Option<IslandSurface>,
     workspace_drawn: Option<WorkspaceView>,
@@ -338,6 +340,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         status_release_pending: false,
         island_grab_pending: false,
         tray,
+        usb_seen: false,
         workspace: None,
         workspace_drawn: None,
         workspace_frame: WorkspaceFrame::default(),
@@ -615,6 +618,48 @@ impl IsleApp {
                     .map(|(name, description)| isle_core::AudioOutput { name, description })
                     .collect();
                 self.apply_command(IslandCommand::UpdateAudioOutputs(outputs, default), qh);
+            }
+            SystemEvent::KeyboardLayouts { layouts, current } => {
+                self.state.keyboard_layouts = layouts;
+                self.state.keyboard_layout = current;
+                self.redraw_status_if_changed(qh);
+            }
+            SystemEvent::CameraInUse(in_use) => {
+                self.state.camera_in_use = in_use;
+                self.redraw_status_if_changed(qh);
+            }
+            SystemEvent::Phone(status) => {
+                self.apply_command(IslandCommand::UpdatePhone(status), qh);
+            }
+            SystemEvent::Usb(drives) => {
+                // A drive that was not there before: say so (not for the ones present at start).
+                if self.usb_seen {
+                    let new: Vec<String> = drives
+                        .iter()
+                        .filter(|d| !self.state.usb_drives.iter().any(|o| o.key == d.key))
+                        .map(|d| d.label.clone())
+                        .collect();
+                    for label in new {
+                        self.push_notification(
+                            "USB".to_string(),
+                            "Unidad conectada".to_string(),
+                            format!("{label} · ábrela desde la píldora de estado"),
+                            None,
+                            qh,
+                        );
+                    }
+                }
+                self.usb_seen = true;
+                self.state.usb_drives = drives;
+                if self
+                    .state
+                    .tray_menu
+                    .as_ref()
+                    .is_some_and(|m| m.key == USB_MENU_KEY)
+                {
+                    self.state.tray_menu = usb_menu(&self.state.usb_drives);
+                }
+                self.redraw_status_if_changed(qh);
             }
             SystemEvent::Activities { list, current } => {
                 self.state.workspaces.activities = list
@@ -1655,6 +1700,48 @@ impl IsleApp {
                         .send(TrayAction::SecondaryActivate { key, x: 0, y: 0 });
                 }
             }
+            Some(StatusHitKind::Layout) if button == BTN_LEFT => {
+                let n = self.state.keyboard_layouts.len();
+                if n > 1 {
+                    let next = (self.state.keyboard_layout + 1) % n;
+                    self.control
+                        .send(ControlAction::SetKeyboardLayout(next as u32));
+                }
+            }
+            Some(StatusHitKind::Usb) => {
+                if self
+                    .state
+                    .tray_menu
+                    .as_ref()
+                    .is_some_and(|m| m.key == USB_MENU_KEY)
+                {
+                    self.state.tray_menu = None;
+                } else {
+                    self.close_tray_menu();
+                    self.state.tray_menu = usb_menu(&self.state.usb_drives);
+                    return;
+                }
+            }
+            Some(StatusHitKind::MenuRow(id))
+                if button == BTN_LEFT
+                    && self
+                        .state
+                        .tray_menu
+                        .as_ref()
+                        .is_some_and(|m| m.key == USB_MENU_KEY) =>
+            {
+                // Odd ids open drive (id - 1) / 2, even ids eject it.
+                let index = ((id - 1) / 2) as usize;
+                if let Some(drive) = self.state.usb_drives.get(index) {
+                    let key = drive.key.clone();
+                    self.control.send(if id % 2 == 1 {
+                        ControlAction::OpenUsb(key)
+                    } else {
+                        ControlAction::EjectUsb(key)
+                    });
+                }
+                self.state.tray_menu = None;
+            }
             Some(StatusHitKind::MenuRow(id)) if button == BTN_LEFT => {
                 let Some(menu) = &mut self.state.tray_menu else {
                     return;
@@ -1686,7 +1773,9 @@ impl IsleApp {
     }
 
     fn close_tray_menu(&mut self) {
-        if self.state.tray_menu.take().is_some() {
+        if let Some(menu) = self.state.tray_menu.take()
+            && menu.key != USB_MENU_KEY
+        {
             self.tray.send(TrayAction::MenuClosed);
         }
     }
@@ -2198,3 +2287,39 @@ delegate_keyboard!(IsleApp);
 delegate_pointer!(IsleApp);
 delegate_layer!(IsleApp);
 delegate_registry!(IsleApp);
+
+/// Key of the drives menu, which isle handles itself instead of sending to an app.
+const USB_MENU_KEY: &str = "isle:usb";
+
+/// "Abrir/Expulsar" rows per drive (ids 2i+1 and 2i+2), or `None` with no drives.
+fn usb_menu(drives: &[isle_core::UsbDrive]) -> Option<TrayMenu> {
+    use isle_core::{MenuNode, MenuToggle};
+    if drives.is_empty() {
+        return None;
+    }
+    let row = |id: i32, label: String, separator: bool| MenuNode {
+        id,
+        label,
+        enabled: true,
+        visible: true,
+        separator,
+        toggle: MenuToggle::None,
+        children: Vec::new(),
+    };
+    let mut children = Vec::new();
+    for (i, drive) in drives.iter().enumerate() {
+        let i = i as i32;
+        if i > 0 {
+            children.push(row(1000 + i, String::new(), true));
+        }
+        children.push(row(2 * i + 1, format!("Abrir «{}»", drive.label), false));
+        children.push(row(2 * i + 2, format!("Expulsar «{}»", drive.label), false));
+    }
+    let mut root = row(0, String::new(), false);
+    root.children = children;
+    Some(TrayMenu::new(
+        USB_MENU_KEY.to_string(),
+        "Unidades USB".to_string(),
+        root,
+    ))
+}

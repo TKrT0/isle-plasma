@@ -1,6 +1,6 @@
 use isle_core::{
     AgyUsageState, BatteryStatus, BluetoothStatus, ClipboardEntry, MenuNode, NetworkStatus,
-    NightLightStatus, PowerProfileStatus, RecordingStatus, TrayItem,
+    NightLightStatus, PhoneStatus, PowerProfileStatus, RecordingStatus, TrayItem, UsbDrive,
 };
 use std::sync::Arc;
 
@@ -8,6 +8,14 @@ use std::sync::Arc;
 pub enum SystemEvent {
     ConfigOrThemeChanged,
     Network(NetworkStatus),
+    /// Keyboard layout short names and the current index.
+    KeyboardLayouts {
+        layouts: Vec<String>,
+        current: usize,
+    },
+    Phone(Option<PhoneStatus>),
+    Usb(Vec<UsbDrive>),
+    CameraInUse(bool),
     /// KDE activities as (id, name) and the current activity id.
     Activities {
         list: Vec<(String, String)>,

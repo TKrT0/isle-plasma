@@ -3,6 +3,7 @@ pub mod audio;
 pub mod clipboard;
 pub mod config_watch;
 pub mod control;
+pub mod devices;
 pub mod events;
 pub mod network;
 pub mod power;

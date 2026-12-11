@@ -423,6 +423,18 @@ pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>) {
                     .map(|_| ()),
                 None => Ok(()),
             },
+            ControlAction::SetKeyboardLayout(index) => match session_conn(&mut session).await {
+                Some(conn) => crate::devices::set_keyboard_layout(conn, index).await,
+                None => Ok(()),
+            },
+            ControlAction::OpenUsb(block) => match system_conn(&mut system).await {
+                Some(conn) => crate::devices::open_usb(conn, &block).await,
+                None => Ok(()),
+            },
+            ControlAction::EjectUsb(block) => match system_conn(&mut system).await {
+                Some(conn) => crate::devices::eject_usb(conn, &block).await,
+                None => Ok(()),
+            },
             ControlAction::SetBrightness(percent) => match session_conn(&mut session).await {
                 Some(conn) => set_brightness(conn, percent).await,
                 None => Ok(()),
@@ -516,7 +528,7 @@ fn signal_rule(
 }
 
 /// The service starting or stopping (e.g. bluetoothd restarted).
-fn owner_rule(name: &'static str) -> zbus::Result<MatchRule<'static>> {
+pub(crate) fn owner_rule(name: &'static str) -> zbus::Result<MatchRule<'static>> {
     Ok(MatchRule::builder()
         .msg_type(MessageType::Signal)
         .sender("org.freedesktop.DBus")?
@@ -526,7 +538,7 @@ fn owner_rule(name: &'static str) -> zbus::Result<MatchRule<'static>> {
         .build())
 }
 
-async fn subscribe(
+pub(crate) async fn subscribe(
     conn: &Connection,
     rule: zbus::Result<MatchRule<'static>>,
 ) -> Option<MessageStream> {
@@ -575,14 +587,17 @@ where
     }
 }
 
-fn prop<T: TryFrom<OwnedValue>>(props: &HashMap<String, OwnedValue>, name: &str) -> Option<T> {
+pub(crate) fn prop<T: TryFrom<OwnedValue>>(
+    props: &HashMap<String, OwnedValue>,
+    name: &str,
+) -> Option<T> {
     props
         .get(name)
         .and_then(|v| v.try_clone().ok())
         .and_then(|v| T::try_from(v).ok())
 }
 
-async fn get_prop<T: TryFrom<OwnedValue>>(
+pub(crate) async fn get_prop<T: TryFrom<OwnedValue>>(
     conn: &Connection,
     service: &str,
     path: &str,
