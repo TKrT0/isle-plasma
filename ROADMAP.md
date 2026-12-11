@@ -6,7 +6,8 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 
 ## Decisiones cerradas
 
-1. **Repositorio y binario:** Repo público **`TKrT0/isle-plasma`** (para evitar conflictos de nombre con [`zickrian/isle`](https://github.com/zickrian/isle)); binario local `~/.local/bin/isle` gestionado por `systemd --user` (`plasma-workspace.target`).
+0. **Principio rector absoluto — Optimización y rendimiento primero:** **La optimización y el rendimiento van siempre primero sobre todas las cosas.** Toda nueva característica debe cumplir 0 polling/wakeups en reposo, mínimo CPU/RAM, cachés antes que recomputación, carga condicional según `config.modules` y verificación de métricas reales en vivo tras compilar.
+1. **Repositorio y binario:** Repo público **`TKrT0/isle-plasma`** (para evitar conflictos de nombre con [`zickrian/isle`](https://github.com/zickrian/isle)); binario local `~/.local/bin/isle` (~7,6 MB, `lto = "thin"`, `strip`, `panic = "abort"`, `-C target-cpu=native`) gestionado por `systemd --user` (`plasma-workspace.target`, `Nice=5`, `RUST_LOG=warn`).
 2. **Stack UI (100% Rust puro):** `smithay-client-toolkit` (SCTK) + `tiny-skia` + `cosmic-text` (`wl_shm` + `wp_fractional_scale_v1` + `wp_viewport` + `ext_background_effect_manager_v1`).
 3. **Estética 1:1 `zickrian/isle` + `preset = "punchi"`:**
    - Isla expandida `600×216` (`r=32`), alertas *Peek* `50px` (`r=25`), resortes `155/18` y `155/25`, borde especular de cristal y botones *frosted* iluminados desde arriba.
@@ -29,6 +30,10 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 - **Fase 4 — Productividad y Refactor Visual 1:1 ✅:** Pomodoro con steppers `Work`/`Break`, Recordatorios SQLite inline, Calendario navegable + `.ics`, refactor visual 1:1 `zickrian/isle` y autoarranque `systemd --user`.
 - **Fase 5 — Micrófono Inteligente + Uso de Agy (`Usage`) + Animaciones Suaves ✅:** Detección real de mute de micro (`Facility::Source` + `osdService` + filtro `*.monitor`), pulsos de respiración suave (cargando / micro / grabación), *cross-fade*, copiado rápido de región activa, caché de wallpaper y pestaña **`Usage`** con `agy --print /usage`.
 - **Fase 6 — Grabación de Pantalla Unificada ✅:** Cliente nativo **OBS WebSocket v5** (grabación, pausa, streaming, Replay Buffer y mute interno de micro OBS) + lanzador **`gpu-screen-recorder`** / fallback **`spectacle`** + botón rápido en header y cápsula compacta *Recording* con Pausa/Stop de 1 clic.
+- **Fase 6.5 — Optimización Profunda de Rendimiento y Eficiencia ✅:**
+  - **Renderizador:** caché de cápsula base, caché de glifos rasterizados (256 entradas), caché de los 20 iconos vectoriales, `FontSystem` ligero vía `fc-match`, cero clonaciones de `theme`/listas por frame (`UiHits`) y limpieza/daño incremental por rectángulo sucio + slot SHM.
+  - **Bucle y KWin:** `event_loop.dispatch(None)`, temporizador adaptativo exacto (sin 1 Hz en `Expanded` ocioso), filtro de `PointerMove` solo al cambiar el objetivo hover, blur cuantizado a pasos de 4 px durante morphs y debounce *trailing-edge* de 300 ms con comparación `Config`/`ResolvedTheme`.
+  - **Integraciones y sistema:** `isle-audio` bloqueante (`0 wakeups/s`), runtime Tokio single-thread unificado (`isle-runtime`, 5 hilos totales), backoff exponencial OBS (`3s → 20s`), portapapeles con tope global `24 MiB` + pipes asíncronos con timeout de 2 s + Klipper `seed_only`, monitores condicionados a `config.modules`, SQLite en modo **WAL** + `prepare_cached`, `config.toml` en `0600` y perfil release optimizado (`RSS 30,2 → 18,9 MB`, `PSS 12,6 MB`, arranque `4,6 % → 0,7 % CPU`, interacción `27–32 % → ~0,3 % CPU`).
 
 ---
 

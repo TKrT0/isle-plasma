@@ -2,7 +2,9 @@
 
 Isla dinámica tipo *notch* / píldora flotante nativa para **KDE Plasma 6 (Wayland)** escrita en **Rust puro**, inspirada visualmente en [`zickrian/isle`](https://github.com/zickrian/isle) (proyecto original para GNOME / Windows) y armonizada con [**Punchi Dock**](https://github.com/TKrT0/punchi-dock-quickshell-custom).
 
-> **Estado:** Fases 0–6 implementadas y verificadas en KDE Plasma 6.8 (KWin Wayland). Autoarranque vía `systemd --user` y consumo en reposo ~14 MB PSS.
+> **Estado:** Fases 0–6 + Optimización integral de rendimiento completadas y verificadas en KDE Plasma 6.8 (KWin Wayland). Autoarranque vía `systemd --user` (`Nice=5`), **0 wakeups / 0 % CPU en reposo**, **~12,6 MB PSS** (~3,4 MB RAM privada) y binario de **~7,6 MB**.
+
+> **Principio rector:** **La optimización y el rendimiento van siempre primero sobre todas las cosas.** Cada nueva característica debe respetar 0 polling en reposo, mínimo uso de CPU/RAM/wakeups, cachés antes que recomputación y carga condicional bajo demanda.
 
 ---
 
@@ -14,26 +16,27 @@ El lenguaje visual (*frosted glass* con borde especular, dimensiones `600×216` 
 
 ## Características implementadas
 
-- **Nativo KWin Wayland (100% Rust puro):**
-  - `smithay-client-toolkit` (SCTK) + `tiny-skia` + `cosmic-text`.
-  - `zwlr_layer_shell_v1` con posicionamiento libre (`ignore_panels = true`, `offset_x`, `offset_y`), `wl_surface.set_input_region` dinámico por frame y auto-ocultado en pantalla completa (`org_kde_plasma_window_management`).
-  - Blur nativo de KWin 6.8 vía `ext_background_effect_manager_v1` + escala fraccional HiDPI (`wp_fractional_scale_v1` + `wp_viewport`).
-- **Estética universal sincronizada con Punchi Dock + hot-reload:**
+- **Nativo KWin Wayland (100% Rust puro, orientado a rendimiento):**
+  - `smithay-client-toolkit` (SCTK) + `tiny-skia` + `cosmic-text` con `FontSystem` ligero vía `fc-match`.
+  - Caché de cápsula base, caché de glifos rasterizados (256 entradas), caché de los 20 iconos vectoriales y limpieza/daño incremental por rectángulo sucio y slot SHM.
+  - `zwlr_layer_shell_v1` con posicionamiento libre (`ignore_panels = true`, `offset_x`, `offset_y`), `wl_surface.set_input_region` dinámico, auto-ocultado en pantalla completa (`org_kde_plasma_window_management`) y `event_loop.dispatch(None)` con temporizador exacto (0 wakeups en reposo).
+  - Blur nativo de KWin 6.8 vía `ext_background_effect_manager_v1` (cuantizado a pasos de 4 px durante morphs y exacto al asentarse) + escala fraccional HiDPI (`wp_fractional_scale_v1` + `wp_viewport`).
+- **Estética universal sincronizada con Punchi Dock + hot-reload sin ruido:**
   - Lee `~/.config/punchi-dock-quickshell.json`, extrae la paleta del wallpaper de Plasma (24 buckets HSL con caché por archivo/mtime) y respeta `~/.config/kdeglobals`.
-  - Presets `punchi`, `glass`, `obsidian` y `custom` editables en vivo en `~/.config/isle/config.toml`.
+  - Presets `punchi`, `glass`, `obsidian` y `custom` editables en vivo en `~/.config/isle/config.toml` (permisos `0600`), con debounce *trailing-edge* de 300 ms y salto de recarga cuando no hay delta efectivo.
 - **OSD del sistema y animaciones suaves:**
-  - Volumen, brillo (PowerDevil), batería/carga (UPower) y micrófono (PipeWire + filtro de `*.monitor`).
+  - Volumen, brillo (PowerDevil), batería/carga (UPower) y micrófono (PipeWire bloqueante con 0 wakeups/s en reposo + filtro de `*.monitor`).
   - Interceptación de `org.kde.osdService` mediante D-Bus `BecomeMonitor` para mostrar feedback incluso al **0 % y 100 %**.
-  - Orbes con animación de respiración suave (*breathing pulse*) para carga conectada, micrófono activo y grabación en curso.
+  - Orbes con animación de respiración suave (*breathing pulse* a ~20 Hz) para carga conectada, micrófono activo y grabación en curso.
 - **Grabación de pantalla unificada (OBS + `gpu-screen-recorder`):**
-  - Cliente nativo **OBS WebSocket v5** (sin dependencias externas, autenticación SHA-256): detecta grabación, pausa, transmisión, Replay Buffer y silencio de micrófono dentro de OBS.
+  - Cliente nativo **OBS WebSocket v5** (sin dependencias externas, autenticación SHA-256, backoff exponencial `3s → 20s` cuando OBS está cerrado): detecta grabación, pausa, transmisión, Replay Buffer y silencio de micrófono dentro de OBS.
   - Lanzador integrado para **`gpu-screen-recorder`** (y fallback `spectacle`) cuando OBS no está abierto.
   - Cápsula compacta *Recording* con pulso rojo, icono de micrófono (activo/silenciado), cronómetro `MM:SS` y botones directos de **Pausa** y **Stop**.
-- **Productividad e IA:**
+- **Productividad e IA (carga condicional según `[modules]`):**
   - **Usage (Antigravity / `agy`)**: consulta `agy --print /usage` bajo demanda (0 consumo de cuota, caché de 30 min) con barras de sesión 5h y semanal por pool (`Gemini`, `Claude & GPT`).
-  - **Shelf (Portapapeles)**: captura nativa Wayland (`ext-data-control-v1`) para imágenes PNG/JPEG/WEBP, archivos y texto, ignorando gestores de contraseñas + semilla inicial desde Klipper.
+  - **Shelf (Portapapeles)**: captura nativa Wayland (`ext-data-control-v1`) con tope global de `24 MiB` en RAM, I/O asíncrono con timeout de 2 s (cero hilos extra), filtro de gestores de contraseñas y Klipper en modo `seed_only` (una sola lectura inicial).
   - **Timer (Pomodoro)** con anillo circular y steppers `Work`/`Break`.
-  - **Reminders** con entrada inline y persistencia SQLite (`~/.local/share/isle/state.db`).
+  - **Reminders** con entrada inline y persistencia SQLite en modo **WAL** (`~/.local/share/isle/state.db`).
   - **Calendar** navegable con soporte opcional de archivos `.ics` locales (`~/.local/share/isle/*.ics`).
   - **Notifications** en Modo Monitor (`org.freedesktop.Notifications::Notify`).
 

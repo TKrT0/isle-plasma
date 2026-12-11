@@ -2,11 +2,14 @@
 
 Plan arquitectónico y por fases para llevar **`isle-plasma`** (`https://github.com/TKrT0/isle-plasma`) de Dynamic Island a un **ecosistema unificado de control, privacidad, grabación, monitoreo de Agy y gestión de espacios de trabajo** en KDE Plasma 6.8, manteniendo la estética 1:1 de `zickrian/isle` armonizada con **Punchi Dock** (`preset = "punchi"`).
 
+> **Principio rector innegociable:** **Siempre va primero la optimización y el rendimiento sobre todas las cosas.** Ninguna funcionalidad de las Fases 7–8 puede romper el presupuesto de **0 wakeups / 0 % CPU en reposo**, introducir polling continuo ni disparar el consumo de RAM/hilos; toda integración nueva se alojará en el runtime unificado `isle-runtime`, condicionada a `config.modules` y reutilizando las cachés del `Renderer`.
+
 > **Estado para retomar la próxima sesión:**
-> - **Completado y desplegado en `isle.service`:** Fases 0–6 ✅ (19/19 pruebas en verde, 0 warnings, publicado en `https://github.com/TKrT0/isle-plasma`).
+> - **Completado y desplegado en `isle.service`:** Fases 0–6 + **Fase 6.5 (Optimización profunda de rendimiento)** ✅ (19/19 pruebas en verde, 0 warnings, publicado en `https://github.com/TKrT0/isle-plasma`).
+> - **Métricas verificadas tras Fase 6.5:** **0 wakeups / 0 % CPU en reposo** (también en `Expanded` ocioso), **~0,3 % CPU** con interacción, arranque **6,5× más ligero** (`0,7 %` vs `4,6 %` en los primeros 18 s), **5 hilos**, **~12,6 MB PSS** (`~3,4 MB` RAM privada), binario **~7,6 MB** (`lto = "thin"`, `strip`, `panic = "abort"`, `-C target-cpu=native`), SQLite **WAL**, `Nice=5`, `RUST_LOG=warn` y `config.toml` en `0600`.
 > - **Ajustes del sistema aplicados:** OSD nativo de Plasma desactivado en `~/.config/plasmarc` (`[OSD] Enabled=false`), OBS WebSocket configurado y pill ajustada para mostrar OBS + micro + pulso rojo únicamente al grabar activamente.
 > - **Pendiente (siguiente sesión):**
->   1. **Fase 7** — Notificaciones v2 (SQLite, DND propio, *click-to-focus* y captura de apps silenciosas).
+>   1. **Fase 7** — Notificaciones v2 (SQLite WAL, DND propio, *click-to-focus* y captura de apps silenciosas).
 >   2. **Fase 8** — Pestaña `Control` + **Mini-Pill lateral** de Actividades y Escritorios KDE (al completarla se retirará el panel de barra de tareas de Plasma).
 >   3. **Ajustes finos de animación** (curvas/pulsos) una vez cerradas Fases 7–8.
 
@@ -15,7 +18,7 @@ Plan arquitectónico y por fases para llevar **`isle-plasma`** (`https://github.
 ## 1. Decisiones de Arquitectura Cerradas
 
 ### A. Un solo binario Rust con 2 superficies coordinadas (Opción A)
-En lugar de mezclar otro motor visual (Quickshell/Qt) con Rust, **`isle`** se mantiene como **un único binario y proceso** (`~/.local/bin/isle`, ~14–18 MB PSS) que gestiona dos superficies `zwlr_layer_shell_v1` compartiendo el mismo `Renderer`, `ResolvedTheme` (Punchi/Glass + borde especular), blur KWin (`ext_background_effect_manager_v1`) y `config.toml`:
+En lugar de mezclar otro motor visual (Quickshell/Qt) con Rust, **`isle`** se mantiene como **un único binario y proceso** (`~/.local/bin/isle`, ~12,6 MB PSS, 5 hilos) que gestiona dos superficies `zwlr_layer_shell_v1` compartiendo el mismo `Renderer` (con cachés de cápsula, glifos e iconos y `FontSystem` ligero), `ResolvedTheme` (Punchi/Glass + borde especular), blur KWin (`ext_background_effect_manager_v1`) y `config.toml`:
 
 1. **Pill Central (actual — `600×216`, `r=32`)**:
    - **Estado en vivo (cápsula compacta)**: reloj, indicador de micrófono activo/silenciado, indicador de grabación en curso (OBS o `gpu-screen-recorder`) con cronómetro y Stop rápido, Pomodoro activo y alertas *Peek* (volumen, brillo, batería/carga, mic mute/unmute, notificaciones y `DemandsAttention`).
@@ -78,6 +81,14 @@ En lugar de mezclar otro motor visual (Quickshell/Qt) con Rust, **`isle`** se ma
   - Estado compacto **`Recording`**: punto rojo pulsante + cronómetro en vivo (`MM:SS`) + botón Stop/Pause directo.
   - Controles rápidos de grabación (Iniciar pantalla / Replay / Conectar OBS) integrados y enlazados al futuro Panel de Control.
 
+### Fase 6.5 — Optimización Profunda de Rendimiento y Eficiencia ✅
+- **Renderizado y fuentes (`isle-app/src/renderer.rs`):**
+  - Caché de cápsula base (`CapsuleCache`), caché de glifos rasterizados (`text_cache`, 256 entradas), caché de los 20 iconos vectoriales (`icon_cache`), `FontSystem` ligero vía `fc-match`, eliminación de clones por frame (`UiHits`) y limpieza/blit/daño incremental por rectángulo sucio y slot SHM.
+- **Bucle Wayland y KWin (`wayland.rs`, `state.rs`):**
+  - `event_loop.dispatch(None)` + temporizador adaptativo exacto (sin 1 Hz en `Expanded` ocioso), filtro de `PointerMove` solo al cambiar el objetivo hover, cuantización a 4 px del `wl_region` de blur en morphs de resorte y debounce *trailing-edge* de 300 ms con comparación `Config`/`ResolvedTheme`.
+- **Integraciones y sistema (`isle-integrations`, `storage.rs`, `Cargo.toml`, `packaging/`):**
+  - `isle-audio` bloqueante (`mainloop.iterate(true)` + socket de wakeup, `0 wakeups/s`), D-Bus + grabadora unificados en un solo runtime Tokio single-thread (`isle-runtime`), backoff exponencial OBS (`3s → 20s`), portapapeles con tope global de `24 MiB` + pipes asíncronos con timeout de 2 s + Klipper `seed_only`, monitores condicionados a `config.modules`, SQLite WAL + `prepare_cached`, `config.toml` `0600`, `Nice=5`, `RUST_LOG=warn` y `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip`, `panic = "abort"`, `-C target-cpu=native`).
+
 ### Fase 7 — Notificaciones v2 y Captura de Apps Silenciosas
 - **Persistencia y DND**:
   - Tabla `notifications` en SQLite (`~/.local/share/isle/state.db`) con retención configurable (ej. últimas 50 o 24h), botón **No Molestar (DND)** en el header de `Notifications` y descarte individual por tarjeta.
@@ -103,7 +114,7 @@ En lugar de mezclar otro motor visual (Quickshell/Qt) con Rust, **`isle`** se ma
 ---
 
 ## 3. Verificación por Fase
-Cada fase se entrega con:
+Cada fase se entrega con (respetando siempre **rendimiento y optimización primero**):
 1. Pruebas unitarias y de renderizado con escala fraccional (`cargo test`).
 2. Compilación `--release` con 0 warnings.
-3. Prueba en vivo sobre KWin Wayland + actualización del binario instalado (`~/.local/bin/isle`) y reinicio limpio de `isle.service`.
+3. Prueba en vivo sobre KWin Wayland + medición de wakeups/CPU/RAM en reposo y actividad (`0 wakeups` en reposo sin regresión), actualización de `~/.local/bin/isle` y reinicio limpio de `isle.service`.
