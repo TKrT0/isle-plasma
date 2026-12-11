@@ -65,7 +65,7 @@ impl StatusFrame {
     }
 }
 
-const PILL_HEIGHT: f32 = 32.0;
+const PILL_HEIGHT: f32 = 28.0;
 /// Room for the drop shadow to the right of the pill.
 const RIGHT_PAD: f32 = 10.0;
 const SIDE: f32 = 13.0;
@@ -447,7 +447,7 @@ impl Renderer {
             &mut self.status_capsule,
             theme,
             pill,
-            1.0,
+            1.0 - (view.merge as f32 / 1000.0).clamp(0.0, 1.0),
             view.hovered,
             scale,
         );
@@ -657,6 +657,8 @@ mod tests {
             hidden: false,
             tuck: 0,
             lift: 0,
+            flush: false,
+            merge: 0,
             menu_in: 1000,
         }
     }
@@ -686,6 +688,8 @@ mod tests {
             hidden: false,
             tuck: 0,
             lift: 0,
+            flush: false,
+            merge: 0,
             menu_in: 1000,
         };
         assert!(status_pill_rect(&empty).is_none());

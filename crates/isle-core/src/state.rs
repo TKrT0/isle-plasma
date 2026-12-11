@@ -1,4 +1,4 @@
-use crate::config::{Config, IdleMode};
+use crate::config::{Config, IdleMode, WindowMode};
 use crate::control::{
     AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PhoneStatus,
     PowerProfileStatus, Slider, UsbDrive, next_audio_output, slider_percent,
@@ -140,6 +140,10 @@ pub struct StatusView {
     pub lift: i32,
     /// Tray menu entrance progress in ‰.
     pub menu_in: i32,
+    /// Surface flush with the screen edge (window dodging or panel mode).
+    pub flush: bool,
+    /// Panel mode: melted into the panel, in ‰ (the capsule fades as it rises).
+    pub merge: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,6 +480,10 @@ pub struct IslandState {
     pub island_dodge: Dodge,
     pub status_dodge: Dodge,
     pub workspace_dodge: Dodge,
+    /// Panel mode: a window reaches the reserved strip (set by the app).
+    pub panel_touch: bool,
+    /// Panel mode: the pills melting into the panel, 0 (pills) → 100 (panel).
+    pub panel_merge: Spring1D,
     /// Tray menu entrance, 0 → 100 (fade and a short drop).
     pub menu_anim: Spring1D,
     /// `island_tucked()` as of the last target sync, to notice when it flips.
@@ -586,6 +594,9 @@ impl IslandState {
             status_dodge: Dodge::default(),
             workspace_dodge: Dodge::default(),
             menu_anim: Spring1D::new(100.0, 500.0, 44.7),
+            panel_touch: false,
+            // Critically damped, ~0.3 s.
+            panel_merge: Spring1D::new(0.0, 180.0, 26.8),
             island_tucked_applied: false,
             status_pointer: None,
             tray_items: Vec::new(),
@@ -631,8 +642,8 @@ impl IslandState {
             pending_agy_refresh: None,
             transient: None,
             width_spring: Spring1D::island(148.0),
-            height_spring: Spring1D::island(32.0),
-            radius_spring: Spring1D::gentle(16.0),
+            height_spring: Spring1D::island(28.0),
+            radius_spring: Spring1D::gentle(14.0),
             opacity_spring: Spring1D::new(1.0, 260.0, 28.0),
             hit_targets: Vec::new(),
             hover_cards: Vec::new(),
@@ -801,6 +812,9 @@ impl IslandState {
             hidden: self.fullscreen_hidden,
             tuck: (self.status_dodge.amount() * 1000.0).round() as i32,
             lift: self.side_lift(self.status_dodge.covered && self.tray_menu.is_none()),
+            flush: self.panel_mode()
+                || self.side_lift(self.status_dodge.covered && self.tray_menu.is_none()) > 0,
+            merge: (self.panel_amount() * 1000.0).round() as i32,
             menu_in: (self.menu_anim.value * 10.0).round() as i32,
         }
     }
@@ -810,6 +824,8 @@ impl IslandState {
             hidden: self.fullscreen_hidden,
             tuck: (self.workspace_dodge.amount() * 1000.0).round() as i32,
             lift: self.side_lift(self.workspace_dodge.covered),
+            flush: self.panel_mode() || self.side_lift(self.workspace_dodge.covered) > 0,
+            merge: (self.panel_amount() * 1000.0).round() as i32,
             ..self.workspaces.clone()
         }
     }
@@ -835,7 +851,24 @@ impl IslandState {
     }
 
     fn dodge_enabled(&self) -> bool {
-        self.config.general.dodge_windows && !self.fullscreen_hidden
+        self.config.general.window_mode == WindowMode::Dodge && !self.fullscreen_hidden
+    }
+
+    pub fn panel_mode(&self) -> bool {
+        self.config.general.window_mode == WindowMode::Panel
+    }
+
+    /// How far the pills have melted into the panel, 0.0 … 1.0.
+    pub fn panel_amount(&self) -> f32 {
+        (self.panel_merge.value / 100.0).clamp(0.0, 1.0)
+    }
+
+    /// Where a pill (28 px) sits inside its flush surface: at its usual distance from the
+    /// edge, moving to the middle of the strip as it melts into the panel.
+    fn panel_pill_y(&self) -> f32 {
+        let rest = self.config.position.offset_y.max(0) as f32;
+        let centred = ((self.config.general.panel_height as f32 - 28.0) * 0.5).max(0.0);
+        rest + (centred - rest) * self.panel_amount()
     }
 
     /// The island is (becoming) a line: only when idle or showing a live activity, never over
@@ -857,8 +890,15 @@ impl IslandState {
     /// While a window covers a pill (tucked or peeking), its surface sits flush with the
     /// screen edge, so the pointer reaches it by hitting the edge and stays on it while it
     /// peeks, and draws everything this far down instead.
+    pub fn island_flush(&self) -> bool {
+        (self.panel_mode() && !self.config.position.anchor.is_bottom())
+            || (self.island_dodge_enabled() && self.island_dodge.covered && !self.island_held())
+    }
+
     pub fn island_lift(&self) -> f32 {
-        if self.island_dodge_enabled() && self.island_dodge.covered && !self.island_held() {
+        if self.panel_mode() && !self.config.position.anchor.is_bottom() {
+            self.panel_pill_y()
+        } else if self.island_dodge_enabled() && self.island_dodge.covered && !self.island_held() {
             self.config.position.offset_y.max(0) as f32
         } else {
             0.0
@@ -866,7 +906,9 @@ impl IslandState {
     }
 
     fn side_lift(&self, covered: bool) -> i32 {
-        if covered && self.dodge_enabled() {
+        if self.panel_mode() {
+            self.panel_pill_y().round() as i32
+        } else if covered && self.dodge_enabled() {
             self.config.position.offset_y.max(0)
         } else {
             0
@@ -878,6 +920,7 @@ impl IslandState {
         self.status_dodge.is_animating()
             || self.workspace_dodge.is_animating()
             || !self.menu_anim.is_settled()
+            || !self.panel_merge.is_settled()
     }
 
     /// Starts the tray menu's entrance animation.
@@ -899,6 +942,7 @@ impl IslandState {
             || !self.opacity_spring.is_settled()
             || !self.tab_anim.is_settled()
             || self.close_fade_since.is_some()
+            || !self.panel_merge.is_settled()
     }
 
     /// Progress of the last tab switch, 0.0 → 1.0.
@@ -1034,8 +1078,8 @@ impl IslandState {
                 };
                 (
                     204.0 + hover_bump + charging_bump + rec_bump + mic_mute_bump,
-                    32.0,
-                    16.0,
+                    28.0,
+                    14.0,
                     1.0,
                 )
             }
@@ -1045,7 +1089,7 @@ impl IslandState {
                 } else {
                     let hover_bump = if self.hovered { 6.0 } else { 0.0 };
                     let charging_bump = if self.is_charging() { 14.0 } else { 0.0 };
-                    (148.0 + hover_bump + charging_bump, 32.0, 16.0, 1.0)
+                    (148.0 + hover_bump + charging_bump, 28.0, 14.0, 1.0)
                 }
             }
         }
@@ -1922,6 +1966,17 @@ impl IslandState {
         self.workspace_dodge
             .tick(now, dt_secs, enabled, false, reduced);
         self.menu_anim.step(dt_secs, reduced);
+        let merge_target = if self.panel_mode() && self.panel_touch && !self.fullscreen_hidden {
+            100.0
+        } else {
+            0.0
+        };
+        if self.panel_merge.target != merge_target {
+            self.panel_merge.set_target(merge_target, reduced);
+        }
+        if self.panel_merge.step(dt_secs, reduced) {
+            dirty = true;
+        }
         if self.island_tucked() != self.island_tucked_applied {
             self.sync_mode_and_targets();
             dirty = true;

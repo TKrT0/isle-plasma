@@ -409,6 +409,8 @@ fn snapshot_status_pill() {
         hidden: false,
         tuck: 0,
         lift: 0,
+        flush: false,
+        merge: 0,
         menu_in: 1000,
     };
     assert_snapshot("status-wifi", &render_status(&view, &st.theme, 1.0));
@@ -506,6 +508,8 @@ fn snapshot_status_tray_menu() {
         hidden: false,
         tuck: 0,
         lift: 0,
+        flush: false,
+        merge: 0,
         menu_in: 1000,
     };
     assert_snapshot("status-tray-menu", &render_status(&view, &st.theme, 1.0));
@@ -543,6 +547,8 @@ fn snapshot_workspace_pill() {
         hidden: false,
         tuck: 0,
         lift: 0,
+        flush: false,
+        merge: 0,
         pointer: Some((60, 16)),
     };
     let scale = 1.25;
@@ -582,6 +588,8 @@ fn snapshot_status_devices() {
         hidden: false,
         tuck: 0,
         lift: 0,
+        flush: false,
+        merge: 0,
         menu_in: 1000,
     };
     assert_snapshot("status-devices", &render_status(&view, &st.theme, 1.0));

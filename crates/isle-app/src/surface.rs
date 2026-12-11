@@ -42,6 +42,7 @@ pub(crate) enum SurfaceKind {
     Island,
     Status,
     Workspace,
+    Panel,
 }
 
 /// Blur geometry last sent to KWin, to skip identical region updates.
@@ -126,6 +127,10 @@ impl IslandSurface {
     }
 
     /// Logical height of the surface.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
     pub fn height(&self) -> u32 {
         self.height
     }

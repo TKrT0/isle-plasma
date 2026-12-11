@@ -25,6 +25,8 @@ pub struct WorkspaceView {
     /// Window dodging, as in `StatusView`.
     pub tuck: i32,
     pub lift: i32,
+    pub flush: bool,
+    pub merge: i32,
     /// Pointer over the surface, for hover feedback.
     pub pointer: Option<(i32, i32)>,
 }

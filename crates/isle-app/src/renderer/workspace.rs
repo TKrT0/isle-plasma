@@ -7,7 +7,7 @@ use isle_core::WorkspaceView;
 pub const WORKSPACE_CANVAS_WIDTH: u32 = 360;
 pub const WORKSPACE_CANVAS_HEIGHT: u32 = 48;
 
-const PILL_H: f32 = 32.0;
+const PILL_H: f32 = 28.0;
 const LEFT_PAD: f32 = 10.0;
 const SIDE: f32 = 6.0;
 const CHIP_H: f32 = 22.0;
@@ -152,7 +152,7 @@ impl Renderer {
             &mut self.workspace_capsule,
             theme,
             pill,
-            1.0,
+            1.0 - (view.merge as f32 / 1000.0).clamp(0.0, 1.0),
             hovered_rim,
             scale,
         );

@@ -13,7 +13,7 @@ pub mod workspace;
 pub use config::{
     Config, IdleMode, LayerKind, ModulesConfig, NotificationsConfig, PositionAnchor,
     PositionConfig, RecorderBackend, RecorderConfig, StatusPillConfig, ThemeConfig, ThemePreset,
-    WorkspacePillConfig,
+    WindowMode, WorkspacePillConfig,
 };
 pub use control::{
     AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PhoneStatus,

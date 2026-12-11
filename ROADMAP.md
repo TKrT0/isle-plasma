@@ -57,5 +57,6 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 
 - **Pulido de animaciones ✅:** cambio de pestaña con resaltado que se desliza y página que entra con fundido; el contenido espera a que la isla alcance su ancho; al cerrar, el contenido se desvanece antes de encoger; el menú de la bandeja entra con fundido; `filmstrip` (test ignorado) vuelca fotogramas de las transiciones.
 - **Esquivar ventanas ✅** (`general.dodge_windows`): una píldora tapada por una ventana del escritorio y actividad actuales se reduce a una línea pegada al borde; con el cursor encima 150 ms asoma, y vuelve a reducirse 400 ms después de salir. Avisos, isla abierta, grabación y menús la mantienen fuera.
+- **Modo panel ✅** (`general.window_mode = "panel"`, `panel_height`): franja reservada arriba (las ventanas maximizadas empiezan debajo); cuando una ventana la alcanza, el cristal de las píldoras se estira hasta fundirse en un panel difuminado de lado a lado y sus fondos se desvanecen; sin ventana vuelven las píldoras. Píldoras a 28 px en todos los modos.
 - **`StatusNotifierWatcher` propio ✅:** si `kded6` no lo ofrece, isle lo sirve para que las apps puedan registrar iconos de bandeja.
 - **Fase 9 — Función de `zickrian/isle` (por definir con el usuario).**

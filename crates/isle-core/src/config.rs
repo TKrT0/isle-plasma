@@ -27,6 +27,18 @@ pub enum IdleMode {
     Autohide,
 }
 
+/// How the pills live with windows at the top of the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowMode {
+    /// A pill a window covers tucks into a line; resting the pointer on it brings it back.
+    #[default]
+    Dodge,
+    /// A strip is reserved at the top; when a window reaches it the pills melt into a
+    /// blurred full-width panel.
+    Panel,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum LayerKind {
@@ -103,9 +115,9 @@ pub struct GeneralConfig {
     pub expand_on_hover: bool,
     pub hover_expand_ms: u64,
     pub hide_on_fullscreen: bool,
-    /// Pills that a window covers tuck into a line at the top edge; resting the pointer on
-    /// the line brings them back.
-    pub dodge_windows: bool,
+    pub window_mode: WindowMode,
+    /// Height of the reserved strip in panel mode (logical px).
+    pub panel_height: i32,
     /// None inherits Punchi's reducedMotion setting.
     pub reduced_motion: Option<bool>,
 }
@@ -121,7 +133,8 @@ impl Default for GeneralConfig {
             expand_on_hover: false,
             hover_expand_ms: 420,
             hide_on_fullscreen: true,
-            dodge_windows: true,
+            window_mode: WindowMode::Dodge,
+            panel_height: 34,
             reduced_motion: None,
         }
     }
@@ -323,7 +336,8 @@ idle_mode = "pill"         # "pill" | "autohide"
 expand_on_hover = false
 hover_expand_ms = 420
 hide_on_fullscreen = true
-dodge_windows = true           # Las píldoras tapadas por una ventana se reducen a una línea; el cursor encima las trae de vuelta
+window_mode = "dodge"          # "dodge": la píldora tapada por una ventana se reduce a una línea (el cursor encima la trae) · "panel": franja reservada arriba; con una ventana pegada, las píldoras se funden en un panel
+panel_height = 34              # Alto de la franja en modo "panel" (34 = píldora de 28 + 3 arriba y abajo)
 # reduced_motion = false   # Comentado: hereda de Punchi Dock
 
 [position]

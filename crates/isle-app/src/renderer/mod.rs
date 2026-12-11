@@ -23,10 +23,12 @@ mod expanded;
 mod format;
 mod pages;
 mod paint;
+mod panel;
 mod status;
 mod text;
 mod workspace;
 
+pub use panel::panel_shapes;
 pub use status::{
     STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame,
     StatusHitKind, status_pill_rect,
@@ -155,6 +157,7 @@ pub struct Renderer {
     status_menu_capsule: Option<CapsuleCache>,
     workspace_capsule: Option<CapsuleCache>,
     workspace_frame: FrameBuffers,
+    panel_frame: FrameBuffers,
     tray_icons: crate::tray_icons::IconLoader,
     island_frame: FrameBuffers,
     status_frame: FrameBuffers,
@@ -175,6 +178,7 @@ impl Renderer {
             status_menu_capsule: None,
             workspace_capsule: None,
             workspace_frame: FrameBuffers::default(),
+            panel_frame: FrameBuffers::default(),
             tray_icons: Default::default(),
             island_frame: FrameBuffers::default(),
             status_frame: FrameBuffers::default(),
@@ -254,11 +258,14 @@ impl Renderer {
     ) {
         let theme = &state.theme;
         let hovered_rim = state.hovered && state.mode != IslandMode::Expanded;
+        // Panel mode: at rest the island's glass is the panel's; it comes back as the pill
+        // grows out of the strip (opening, alerts).
+        let melted = state.panel_amount() * smoothstep((48.0 - pill.height) / 20.0);
         ensure_capsule(
             &mut self.capsule_cache,
             theme,
             pill,
-            vis,
+            vis * (1.0 - melted),
             hovered_rim,
             scale,
         );

@@ -1,6 +1,6 @@
 use crate::clipboard_wl::{CapturedClip, WaylandClipboardStore};
 use crate::renderer::{
-    Renderer, WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH, WorkspaceFrame, WorkspaceHitKind, status_pill_rect, workspace_pill_rect, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
+    Renderer, WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH, WorkspaceFrame, WorkspaceHitKind, panel_shapes, status_pill_rect, workspace_pill_rect, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
 use crate::surface::{IslandSurface, SurfaceGlobals, SurfaceKind};
 use chrono::Timelike;
 use isle_core::{
@@ -155,6 +155,9 @@ pub struct IsleApp {
     tracked_windows: HashMap<u32, (OrgKdePlasmaWindow, TrackedWindow)>,
     /// Output the island is on (window dodging compares window geometry against it).
     island_output: Option<wl_output::WlOutput>,
+    /// Panel mode: the strip the pills melt into (reserves its height at the top).
+    panel: Option<IslandSurface>,
+    panel_drawn: Option<Vec<PillRect>>,
     /// Surfaces currently flush with the screen edge because their pill is tucked.
     island_flush: bool,
     status_flush: bool,
@@ -284,7 +287,11 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     apply_layer_position(
         &island.layer,
         &config.position,
-        config.general.exclusive_zone,
+        if config.general.window_mode == isle_core::WindowMode::Panel {
+            -1
+        } else {
+            config.general.exclusive_zone
+        },
         false,
     );
     island.layer.commit();
@@ -374,6 +381,8 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         _window_mgmt: window_mgmt,
         tracked_windows: HashMap::new(),
         island_output: None,
+        panel: None,
+        panel_drawn: None,
         island_flush: false,
         status_flush: false,
         workspace_flush: false,
@@ -603,7 +612,11 @@ impl IsleApp {
         apply_layer_position(
             &self.island.layer,
             &new_cfg.position,
-            new_cfg.general.exclusive_zone,
+            if new_cfg.general.window_mode == isle_core::WindowMode::Panel {
+                -1
+            } else {
+                new_cfg.general.exclusive_zone
+            },
             self.island_flush,
         );
         if new_cfg.recorder != self.state.config.recorder {
@@ -633,6 +646,8 @@ impl IsleApp {
         self.sync_status_surface(qh);
         self.workspace_drawn = None;
         self.sync_workspace_surface(qh);
+        self.sync_panel_surface(qh);
+        self.recompute_coverage(qh);
         self.ensure_timer_within(now, qh);
     }
 
@@ -869,11 +884,7 @@ impl IsleApp {
             self.last_clock_key = clock_key;
         }
 
-        if dirty
-            || clock_changed
-            || pulsing
-            || (self.state.island_lift() > 0.0) != self.island_flush
-        {
+        if dirty || clock_changed || pulsing || self.state.island_flush() != self.island_flush {
             self.schedule_draw(qh);
         }
         self.redraw_status_if_changed(qh);
@@ -1023,7 +1034,11 @@ impl IsleApp {
         };
         ws.layer.set_anchor(Anchor::TOP | Anchor::LEFT);
         ws.layer
-            .set_exclusive_zone(if cfg.position.ignore_panels { -1 } else { 0 });
+            .set_exclusive_zone(if cfg.position.ignore_panels || self.state.panel_mode() {
+                -1
+            } else {
+                0
+            });
         let top = if self.workspace_flush {
             0
         } else {
@@ -1067,17 +1082,17 @@ impl IsleApp {
         let shapes: Vec<PillRect> = frame.pill.into_iter().collect();
         let input: Vec<RectI32> = shapes
             .iter()
-            .map(|p| dodge_input_rect(p, view.lift))
+            .map(|p| dodge_input_rect(p, view.flush))
             .collect();
         ws.sync_input_region(&self.compositor_state, &input);
-        let flush = view.lift > 0;
+        let flush = view.flush;
         if flush != self.workspace_flush {
             self.workspace_flush = flush;
             let cfg = &self.state.config;
             let top = if flush { 0 } else { cfg.position.offset_y };
             ws.layer.set_margin(top, 0, 0, cfg.workspace_pill.offset_x);
         }
-        let want_blur = self.blur_capable && self.state.theme.blur_enabled;
+        let want_blur = self.blur_capable && self.state.theme.blur_enabled && view.merge < 500;
         ws.sync_blur_region(&self.compositor_state, &shapes, want_blur, false);
         ws.present(qh, buffer, damage, false);
         self.workspace_frame = frame;
@@ -1218,7 +1233,11 @@ impl IsleApp {
         status.layer.set_anchor(Anchor::TOP | Anchor::RIGHT);
         status
             .layer
-            .set_exclusive_zone(if cfg.position.ignore_panels { -1 } else { 0 });
+            .set_exclusive_zone(if cfg.position.ignore_panels || self.state.panel_mode() {
+                -1
+            } else {
+                0
+            });
         let top = if self.status_flush {
             0
         } else {
@@ -1270,17 +1289,17 @@ impl IsleApp {
         let shapes: Vec<PillRect> = frame.pill.into_iter().chain(frame.menu).collect();
         let input: Vec<RectI32> = shapes
             .iter()
-            .map(|p| dodge_input_rect(p, view.lift))
+            .map(|p| dodge_input_rect(p, view.flush))
             .collect();
         status.sync_input_region(&self.compositor_state, &input);
-        let flush = view.lift > 0;
+        let flush = view.flush;
         if flush != self.status_flush {
             self.status_flush = flush;
             let cfg = &self.state.config;
             let top = if flush { 0 } else { cfg.position.offset_y };
             status.layer.set_margin(top, cfg.status_pill.offset_x, 0, 0);
         }
-        let want_blur = self.blur_capable && self.state.theme.blur_enabled;
+        let want_blur = self.blur_capable && self.state.theme.blur_enabled && view.merge < 500;
         status.sync_blur_region(&self.compositor_state, &shapes, want_blur, false);
         status.present(qh, buffer, damage, false);
         self.status_frame = frame;
@@ -1432,7 +1451,7 @@ impl IsleApp {
         // Clicks outside the pill pass through to KWin windows below.
         let autohide_strip = self.state.config.general.idle_mode == IdleMode::Autohide
             && !self.state.fullscreen_hidden;
-        let input_rect = if self.state.island_lift() > 0.0 {
+        let input_rect = if self.state.island_flush() {
             // The line plus the strip above it, so hitting the screen edge reaches it.
             RectI32 {
                 x: (pill.x - 12.0).floor() as i32,
@@ -1449,7 +1468,9 @@ impl IsleApp {
         self.island
             .sync_input_region(&self.compositor_state, &[input_rect]);
 
-        let want_blur = self.blur_capable && self.state.theme.blur_enabled && !pill.is_empty();
+        let want_blur = self.blur_capable && self.state.theme.blur_enabled && !pill.is_empty()
+            // Melted into the panel: its blur is the panel's (twice would over-saturate).
+            && !(self.state.panel_amount() > 0.5 && pill.height < 48.0);
         let animating = self.state.is_animating();
         self.island
             .sync_blur_region(&self.compositor_state, &[pill], want_blur, animating);
@@ -1512,18 +1533,18 @@ impl IsleApp {
                 })
             })
         };
+        // Panel mode: a window reaching the strip (maximized ones start right below it).
+        let strip = self.state.config.general.panel_height + 2;
+        let touch = windows
+            .iter()
+            .any(|w| w.y <= strip && w.y + w.height > 0 && w.x < ow && w.x + w.width > 0);
+
         let cfg = &self.state.config;
         let top = cfg.position.offset_y.max(0);
         // The island at rest: its idle size, plus a little room.
         let island = {
             let pill = PillRect::positioned(220.0, 40.0, 20.0, &cfg.position);
-            let canvas_x = match cfg.position.anchor {
-                PositionAnchor::TopLeft | PositionAnchor::BottomLeft => cfg.position.offset_x,
-                PositionAnchor::TopRight | PositionAnchor::BottomRight => {
-                    ow - CANVAS_WIDTH as i32 + cfg.position.offset_x
-                }
-                _ => (ow - CANVAS_WIDTH as i32) / 2,
-            };
+            let canvas_x = island_canvas_x(&cfg.position, ow);
             RectI32 {
                 x: canvas_x + pill.x as i32,
                 y: top,
@@ -1556,12 +1577,162 @@ impl IsleApp {
             self.state.status_dodge.covered,
             self.state.workspace_dodge.covered,
         );
-        if covered != before {
+        if covered != before || touch != self.state.panel_touch {
             self.state.island_dodge.covered = covered.0;
             self.state.status_dodge.covered = covered.1;
             self.state.workspace_dodge.covered = covered.2;
+            self.state.panel_touch = touch;
             self.advance(qh);
         }
+    }
+
+    /// Exclusive zone for the pills: none of their own, and ignoring the panel's.
+    fn island_zone(&self) -> i32 {
+        if self.state.panel_mode() {
+            -1
+        } else {
+            self.state.config.general.exclusive_zone
+        }
+    }
+
+    fn output_width(&self) -> Option<i32> {
+        self.island_output
+            .as_ref()
+            .and_then(|o| self.output_state.info(o))
+            .and_then(|i| i.logical_size)
+            .map(|(w, _)| w)
+    }
+
+    /// Creates, resizes or drops the panel strip to match the config and the output.
+    fn sync_panel_surface(&mut self, qh: &QueueHandle<Self>) {
+        let width = self.output_width();
+        if !self.state.panel_mode() || width.is_none() {
+            if self.panel.take().is_some() {
+                info!("panel strip removed");
+            }
+            self.panel_drawn = None;
+            return;
+        }
+        let width = width.unwrap_or(0).max(1) as u32;
+        let height = self.state.config.general.panel_height.clamp(20, 64) as u32;
+        if self.panel.is_none() {
+            let globals = SurfaceGlobals {
+                compositor: &self.compositor_state,
+                layer_shell: &self.layer_shell,
+                shm: &self.shm,
+                viewporter: self.viewporter.as_ref(),
+                fractional: self.fractional_mgr.as_ref(),
+                bg_effect: self.bg_effect_manager.as_ref(),
+                qh,
+            };
+            // Below the pills (Overlay), so the strip never covers them.
+            match IslandSurface::create(
+                &globals,
+                SurfaceKind::Panel,
+                Layer::Top,
+                "isle-panel",
+                width,
+                height,
+            ) {
+                Ok(surface) => self.panel = Some(surface),
+                Err(err) => {
+                    warn!("panel strip unavailable: {err}");
+                    return;
+                }
+            }
+        }
+        let Some(panel) = &mut self.panel else {
+            return;
+        };
+        panel.resize(&self.shm, width, height);
+        panel.layer.set_size(width, height);
+        panel
+            .layer
+            .set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
+        panel.layer.set_exclusive_zone(height as i32);
+        panel.layer.set_margin(0, 0, 0, 0);
+        panel.sync_input_region(&self.compositor_state, &[]);
+        panel.invalidate_regions();
+        panel.layer.commit();
+        self.panel_drawn = None;
+    }
+
+    /// The pills' rects in panel (screen) coordinates, left to right.
+    fn panel_pills(&self) -> Vec<PillRect> {
+        let Some(ow) = self.output_width() else {
+            return Vec::new();
+        };
+        let cfg = &self.state.config;
+        let mut pills = Vec::new();
+        if let Some(p) = self.workspace_frame.pill {
+            pills.push(PillRect {
+                x: p.x + cfg.workspace_pill.offset_x as f32,
+                ..p
+            });
+        }
+        // The island as a resting pill, even while it is open over the panel.
+        let island = if matches!(self.state.mode, IslandMode::Idle | IslandMode::Compact) {
+            self.state.current_pill()
+        } else {
+            let mut p = PillRect::positioned(148.0, 28.0, 14.0, &cfg.position);
+            p.y += self.state.island_lift();
+            p
+        };
+        if !island.is_empty() {
+            pills.push(PillRect {
+                x: island.x + island_canvas_x(&cfg.position, ow) as f32,
+                ..island
+            });
+        }
+        if let Some(p) = self.status_frame.pill {
+            let origin = ow - cfg.status_pill.offset_x - STATUS_CANVAS_WIDTH as i32;
+            pills.push(PillRect {
+                x: p.x + origin as f32,
+                ..p
+            });
+        }
+        pills
+    }
+
+    fn redraw_panel_if_changed(&mut self, qh: &QueueHandle<Self>) {
+        let Some(panel) = &self.panel else {
+            return;
+        };
+        let shapes = panel_shapes(
+            &self.panel_pills(),
+            panel.width() as f32,
+            panel.height() as f32,
+            self.state.panel_amount(),
+        );
+        if self.panel_drawn.as_ref() != Some(&shapes) {
+            self.draw_panel(qh, shapes);
+        }
+    }
+
+    fn draw_panel(&mut self, qh: &QueueHandle<Self>, shapes: Vec<PillRect>) {
+        let Some(panel) = &mut self.panel else {
+            return;
+        };
+        if !panel.configured {
+            return;
+        }
+        if panel.frame_pending {
+            panel.needs_redraw = true;
+            return;
+        }
+        panel.needs_redraw = false;
+        let scale = panel.scale();
+        let (buf_w, buf_h) = panel.buffer_size();
+        let Some((buffer, canvas)) = panel.create_buffer() else {
+            return;
+        };
+        let damage =
+            self.renderer
+                .render_panel(&shapes, &self.state.theme, canvas, buf_w, buf_h, scale);
+        let want_blur = self.blur_capable && self.state.theme.blur_enabled && !shapes.is_empty();
+        panel.sync_blur_region(&self.compositor_state, &shapes, want_blur, false);
+        panel.present(qh, buffer, damage, false);
+        self.panel_drawn = Some(shapes);
     }
 
     /// Ticks the state outside the island's own frame loop (dodge timers and the side
@@ -1570,11 +1741,12 @@ impl IsleApp {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_instant).as_secs_f32();
         self.last_frame_instant = now;
-        if self.state.tick(dt, now) || (self.state.island_lift() > 0.0) != self.island_flush {
+        if self.state.tick(dt, now) || self.state.island_flush() != self.island_flush {
             self.schedule_draw(qh);
         }
         self.redraw_status_if_changed(qh);
         self.redraw_workspace_if_changed(qh);
+        self.redraw_panel_if_changed(qh);
         self.ensure_timer_within(now, qh);
     }
 
@@ -1602,14 +1774,14 @@ impl IsleApp {
         let (pill, damage) = self
             .renderer
             .render(&mut self.state, canvas, buf_w, buf_h, scale);
-        let flush = self.state.island_lift() > 0.0;
+        let flush = self.state.island_flush();
         if flush != self.island_flush {
             // Applied with this frame's commit, so the line doesn't jump.
             self.island_flush = flush;
             apply_layer_position(
                 &self.island.layer,
                 &self.state.config.position,
-                self.state.config.general.exclusive_zone,
+                self.island_zone(),
                 flush,
             );
         }
@@ -1618,10 +1790,11 @@ impl IsleApp {
         // Request the next compositor frame callback ONLY while springs are actively moving.
         let animating = self.state.is_animating();
         self.island.present(qh, buffer, damage, animating);
-        if self.state.side_pills_animating() {
-            self.redraw_status_if_changed(qh);
-            self.redraw_workspace_if_changed(qh);
-        }
+        // Also right after an animation settles, so the side pills and the panel get its
+        // final frame.
+        self.redraw_status_if_changed(qh);
+        self.redraw_workspace_if_changed(qh);
+        self.redraw_panel_if_changed(qh);
     }
 }
 
@@ -1695,6 +1868,19 @@ impl CompositorHandler for IsleApp {
             }
             return;
         }
+        if let Some(panel) = &mut self.panel
+            && panel.is(surface)
+        {
+            panel.frame_pending = false;
+            if panel.needs_redraw || self.state.side_pills_animating() {
+                self.advance(qh);
+                if self.panel.as_ref().is_some_and(|p| p.needs_redraw) {
+                    self.panel_drawn = None;
+                    self.redraw_panel_if_changed(qh);
+                }
+            }
+            return;
+        }
         if !self.island.is(surface) {
             return;
         }
@@ -1713,6 +1899,7 @@ impl CompositorHandler for IsleApp {
     ) {
         if self.island.is(surface) {
             self.island_output = Some(output.clone());
+            self.sync_panel_surface(qh);
             self.recompute_coverage(qh);
         }
     }
@@ -1751,6 +1938,10 @@ impl LayerShellHandler for IsleApp {
             self.status_release_pending = false;
             self.state.tray_menu = None;
             self.sync_status_surface(qh);
+        } else if self.panel.as_ref().is_some_and(|p| &p.layer == layer) {
+            self.panel = None;
+            self.panel_drawn = None;
+            self.sync_panel_surface(qh);
         } else if self.workspace.as_ref().is_some_and(|w| &w.layer == layer) {
             self.workspace = None;
             self.workspace_drawn = None;
@@ -1771,6 +1962,14 @@ impl LayerShellHandler for IsleApp {
         _serial: u32,
     ) {
         debug!("layer surface configured: {:?}", configure.new_size);
+        if let Some(panel) = &mut self.panel
+            && &panel.layer == layer
+        {
+            panel.configured = true;
+            self.panel_drawn = None;
+            self.redraw_panel_if_changed(qh);
+            return;
+        }
         if let Some(ws) = &mut self.workspace
             && &ws.layer == layer
         {
@@ -2312,6 +2511,15 @@ impl Dispatch<WpFractionalScaleV1, SurfaceKind> for IsleApp {
                         state.draw_workspace(qh);
                     }
                 }
+                SurfaceKind::Panel => {
+                    if let Some(panel) = &mut state.panel
+                        && (panel.scale_factor - next).abs() > 0.001
+                    {
+                        panel.scale_factor = next;
+                        state.panel_drawn = None;
+                        state.redraw_panel_if_changed(qh);
+                    }
+                }
                 SurfaceKind::Status => {
                     if let Some(status) = &mut state.status
                         && (status.scale_factor - next).abs() > 0.001
@@ -2674,8 +2882,8 @@ fn usb_menu(drives: &[isle_core::UsbDrive]) -> Option<TrayMenu> {
 
 /// Input region for a side pill: while a window covers it (surface flush with the edge),
 /// the pill plus the strip above it, so the pointer reaches it by hitting the screen edge.
-fn dodge_input_rect(p: &PillRect, lift: i32) -> RectI32 {
-    if lift > 0 {
+fn dodge_input_rect(p: &PillRect, flush: bool) -> RectI32 {
+    if flush {
         RectI32 {
             x: (p.x - 8.0).floor() as i32,
             y: 0,
@@ -2689,5 +2897,16 @@ fn dodge_input_rect(p: &PillRect, lift: i32) -> RectI32 {
             width: p.width.ceil() as i32,
             height: p.height.ceil() as i32,
         }
+    }
+}
+
+/// X of the island's canvas on the output, from its anchor.
+fn island_canvas_x(pos: &PositionConfig, output_w: i32) -> i32 {
+    match pos.anchor {
+        PositionAnchor::TopLeft | PositionAnchor::BottomLeft => pos.offset_x,
+        PositionAnchor::TopRight | PositionAnchor::BottomRight => {
+            output_w - CANVAS_WIDTH as i32 + pos.offset_x
+        }
+        _ => (output_w - CANVAS_WIDTH as i32) / 2,
     }
 }
