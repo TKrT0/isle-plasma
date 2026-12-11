@@ -142,6 +142,17 @@ fn expanded(tab: ExpandedTab) -> Pixmap {
             });
             st.dnd = true;
             st.volume_percent = Some(45);
+            st.audio_outputs = vec![
+                isle_core::AudioOutput {
+                    name: "speakers".into(),
+                    description: "Altavoces integrados".into(),
+                },
+                isle_core::AudioOutput {
+                    name: "hdmi".into(),
+                    description: "HDMI".into(),
+                },
+            ];
+            st.audio_default = "speakers".into();
             st.brightness_percent = Some(70);
             st.battery = Some(BatteryStatus {
                 percent: 64,

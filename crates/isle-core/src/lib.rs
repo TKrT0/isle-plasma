@@ -12,7 +12,7 @@ pub use config::{
     PositionConfig, RecorderBackend, RecorderConfig, StatusPillConfig, ThemeConfig, ThemePreset,
 };
 pub use control::{
-    BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PowerProfile,
+    AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PowerProfile,
     PowerProfileStatus, Slider,
 };
 pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};

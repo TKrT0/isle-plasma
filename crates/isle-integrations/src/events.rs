@@ -16,6 +16,11 @@ pub enum SystemEvent {
         muted: bool,
         show_osd: bool,
     },
+    /// Audio output devices as (name, description) and the default sink's name.
+    AudioOutputs {
+        outputs: Vec<(String, String)>,
+        default: String,
+    },
     MicActive(Option<String>),
     MicMute {
         muted: bool,

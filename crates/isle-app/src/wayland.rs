@@ -569,6 +569,13 @@ impl IsleApp {
             SystemEvent::Network(status) => {
                 self.apply_command(IslandCommand::UpdateNetwork(status), qh);
             }
+            SystemEvent::AudioOutputs { outputs, default } => {
+                let outputs = outputs
+                    .into_iter()
+                    .map(|(name, description)| isle_core::AudioOutput { name, description })
+                    .collect();
+                self.apply_command(IslandCommand::UpdateAudioOutputs(outputs, default), qh);
+            }
             SystemEvent::Bluetooth(status) => {
                 self.apply_command(IslandCommand::UpdateBluetooth(status), qh);
             }
@@ -772,6 +779,7 @@ impl IsleApp {
         match action {
             ControlAction::SetVolume(p) => self.audio.set_volume(p),
             ControlAction::AdjustVolume(d) => self.audio.adjust_volume(d),
+            ControlAction::SetAudioOutput(name) => self.audio.set_default_sink(name),
             ControlAction::ToggleMute => self.audio.toggle_mute(),
             ControlAction::ToggleMicMute => self.audio.toggle_mic_mute(),
             ControlAction::OpenSettings(module) => {

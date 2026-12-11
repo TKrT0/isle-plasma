@@ -292,6 +292,40 @@ impl Renderer {
                 alpha,
                 scale,
             );
+            // Output switcher above the volume track when there is more than one device.
+            if state.audio_outputs.len() > 1
+                && let Some(current) = state
+                    .audio_outputs
+                    .iter()
+                    .find(|o| o.name == state.audio_default)
+            {
+                let label = format!("{}  ›", truncate(&current.description, 22));
+                let lx = rx + 28.0;
+                let ly = cy - 21.0;
+                let lw = label.chars().count() as f32 * 10.0 * 0.6;
+                let hovered = pointer.is_some_and(|(px, py)| {
+                    px >= lx && px <= lx + lw && py >= ly && py <= ly + 13.0
+                });
+                self.draw_text(
+                    pixmap,
+                    &label,
+                    lx,
+                    ly,
+                    10.0,
+                    false,
+                    theme
+                        .text_secondary
+                        .with_alpha(if hovered { 1.0 } else { 0.75 } * alpha),
+                    scale,
+                );
+                hits.targets.push(HitTarget {
+                    x: lx,
+                    y: ly - 1.0,
+                    width: lw,
+                    height: 14.0,
+                    action: HitAction::NextAudioOutput,
+                });
+            }
         }
         if has_brightness && let Some(cy) = row.next() {
             let percent = state.brightness_percent.unwrap_or(0);

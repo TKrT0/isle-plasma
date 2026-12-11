@@ -1,7 +1,7 @@
 use crate::config::{Config, IdleMode};
 use crate::control::{
-    BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PowerProfileStatus, Slider,
-    slider_percent,
+    AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PowerProfileStatus,
+    Slider, next_audio_output, slider_percent,
 };
 use crate::geometry::PillRect;
 use crate::motion::Spring1D;
@@ -319,6 +319,7 @@ pub enum IslandCommand {
     OpenTab(ExpandedTab),
     UpdateNetwork(NetworkStatus),
     UpdateBluetooth(Option<BluetoothStatus>),
+    UpdateAudioOutputs(Vec<AudioOutput>, String),
     UpdateNightLight(Option<NightLightStatus>),
     UpdatePowerProfile(Option<PowerProfileStatus>),
     /// Left button released (ends a slider drag).
@@ -395,6 +396,7 @@ pub enum HitAction {
     ControlTile(ControlTile),
     Slider(Slider),
     ToggleMute,
+    NextAudioOutput,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -437,6 +439,9 @@ pub struct IslandState {
     pub network: Option<NetworkStatus>,
     pub status_hovered: bool,
     pub bluetooth: Option<BluetoothStatus>,
+    pub audio_outputs: Vec<AudioOutput>,
+    /// Default output's sink name.
+    pub audio_default: String,
     pub night_light: Option<NightLightStatus>,
     pub power_profile: Option<PowerProfileStatus>,
     /// Control actions for the app layer to carry out.
@@ -516,6 +521,8 @@ impl IslandState {
             network: None,
             status_hovered: false,
             bluetooth: None,
+            audio_outputs: Vec::new(),
+            audio_default: String::new(),
             night_light: None,
             power_profile: None,
             pending_controls: Vec::new(),
@@ -1074,6 +1081,12 @@ impl IslandState {
                 self.network = Some(status);
                 changed && self.mode == IslandMode::Expanded
             }
+            IslandCommand::UpdateAudioOutputs(outputs, default) => {
+                let changed = self.audio_outputs != outputs || self.audio_default != default;
+                self.audio_outputs = outputs;
+                self.audio_default = default;
+                changed && self.mode == IslandMode::Expanded
+            }
             IslandCommand::UpdateBluetooth(status) => {
                 let changed = self.bluetooth != status;
                 self.bluetooth = status;
@@ -1457,6 +1470,13 @@ impl IslandState {
                 true
             }
             HitAction::Slider(_) => false,
+            HitAction::NextAudioOutput => {
+                if let Some(next) = next_audio_output(&self.audio_outputs, &self.audio_default) {
+                    self.pending_controls
+                        .push(ControlAction::SetAudioOutput(next.name.clone()));
+                }
+                false
+            }
             HitAction::ToggleMute => {
                 self.pending_controls.push(ControlAction::ToggleMute);
                 false

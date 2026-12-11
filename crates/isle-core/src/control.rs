@@ -98,6 +98,24 @@ impl PowerProfileStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutput {
+    pub name: String,
+    pub description: String,
+}
+
+/// Output after `current` in `outputs` (wrapping), for the Control tab switcher.
+pub fn next_audio_output<'a>(outputs: &'a [AudioOutput], current: &str) -> Option<&'a AudioOutput> {
+    if outputs.len() < 2 {
+        return None;
+    }
+    let i = outputs
+        .iter()
+        .position(|o| o.name == current)
+        .map_or(0, |i| i + 1);
+    outputs.get(i % outputs.len())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BluetoothStatus {
     pub powered: bool,
     /// Names of connected devices.
@@ -123,6 +141,8 @@ pub enum ControlAction {
     SetPowerProfile(PowerProfile),
     SetVolume(u8),
     AdjustVolume(i32),
+    /// Make this audio output (PulseAudio sink name) the default.
+    SetAudioOutput(String),
     ToggleMute,
     ToggleMicMute,
     SetBrightness(u8),
@@ -157,6 +177,18 @@ mod tests {
         st.available.pop();
         st.active = PowerProfile::Balanced;
         assert_eq!(st.next(), PowerProfile::PowerSaver);
+    }
+
+    #[test]
+    fn audio_output_switcher_wraps() {
+        let out = |n: &str| AudioOutput {
+            name: n.into(),
+            description: n.into(),
+        };
+        let list = vec![out("a"), out("b")];
+        assert_eq!(next_audio_output(&list, "a").unwrap().name, "b");
+        assert_eq!(next_audio_output(&list, "b").unwrap().name, "a");
+        assert!(next_audio_output(&list[..1], "a").is_none());
     }
 
     #[test]

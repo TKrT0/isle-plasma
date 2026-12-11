@@ -19,11 +19,13 @@ use std::thread;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum AudioCommand {
     AdjustVolume(i32),
     /// Sets the default sink volume (Control tab slider); unmutes above 0 %.
     SetVolume(u8),
+    /// Makes this sink (by PulseAudio name) the default output.
+    SetDefaultSink(String),
     ToggleMute,
     ToggleMicMute,
 }
@@ -52,6 +54,10 @@ impl AudioController {
         self.send_cmd(AudioCommand::SetVolume(percent.min(100)));
     }
 
+    pub fn set_default_sink(&self, name: String) {
+        self.send_cmd(AudioCommand::SetDefaultSink(name));
+    }
+
     pub fn toggle_mute(&self) {
         self.send_cmd(AudioCommand::ToggleMute);
     }
@@ -63,6 +69,8 @@ impl AudioController {
 
 #[derive(Default)]
 struct AudioSnapshot {
+    /// Output devices (name, description) and the default sink, as last reported.
+    last_outputs: Option<(Vec<(String, String)>, String)>,
     default_sink: String,
     default_source: String,
     initialized_volume: bool,
@@ -215,7 +223,7 @@ fn run_single_connection(
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
-            apply_audio_command(&context, &state, sink, cmd);
+            apply_audio_command(&mut context, &state, sink, cmd);
         }
 
         let (want_sink, want_source, want_mic) = {
@@ -269,6 +277,7 @@ fn query_server_and_devices(
     let intro_sink = context.introspect();
     let intro_sources = context.introspect();
     let intro_streams = Rc::new(context.introspect());
+    let intro_outputs = context.introspect();
 
     intro.get_server_info(move |server_info| {
         if let Some(name) = server_info.default_sink_name.as_deref() {
@@ -279,6 +288,34 @@ fn query_server_and_devices(
         }
 
         if want_sink {
+            // Output list for the Control tab's device switcher (sent only when it changes).
+            let found: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+            let state_out = Rc::clone(&state);
+            let event_sink = sink.clone();
+            intro_outputs.get_sink_info_list(move |res| match res {
+                ListResult::Item(info) => {
+                    if let Some(name) = info.name.as_deref() {
+                        let desc = info.description.as_deref().unwrap_or(name);
+                        found
+                            .borrow_mut()
+                            .push((name.to_string(), desc.to_string()));
+                    }
+                }
+                ListResult::End => {
+                    let outputs = std::mem::take(&mut *found.borrow_mut());
+                    let mut st = state_out.borrow_mut();
+                    let current = Some((outputs, st.default_sink.clone()));
+                    if st.last_outputs != current {
+                        st.last_outputs = current.clone();
+                        drop(st);
+                        if let Some((outputs, default)) = current {
+                            event_sink(SystemEvent::AudioOutputs { outputs, default });
+                        }
+                    }
+                }
+                ListResult::Error => {}
+            });
+
             let sink_name = state.borrow().default_sink.clone();
             if !sink_name.is_empty() {
                 let state_vol = Rc::clone(&state);
@@ -479,7 +516,7 @@ fn query_mic_streams_with_intro(
 }
 
 fn apply_audio_command(
-    context: &Context,
+    context: &mut Context,
     state: &Rc<RefCell<AudioSnapshot>>,
     sink: &EventSink,
     cmd: AudioCommand,
@@ -536,6 +573,9 @@ fn apply_audio_command(
                     });
                 }
             });
+        }
+        AudioCommand::SetDefaultSink(name) => {
+            context.set_default_sink(&name, |_| {});
         }
         AudioCommand::SetVolume(percent) => {
             let sink_name = state.borrow().default_sink.clone();
