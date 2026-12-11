@@ -1,78 +1,49 @@
+//! Live reload: watches `~/.config/isle/config.toml` plus the KDE / Punchi Dock theme files.
+//! inotify on the tokio reactor (no thread of its own), and only for finished writes and
+//! renames: opening or reading a file in `~/.config` (apps do it constantly) wakes nothing.
+
 use crate::events::{EventSink, SystemEvent};
-use notify::event::ModifyKind;
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use futures_util::StreamExt;
+use inotify::{Inotify, WatchMask};
 use tracing::{debug, warn};
 
-/// Watches `~/.config/isle/config.toml` plus Punchi Dock / KDE theme files for live hot-reload.
-/// Strictly ignores read/access/metadata events and debounces bursts so reading config files
-/// can never trigger a self-reloading feedback loop.
-pub struct ConfigWatcher {
-    _watcher: RecommendedWatcher,
-}
+const WATCHED: [&str; 4] = [
+    "config.toml",
+    "punchi-dock-quickshell.json",
+    "kdeglobals",
+    "plasma-org.kde.plasma.desktop-appletsrc",
+];
 
-impl ConfigWatcher {
-    pub fn start(sink: EventSink) -> Option<Self> {
-        let config_dir = dirs::config_dir()?;
-        let isle_dir = config_dir.join("isle");
-
-        let watched_names: Vec<String> = vec![
-            "config.toml".to_string(),
-            "punchi-dock-quickshell.json".to_string(),
-            "kdeglobals".to_string(),
-            "plasma-org.kde.plasma.desktop-appletsrc".to_string(),
-        ];
-
-        let last_emit = Mutex::new(Instant::now() - Duration::from_secs(10));
-
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            let Ok(event) = res else {
-                return;
-            };
-
-            // ONLY react to actual writes, creates, renames, or removals — NEVER Access/Open/Close(NoWrite)!
-            let is_write = matches!(
-                event.kind,
-                EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Any)
-                    | EventKind::Create(_)
-                    | EventKind::Remove(_)
-            );
-            if !is_write {
-                return;
-            }
-
-            let interesting = event.paths.iter().any(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| watched_names.iter().any(|w| w == name))
-            });
-            if !interesting {
-                return;
-            }
-
-            // Light 60ms coalesce; trailing-edge 300ms debounce & diff check happen on the event loop.
-            let now = Instant::now();
-            if let Ok(mut guard) = last_emit.lock() {
-                if now.duration_since(*guard) < Duration::from_millis(60) {
-                    return;
-                }
-                *guard = now;
-            }
-
-            debug!(kind = ?event.kind, paths = ?event.paths, "detected theme/config write");
-            sink(SystemEvent::ConfigOrThemeChanged);
-        })
-        .ok()?;
-
-        for dir in [config_dir, isle_dir] {
-            if dir.exists()
-                && let Err(err) = watcher.watch(&dir, RecursiveMode::NonRecursive)
-            {
-                warn!("failed to watch {}: {err}", dir.display());
-            }
+pub async fn watch_config(sink: EventSink) {
+    let Some(config_dir) = dirs::config_dir() else {
+        return;
+    };
+    let Ok(inotify) = Inotify::init() else {
+        warn!("inotify unavailable: config changes need a restart");
+        return;
+    };
+    // CLOSE_WRITE: edited in place; MOVED_TO: saved atomically (KConfig, most editors).
+    let mask = WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::CREATE;
+    for dir in [config_dir.clone(), config_dir.join("isle")] {
+        if dir.exists()
+            && let Err(err) = inotify.watches().add(&dir, mask)
+        {
+            warn!("failed to watch {}: {err}", dir.display());
         }
-
-        Some(Self { _watcher: watcher })
+    }
+    let Ok(mut events) = inotify.into_event_stream([0u8; 4096]) else {
+        return;
+    };
+    // The event loop debounces (300 ms) and diffs the config, so bursts are harmless.
+    while let Some(Ok(event)) = events.next().await {
+        if event
+            .name
+            .as_ref()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| WATCHED.contains(&name))
+        {
+            debug!(name = ?event.name, "config/theme file written");
+            sink(SystemEvent::ConfigOrThemeChanged);
+        }
     }
 }

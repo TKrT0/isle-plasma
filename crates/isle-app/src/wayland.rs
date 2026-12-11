@@ -10,7 +10,7 @@ use isle_core::{
     TransientEvent, load_local_ics_event_days,
 };
 use isle_integrations::{
-    AgyUsageController, AsyncPipeIo, AudioController, ClipboardController, ControlController, TrayController, ConfigWatcher, EventSink,
+    AgyUsageController, AsyncPipeIo, AudioController, ClipboardController, ControlController, TrayController, EventSink,
     RecorderController, RuntimeMonitorOptions, SystemEvent, spawn_agy_usage_monitor,
     spawn_audio_monitor, spawn_runtime_monitors,
 };
@@ -187,7 +187,6 @@ pub struct IsleApp {
     /// Last real notification (when, app name, desktop entry), to skip a duplicate
     /// attention alert from the same app.
     last_notification: Option<(Instant, String, Option<String>)>,
-    _config_watcher: Option<ConfigWatcher>,
 }
 
 pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::error::Error>> {
@@ -283,7 +282,6 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         let _ = sys_tx.send(ev);
     });
 
-    let config_watcher = ConfigWatcher::start(event_sink.clone());
     let audio = spawn_audio_monitor(event_sink.clone());
     let agy_usage = if config.modules.usage {
         Some(spawn_agy_usage_monitor(event_sink.clone()))
@@ -394,7 +392,6 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         next_volatile_notification_id: -1,
         scroll_accum: 0.0,
         last_notification: None,
-        _config_watcher: config_watcher,
     };
 
     if let Some(seat) = app.seat_state.seats().next() {

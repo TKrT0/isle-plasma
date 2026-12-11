@@ -186,6 +186,7 @@ pub fn spawn_runtime_monitors(
                     crate::control::watch_night_light(sink.clone()),
                     crate::control::watch_power_profile(sink.clone()),
                     crate::control::watch_activities(sink.clone()),
+                    crate::config_watch::watch_config(sink.clone()),
                     crate::devices::watch_keyboard(sink.clone()),
                     crate::devices::watch_phone(sink.clone()),
                     crate::devices::watch_usb(sink.clone()),
