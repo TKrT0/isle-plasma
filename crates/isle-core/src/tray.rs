@@ -18,7 +18,7 @@ impl TrayStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TrayIcon {
     /// Straight (non-premultiplied) RGBA pixels.
     Pixmap {
@@ -27,10 +27,8 @@ pub enum TrayIcon {
         rgba: Vec<u8>,
     },
     /// Icon theme name (or absolute path), with the app's extra search path.
-    Named {
-        name: String,
-        theme_path: String,
-    },
+    Named { name: String, theme_path: String },
+    #[default]
     None,
 }
 

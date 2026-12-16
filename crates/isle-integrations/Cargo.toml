@@ -8,6 +8,7 @@ license.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
+image.workspace = true
 isle-core = { path = "../isle-core" }
 libpulse-binding.workspace = true
 inotify = "0.11"

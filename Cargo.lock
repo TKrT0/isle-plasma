@@ -677,6 +677,7 @@ dependencies = [
  "chrono",
  "dirs",
  "futures-util",
+ "image",
  "inotify",
  "isle-core",
  "libpulse-binding",

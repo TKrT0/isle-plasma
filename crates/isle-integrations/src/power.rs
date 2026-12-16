@@ -453,13 +453,14 @@ async fn watch_kde_dbus_monitor(
                             .filter(|v| !v.is_empty())
                             .map(str::to_string);
                         sink(SystemEvent::Notification {
-                            app,
-                            summary: clean_summary,
-                            body: clean_body,
-                            desktop_entry,
-                            urls: crate::notify_server::parse_urls(&hints),
-                            actions: Vec::new(),
-                            server_id: None,
+                            record: Box::new(isle_core::NotificationRecord {
+                                app,
+                                summary: clean_summary,
+                                body: clean_body,
+                                desktop_entry,
+                                urls: crate::notify_server::parse_urls(&hints),
+                                ..Default::default()
+                            }),
                             replaces: false,
                         });
                     }

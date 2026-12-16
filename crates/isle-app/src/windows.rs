@@ -30,6 +30,27 @@ pub fn match_score(app_id: &str, title: &str, desktop_entry: Option<&str>, app_n
     0
 }
 
+/// Order between windows for a notification: the sender's own process beats any name match
+/// (several windows of one app: the one that sent it). 0 = not a candidate.
+pub fn window_rank(window_pid: Option<u32>, sender_pid: Option<u32>, score: u8) -> u8 {
+    if window_pid.is_some() && window_pid == sender_pid {
+        4
+    } else {
+        score
+    }
+}
+
+/// Desktop entry name safe to hand to `gtk-launch`; the value comes from the app.
+pub fn valid_desktop_entry(entry: &str) -> Option<&str> {
+    let entry = entry.trim().trim_end_matches(".desktop");
+    (!entry.is_empty()
+        && !entry.starts_with(['-', '.'])
+        && entry
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    .then_some(entry)
+}
+
 /// Human name for a window from its app id: `org.kde.dolphin` → `Dolphin`.
 pub fn pretty_app_name(app_id: &str, title: &str) -> String {
     let tail = last_segment(app_id.trim());
@@ -67,6 +88,24 @@ mod tests {
             match_score("org.kde.konsole", "~", Some("firefox"), "Firefox"),
             0
         );
+    }
+
+    #[test]
+    fn the_sender_process_beats_the_name() {
+        assert_eq!(window_rank(Some(7), Some(7), 0), 4);
+        assert_eq!(window_rank(Some(8), Some(7), 3), 3);
+        assert_eq!(window_rank(None, None, 2), 2);
+    }
+
+    #[test]
+    fn only_plain_names_are_launched() {
+        assert_eq!(
+            valid_desktop_entry("org.kde.dolphin.desktop"),
+            Some("org.kde.dolphin")
+        );
+        for bad in ["", "-x", "../x", "/usr/x", "a b", "x;y", ".desktop"] {
+            assert_eq!(valid_desktop_entry(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

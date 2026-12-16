@@ -1,6 +1,7 @@
 use isle_core::{
     AgyUsageState, BatteryStatus, BluetoothStatus, ClipboardEntry, MenuNode, NetworkStatus,
-    NightLightStatus, PhoneStatus, PowerProfileStatus, RecordingStatus, TrayItem, UsbDrive,
+    NightLightStatus, NotificationRecord, PhoneStatus, PowerProfileStatus, RecordingStatus,
+    TrayIcon, TrayItem, UsbDrive,
 };
 use std::sync::Arc;
 
@@ -58,22 +59,23 @@ pub enum SystemEvent {
         show_osd: bool,
     },
     Notification {
-        app: String,
-        summary: String,
-        body: String,
-        /// `desktop-entry` hint (e.g. `org.kde.dolphin`), used for click-to-focus.
-        desktop_entry: Option<String>,
-        /// Attached local files (`x-kde-urls`).
-        urls: Vec<String>,
-        /// App actions (key, label); only when isle is the notification server.
-        actions: Vec<(String, String)>,
-        /// Id isle's server returned; `None` when another server got the call.
-        server_id: Option<u32>,
+        /// Everything but the history id and time, which the app thread assigns.
+        record: Box<NotificationRecord>,
         /// Updates the notification with this `server_id` instead of adding one.
         replaces: bool,
     },
-    /// The app behind this server id left (or closed it): its actions are dead.
-    NotificationGone(u32),
+    /// The thumbnail of a notification's attached picture finished loading.
+    NotificationImage {
+        server_id: u32,
+        image: TrayIcon,
+    },
+    /// The app behind this server id left the bus, or it was `closed`: its actions are dead.
+    NotificationGone {
+        server_id: u32,
+        closed: bool,
+    },
+    /// No app could be opened for this notification (history id).
+    LaunchFailed(i64),
     InfoToast {
         title: String,
         failed: bool,

@@ -227,6 +227,16 @@ impl NotificationStore {
         })
     }
 
+    /// New text for a notification the app replaced.
+    pub fn update(&self, id: i64, summary: &str, body: &str) -> rusqlite::Result<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE notifications SET summary = ?2, body = ?3, received_at = ?4 WHERE id = ?1",
+            )?
+            .execute(params![id, summary, body, crate::clock::now().timestamp()])?;
+        Ok(())
+    }
+
     /// Newest first.
     pub fn list(&self) -> Vec<NotificationRecord> {
         let Ok(mut stmt) = self.conn.prepare_cached(

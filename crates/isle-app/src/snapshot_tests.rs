@@ -778,3 +778,76 @@ fn snapshot_expanded_notifications_hover() {
     );
     assert_snapshot("expanded-notifications-hover", &render(&mut st, t0, 1.0));
 }
+
+/// A chat message with everything: icon, picture, long text, link and reply.
+fn rich_notification() -> NotificationRecord {
+    let rgba = (0..96 * 54)
+        .flat_map(|i| [(i % 96 * 2) as u8, 120, (i / 96 * 4) as u8, 255])
+        .collect();
+    NotificationRecord {
+        id: 1,
+        app: "Telegram".into(),
+        summary: "Ana".into(),
+        body: "¿Llegas a las cinco? Te mando la dirección nueva porque han cerrado la calle \
+               de siempre y hay que entrar por detrás, al lado de la panadería"
+            .into(),
+        time_label: "14:36".into(),
+        desktop_entry: Some("org.kde.dolphin".into()),
+        server_id: Some(1),
+        link: Some("https://example.org".into()),
+        image: isle_core::TrayIcon::Pixmap {
+            width: 96,
+            height: 54,
+            rgba,
+        },
+        reply_placeholder: Some("Escribe una respuesta…".into()),
+        actions: vec![
+            ("inline-reply".into(), "Responder".into()),
+            ("read".into(), "Marcar leído".into()),
+        ],
+        ..Default::default()
+    }
+}
+
+fn hovered_rich_alert() -> (IslandState, Instant) {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::PushNotification(rich_notification()), t0);
+    let p = st.current_pill();
+    st.apply(IslandCommand::PointerMove(p.x + 60.0, p.y + 14.0), t0);
+    (st, t0)
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_alert_rich() {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::PushNotification(rich_notification()), t0);
+    assert_snapshot("alert_rich", &render(&mut st, t0, 1.25));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_alert_rich_hover() {
+    let (mut st, t0) = hovered_rich_alert();
+    assert_snapshot("alert_rich_hover", &render(&mut st, t0, 1.25));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_alert_reply() {
+    let (mut st, t0) = hovered_rich_alert();
+    st.reply = Some((1, "Sí, salgo ya".into()));
+    st.apply(IslandCommand::PointerLeave, t0);
+    assert_snapshot("alert_reply", &render(&mut st, t0, 1.25));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_notification_open() {
+    let (mut st, t0) = frozen_state();
+    let mut n = rich_notification();
+    n.body = n.body.repeat(4);
+    st.apply(IslandCommand::PushNotification(n), t0);
+    st.apply(IslandCommand::ShowNotification(1), t0);
+    assert_snapshot("notification_open", &render(&mut st, t0, 1.25));
+}

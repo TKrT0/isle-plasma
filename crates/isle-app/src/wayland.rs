@@ -14,6 +14,7 @@ use isle_integrations::{
     RecorderController, RuntimeMonitorOptions, SystemEvent, spawn_agy_usage_monitor,
     spawn_audio_monitor, spawn_runtime_monitors,
 };
+use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Event as ChannelEvent};
@@ -35,7 +36,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
 };
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{
-    delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
+    delegate_activation, delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
     delegate_registry, delegate_seat, delegate_shm, registry_handlers,
 };
 use std::collections::HashMap;
@@ -104,6 +105,9 @@ struct TrackedWindow {
     on_all_desktops: bool,
     app_id: String,
     title: String,
+    pid: Option<u32>,
+    /// When it was last the active window, to prefer it among equals.
+    last_active: Option<Instant>,
     last_attention_at: Option<Instant>,
     /// Global logical geometry (x, y, w, h), for window dodging.
     geometry: Option<(i32, i32, i32, i32)>,
@@ -111,7 +115,21 @@ struct TrackedWindow {
     activities: Vec<String>,
 }
 
+/// Longest wait for KWin's activation token before going on without it.
+const ACTIVATION_WAIT: Duration = Duration::from_millis(200);
+
+/// An app action waiting for the token that lets the app raise its window.
+struct PendingInvoke {
+    server_id: u32,
+    key: String,
+    deadline: Instant,
+}
+
 pub struct IsleApp {
+    activation: Option<ActivationState>,
+    pending_invoke: Option<PendingInvoke>,
+    /// Serial of the last click on the island, which authorizes the token.
+    click_serial: Option<u32>,
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
@@ -412,6 +430,9 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         last_frame_instant: Instant::now(),
         last_clock_key: (99, 99),
         loop_handle: loop_handle.clone(),
+        activation: ActivationState::bind(&globals, &qh).ok(),
+        pending_invoke: None,
+        click_serial: None,
         timer_token: None,
         next_timer_deadline: None,
         pending_config_reload_at: None,
@@ -818,31 +839,22 @@ impl IsleApp {
             SystemEvent::Battery { status, show_osd } => {
                 self.apply_command(IslandCommand::UpdateBattery { status, show_osd }, qh);
             }
-            SystemEvent::Notification {
-                app,
-                summary,
-                body,
-                desktop_entry,
-                urls,
-                actions,
-                server_id,
-                replaces,
-            } => {
-                self.last_notification = Some((Instant::now(), app.clone(), desktop_entry.clone()));
-                let draft = NotificationRecord {
-                    app,
-                    summary,
-                    body,
-                    desktop_entry,
-                    urls,
-                    actions,
-                    server_id,
-                    ..Default::default()
-                };
-                self.push_record(draft, replaces, qh);
+            SystemEvent::Notification { record, replaces } => {
+                self.last_notification = Some((
+                    Instant::now(),
+                    record.app.clone(),
+                    record.desktop_entry.clone(),
+                ));
+                self.push_record(*record, replaces, qh);
             }
-            SystemEvent::NotificationGone(server_id) => {
-                self.apply_command(IslandCommand::NotificationGone(server_id), qh);
+            SystemEvent::NotificationImage { server_id, image } => {
+                self.apply_command(IslandCommand::SetNotificationImage(server_id, image), qh);
+            }
+            SystemEvent::NotificationGone { server_id, closed } => {
+                self.apply_command(IslandCommand::NotificationGone { server_id, closed }, qh);
+            }
+            SystemEvent::LaunchFailed(id) => {
+                self.apply_command(IslandCommand::ShowNotification(id), qh);
             }
             SystemEvent::ClipboardUpdated(items) => {
                 // If native ext-data-control-v1 is active, only seed initial text from Klipper when empty
@@ -944,7 +956,10 @@ impl IsleApp {
 
     fn apply_command(&mut self, cmd: IslandCommand, qh: &QueueHandle<Self>) {
         let now = Instant::now();
-        let was_expanded = self.state.mode == IslandMode::Expanded;
+        // Open = the keyboard is the island's: expanded, or writing a reply.
+        let was_expanded = self.state.mode == IslandMode::Expanded || self.state.reply.is_some();
+        // A click gives the island the keyboard; hand it back if nothing needs it.
+        let clicked = matches!(cmd, IslandCommand::LeftClick(..));
         if self.state.apply(cmd, now) {
             if let Some(clip_id) = self.state.pending_clipboard_select.take() {
                 self.activate_clipboard_item(clip_id, qh);
@@ -963,7 +978,10 @@ impl IsleApp {
                 }
             }
             if let Some(record) = self.state.pending_focus.take() {
-                self.focus_notification_window(&record);
+                self.go_to_notification(&record, qh);
+            }
+            for server_id in std::mem::take(&mut self.state.pending_notif_close) {
+                self.notify.close(server_id);
             }
             if let Some((record, action)) = self.state.pending_notif_action.take() {
                 self.run_notification_action(record, action, qh);
@@ -1001,7 +1019,7 @@ impl IsleApp {
                 }
             }
 
-            let is_expanded = self.state.mode == IslandMode::Expanded;
+            let is_expanded = self.state.mode == IslandMode::Expanded || self.state.reply.is_some();
             if was_expanded && !is_expanded {
                 // Never keep the exclusive grab of an opening that never got focus: a
                 // collapsed island holding every key press would freeze the keyboard.
@@ -1013,7 +1031,7 @@ impl IsleApp {
                 self.collapse_check_at = None;
                 self.release_status_focus();
             }
-            if was_expanded && !is_expanded && self.has_keyboard_focus {
+            if (was_expanded || clicked) && !is_expanded && self.has_keyboard_focus {
                 // Temporarily drop keyboard interactivity to None so KWin immediately restores focus
                 // to the previously active desktop window.
                 self.set_kbd_interactivity(KeyboardInteractivity::None);
@@ -1385,7 +1403,6 @@ impl IsleApp {
         if !self.state.config.modules.notifications {
             return;
         }
-        // ponytail: the SQLite row keeps the first text of a replaced notification.
         if replaces
             && let Some(old) = self
                 .state
@@ -1393,11 +1410,27 @@ impl IsleApp {
                 .iter()
                 .find(|n| n.server_id.is_some() && n.server_id == draft.server_id)
         {
+            let news = !isle_core::is_progress_update(old, &draft);
             let updated = NotificationRecord {
                 id: old.id,
-                time_label: old.time_label.clone(),
+                time_label: if news {
+                    isle_core::clock::now().format("%H:%M").to_string()
+                } else {
+                    old.time_label.clone()
+                },
+                // The picture loads apart: keep the old one meanwhile.
+                image: match draft.image {
+                    isle_core::TrayIcon::None => old.image.clone(),
+                    image => image,
+                },
                 ..draft
             };
+            if news
+                && let Some(store) = &self.notification_store
+                && let Err(err) = store.update(updated.id, &updated.summary, &updated.body)
+            {
+                warn!("SQLite notification update failed: {err}");
+            }
             self.apply_command(IslandCommand::UpdateNotification(updated), qh);
             return;
         }
@@ -1441,10 +1474,12 @@ impl IsleApp {
     ) {
         match action {
             PendingNotifAction::App { server_id, key } => {
-                self.notify.invoke(server_id, key);
-                // Wayland may not let the app raise itself without an activation token.
+                self.invoke_with_token(server_id, key, qh);
+                // Not every app uses the token: raise its window too.
                 self.focus_notification_window(&record);
             }
+            PendingNotifAction::Reply { server_id, text } => self.notify.reply(server_id, text),
+            PendingNotifAction::Link(url) => spawn_detached(&["xdg-open", &url]),
             PendingNotifAction::File { url, op } => {
                 let Some(path) = isle_core::file_url_path(&url) else {
                     return;
@@ -1543,8 +1578,80 @@ impl IsleApp {
         true
     }
 
+    /// Invokes an app action once KWin hands out the token that lets the app come forward.
+    fn invoke_with_token(&mut self, server_id: u32, key: String, qh: &QueueHandle<Self>) {
+        self.finish_invoke(None);
+        let (Some(activation), Some(serial), Some(seat)) = (
+            &self.activation,
+            self.click_serial,
+            self.seat_state.seats().next(),
+        ) else {
+            self.notify.invoke(server_id, key, None);
+            return;
+        };
+        activation.request_token(
+            qh,
+            RequestData {
+                app_id: None,
+                seat_and_serial: Some((seat, serial)),
+                surface: Some(self.island.wl_surface().clone()),
+            },
+        );
+        self.pending_invoke = Some(PendingInvoke {
+            server_id,
+            key,
+            deadline: Instant::now() + ACTIVATION_WAIT,
+        });
+        let timer = Timer::from_duration(ACTIVATION_WAIT);
+        let armed = self.loop_handle.insert_source(timer, |_, _, app| {
+            // A later action has its own timer.
+            if app
+                .pending_invoke
+                .as_ref()
+                .is_some_and(|p| Instant::now() >= p.deadline)
+            {
+                app.finish_invoke(None);
+            }
+            TimeoutAction::Drop
+        });
+        if armed.is_err() {
+            self.finish_invoke(None);
+        }
+    }
+
+    fn finish_invoke(&mut self, token: Option<String>) {
+        if let Some(p) = self.pending_invoke.take() {
+            self.notify.invoke(p.server_id, p.key, token);
+        }
+    }
+
+    /// Where a click on a notification without its own action leads: its window, else its
+    /// app, else its full text.
+    fn go_to_notification(&mut self, record: &NotificationRecord, qh: &QueueHandle<Self>) {
+        if self.focus_notification_window(record) {
+            return;
+        }
+        let entry = record
+            .desktop_entry
+            .as_deref()
+            .and_then(crate::windows::valid_desktop_entry);
+        let Some(entry) = entry.map(str::to_string) else {
+            self.apply_command(IslandCommand::ShowNotification(record.id), qh);
+            return;
+        };
+        let (sink, id) = (self.event_sink.clone(), record.id);
+        std::thread::spawn(move || {
+            let launched = app_command(&["gtk-launch", &entry])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !launched {
+                sink(SystemEvent::LaunchFailed(id));
+            }
+        });
+    }
+
     /// Raises (and unminimizes) the window that best matches a clicked notification.
-    fn focus_notification_window(&mut self, record: &NotificationRecord) {
+    fn focus_notification_window(&mut self, record: &NotificationRecord) -> bool {
         let best = self
             .tracked_windows
             .iter()
@@ -1555,16 +1662,23 @@ impl IsleApp {
                     record.desktop_entry.as_deref(),
                     &record.app,
                 );
-                (score, *key, win)
+                let rank = crate::windows::window_rank(w.pid, record.sender_pid, score);
+                (rank, w.last_active, *key, win)
             })
-            .filter(|(score, _, _)| *score > 0)
-            .max_by_key(|(score, key, _)| (*score, *key));
+            .filter(|(rank, ..)| *rank > 0)
+            .max_by_key(|(rank, active, key, _)| (*rank, *active, *key));
         match best {
-            Some((_, _, win)) => win.set_state(
-                PLASMA_STATE_ACTIVE | PLASMA_STATE_MINIMIZED,
-                PLASMA_STATE_ACTIVE,
-            ),
-            None => debug!(app = %record.app, "no window matches the clicked notification"),
+            Some((.., win)) => {
+                win.set_state(
+                    PLASMA_STATE_ACTIVE | PLASMA_STATE_MINIMIZED,
+                    PLASMA_STATE_ACTIVE,
+                );
+                true
+            }
+            None => {
+                debug!(app = %record.app, "no window matches the clicked notification");
+                false
+            }
         }
     }
 
@@ -2338,7 +2452,8 @@ impl PointerHandler for IsleApp {
                 PointerEventKind::Motion { .. } => {
                     self.apply_command(IslandCommand::PointerMove(x, y), qh);
                 }
-                PointerEventKind::Press { button, .. } => {
+                PointerEventKind::Press { button, serial, .. } => {
+                    self.click_serial = Some(serial);
                     if button == BTN_LEFT {
                         self.apply_command(IslandCommand::LeftClick(x, y), qh);
                     } else if button == BTN_RIGHT {
@@ -2588,7 +2703,7 @@ impl KeyboardHandler for IsleApp {
             self.has_keyboard_focus = false;
             self.state.task_input_focused = false;
             debug!("keyboard focus left isle (click outside)");
-            if self.state.mode == IslandMode::Expanded {
+            if self.state.mode == IslandMode::Expanded || self.state.reply.is_some() {
                 self.apply_command(IslandCommand::Escape, qh);
             }
             if self.release_focus_pending {
@@ -2669,6 +2784,14 @@ impl KeyboardHandler for IsleApp {
         _: u32,
     ) {
         self.modifiers = modifiers;
+    }
+}
+
+impl ActivationHandler for IsleApp {
+    type RequestData = RequestData;
+
+    fn new_token(&mut self, token: String, _: &RequestData) {
+        self.finish_invoke(Some(token));
     }
 }
 
@@ -2920,6 +3043,9 @@ impl Dispatch<OrgKdePlasmaWindow, u32> for IsleApp {
                 let mut attention = None;
                 if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
                     tracked.active = (flags & PLASMA_STATE_ACTIVE) != 0;
+                    if tracked.active {
+                        tracked.last_active = Some(Instant::now());
+                    }
                     tracked.minimized = (flags & PLASMA_STATE_MINIMIZED) != 0;
                     tracked.fullscreen = (flags & PLASMA_STATE_FULLSCREEN) != 0;
                     tracked.on_all_desktops = (flags & PLASMA_STATE_ON_ALL_DESKTOPS) != 0;
@@ -2946,6 +3072,11 @@ impl Dispatch<OrgKdePlasmaWindow, u32> for IsleApp {
             org_kde_plasma_window::Event::AppIdChanged { app_id } => {
                 if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
                     tracked.app_id = app_id;
+                }
+            }
+            org_kde_plasma_window::Event::PidChanged { pid } => {
+                if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
+                    tracked.pid = (pid != 0).then_some(pid);
                 }
             }
             org_kde_plasma_window::Event::TitleChanged { title } => {
@@ -3091,6 +3222,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for IsleApp {
 
 delegate_compositor!(IsleApp);
 delegate_output!(IsleApp);
+delegate_activation!(IsleApp);
 delegate_shm!(IsleApp);
 delegate_seat!(IsleApp);
 delegate_keyboard!(IsleApp);
@@ -3165,16 +3297,30 @@ fn island_canvas_x(pos: &PositionConfig, output_w: i32) -> i32 {
     }
 }
 
-/// Runs a program detached (`setsid -f`), so it is never left as our zombie.
-fn spawn_detached(args: &[&str]) {
-    if let Err(err) = std::process::Command::new("setsid")
-        .arg("-f")
+/// A command in its own systemd scope: an app opened from the island must not live in
+/// isle's service, or restarting isle would close it.
+fn app_command(args: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new("systemd-run");
+    cmd.args(["--user", "--scope", "--quiet", "--collect", "--"])
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-    {
-        warn!("cannot run {args:?}: {err}");
-    }
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
+/// Opens something outside isle, off the UI thread.
+fn spawn_detached(args: &[&str]) {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    std::thread::spawn(move || {
+        // `setsid -f`: do not wait for a browser that stays in the foreground.
+        let args: Vec<&str> = ["setsid", "-f"]
+            .into_iter()
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        match app_command(&args).status() {
+            Ok(status) if status.success() => {}
+            other => warn!("cannot run {args:?}: {other:?}"),
+        }
+    });
 }

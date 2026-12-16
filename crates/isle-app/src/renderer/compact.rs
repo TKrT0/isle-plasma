@@ -371,6 +371,111 @@ impl Renderer {
         );
     }
 
+    /// What a notification alert shows below its text: its buttons and × while hovered, or
+    /// the reply field.
+    fn draw_alert_row(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        pill: PillRect,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let extra = state.alert_body_lines().len().saturating_sub(1) as f32;
+        let y = pill.y + 52.0 + extra * isle_core::ALERT_LINE_H;
+        // Fade the row in as the pill opens past its text.
+        let row_alpha = alpha * ((pill.y + pill.height - y - 8.0) / 24.0).clamp(0.0, 1.0);
+        if let Some((_, text)) = &state.reply {
+            if row_alpha <= 0.01 {
+                return;
+            }
+            let send = [isle_core::NotifButton {
+                label: "Enviar".to_string(),
+                action: HitAction::SendReply,
+            }];
+            let widths = self.notif_button_widths(&send, scale);
+            let send_x = pill.x + pill.width - 12.0 - widths[0];
+            let (x, w) = (pill.x + 12.0, send_x - pill.x - 20.0);
+            if let Some(p) =
+                rounded_rect_path(x * scale, y * scale, w * scale, 26.0 * scale, 13.0 * scale)
+            {
+                let bg = Rgba::rgb(255, 255, 255).with_alpha(0.10 * row_alpha);
+                fill_path(pixmap, &p, bg);
+            }
+            // The end of a long reply is what is being written.
+            let mut shown = text.as_str();
+            while self.text_width(shown, 11.5, false, scale) > w - 26.0 {
+                let mut chars = shown.chars();
+                chars.next();
+                shown = chars.as_str();
+            }
+            let placeholder = state
+                .alert_record()
+                .and_then(|r| r.reply_placeholder.as_deref())
+                .unwrap_or_default();
+            let (label, ink) = if text.is_empty() {
+                (truncate(placeholder, 30), theme.text_secondary)
+            } else {
+                (shown.to_string(), theme.text_primary)
+            };
+            let ink_alpha = if text.is_empty() { 0.6 } else { 1.0 };
+            self.draw_text(
+                pixmap,
+                &label,
+                x + 12.0,
+                y + 5.5,
+                11.5,
+                false,
+                ink.with_alpha(ink_alpha * row_alpha),
+                scale,
+            );
+            let caret = x + 12.0 + self.text_width(shown, 11.5, false, scale) + 1.0;
+            if let Some(p) = rounded_rect_path(
+                caret * scale,
+                (y + 6.0) * scale,
+                1.5 * scale,
+                14.0 * scale,
+                0.7 * scale,
+            ) {
+                fill_path(pixmap, &p, theme.signal_blue.with_alpha(row_alpha));
+            }
+            self.draw_notif_buttons(
+                pixmap, state, hits, &send, &widths, send_x, y, 26.0, row_alpha, scale,
+            );
+            return;
+        }
+        if state.hovered
+            && let Some(id) = state.alert_record().map(|r| r.id)
+        {
+            let (x, y) = (pill.x + pill.width - 24.0, pill.y + 6.0);
+            hits.targets.push(HitTarget {
+                x,
+                y,
+                width: 18.0,
+                height: 18.0,
+                action: HitAction::DismissNotification(id),
+            });
+            self.draw_cached_icon(
+                pixmap,
+                CachedIconId::Close,
+                (x + 9.0) * scale,
+                (y + 9.0) * scale,
+                11.0 * scale,
+                theme.text_primary.with_alpha(0.8 * alpha),
+            );
+        }
+        let buttons = state.transient_buttons();
+        if !buttons.is_empty() && row_alpha > 0.01 {
+            let widths = self.notif_button_widths(&buttons, scale);
+            let x = pill.x + (pill.width - Self::notif_row_width(&widths)) * 0.5;
+            self.draw_notif_buttons(
+                pixmap, state, hits, &buttons, &widths, x, y, 26.0, row_alpha, scale,
+            );
+        }
+    }
+
     /// Exact zickrian/isle Peek Alerts (`pill-charging.webp`, `pill-notification.webp`, Volume/Brightness).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer) fn draw_peek_alert(
@@ -395,26 +500,7 @@ impl Renderer {
         let badge_cx = pill.x + 9.0 + 16.0; // PADDING (9) + badge radius (16)
 
         if matches!(event, TransientEvent::Notification { .. }) {
-            let buttons = state.transient_buttons();
-            // Fade the row in as the pill opens past its 52 px content.
-            let row_alpha = alpha * ((pill.height - 60.0) / 24.0).clamp(0.0, 1.0);
-            if !buttons.is_empty() && row_alpha > 0.01 {
-                let widths = self.notif_button_widths(&buttons, scale);
-                let row_w = Self::notif_row_width(&widths);
-                let x = pill.x + (pill.width - row_w) * 0.5;
-                self.draw_notif_buttons(
-                    pixmap,
-                    state,
-                    hits,
-                    &buttons,
-                    &widths,
-                    x,
-                    pill.y + 52.0,
-                    26.0,
-                    row_alpha,
-                    scale,
-                );
-            }
+            self.draw_alert_row(pixmap, state, hits, pill, alpha, scale);
         }
 
         match event {
@@ -711,43 +797,42 @@ impl Renderer {
                     scale,
                 );
             }
-            TransientEvent::Notification {
-                app, summary, body, ..
-            } => {
+            TransientEvent::Notification { app, summary, .. } => {
                 // 1:1 replica of pill-notification.webp: 32px rounded icon badge + bold sender/summary + muted body
-                draw_top_lit_badge(
-                    pixmap,
-                    badge_cx,
-                    cy,
-                    16.0,
-                    theme.signal_blue,
-                    true,
-                    alpha,
-                    scale,
-                );
-                self.draw_cached_icon(
-                    pixmap,
-                    CachedIconId::Bell,
-                    badge_cx * scale,
-                    cy * scale,
-                    14.5 * scale,
-                    Rgba::rgb(255, 255, 255).with_alpha(alpha),
-                );
+                let record = state.alert_record();
+                if !self.draw_app_icon(pixmap, record, badge_cx, cy, 30.0, alpha, scale) {
+                    draw_top_lit_badge(
+                        pixmap,
+                        badge_cx,
+                        cy,
+                        16.0,
+                        theme.signal_blue,
+                        true,
+                        alpha,
+                        scale,
+                    );
+                    self.draw_cached_icon(
+                        pixmap,
+                        CachedIconId::Bell,
+                        badge_cx * scale,
+                        cy * scale,
+                        14.5 * scale,
+                        Rgba::rgb(255, 255, 255).with_alpha(alpha),
+                    );
+                }
+                let picture = record.is_some_and(|r| {
+                    let (px, py) = (pill.x + pill.width - 46.0, cy);
+                    self.draw_icon_at(pixmap, &r.image, px, py, 36.0, alpha, scale)
+                });
 
                 let title = if summary.trim().is_empty() {
-                    truncate(app, 30)
+                    app
                 } else {
-                    truncate(summary, 30)
+                    summary
                 };
-                let subtitle = if body.trim().is_empty() {
-                    truncate(app, 36)
-                } else {
-                    truncate(body, 38)
-                };
-
                 self.draw_text(
                     pixmap,
-                    &title,
+                    &truncate(title, if picture { 25 } else { 30 }),
                     pill.x + 51.0,
                     cy - 15.0,
                     13.5,
@@ -755,16 +840,22 @@ impl Renderer {
                     theme.text_primary.with_alpha(alpha),
                     scale,
                 );
-                self.draw_text(
-                    pixmap,
-                    &subtitle,
-                    pill.x + 51.0,
-                    cy + 1.5,
-                    11.5,
-                    false,
-                    theme.text_secondary.with_alpha(0.84 * alpha),
-                    scale,
-                );
+                for (i, line) in state.alert_body_lines().iter().enumerate() {
+                    let y = cy + 1.5 + i as f32 * isle_core::ALERT_LINE_H;
+                    // Lines appear as the pill opens over them.
+                    let room = ((pill.y + pill.height - y - 10.0) / 10.0).clamp(0.0, 1.0);
+                    let room = if i == 0 { 1.0 } else { room };
+                    self.draw_text(
+                        pixmap,
+                        line,
+                        pill.x + 51.0,
+                        y,
+                        11.5,
+                        false,
+                        theme.text_secondary.with_alpha(0.84 * alpha * room),
+                        scale,
+                    );
+                }
             }
             TransientEvent::Info {
                 title,

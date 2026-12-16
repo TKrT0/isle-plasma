@@ -64,7 +64,9 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
   - Uso de IA con Claude y ChatGPT/Codex además de Antigravity, hasta 3 límites por tarjeta y cambio de tarjeta con la rueda.
   - Descartado por rendimiento: asistente de voz (Whisper), bandeja de archivos GTK, compartir por QR. Fuera por decisión: música/letras (Punchi Dock), atajos globales, enlaces de reunión, to-do.
 
+- **Centro de notificaciones ✅:** el clic lleva siempre a algún sitio (acción de la app con `ActivationToken`, la ventana que envió el aviso, abrir la app o el texto completo); urgentes que atraviesan No molestar, reaviso cuando hay novedades, cierre comunicado a la app, icono y miniatura, enlaces y respuesta en línea. Lo que se abre desde la isla vive en su propio scope de systemd y sobrevive a un reinicio.
+
 ### Pendientes menores
 - Avisos de agentes con respuesta (Permitir/Denegar desde la isla), como el original: hoy solo avisa.
 - Uso de ChatGPT desde los logs de Codex cuando no hay red (el original lo hace; hoy se queda con el último dato).
-- Notificaciones: miniatura de la imagen adjunta (p. ej. la captura) en el aviso; respuesta en línea (`inline-reply`); `ActivationToken` para que la app se enfoque sola.
+- Permisos de Claude Code, Codex y Antigravity desde la isla (entrega 2 del [centro de notificaciones](./docs/superpowers/specs/2026-12-16-notification-center-design.md)).

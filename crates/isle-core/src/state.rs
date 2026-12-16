@@ -176,6 +176,22 @@ pub struct NotificationRecord {
     pub actions: Vec<(String, String)>,
     /// Id isle's notification server gave it; `None` once the app is gone.
     pub server_id: Option<u32>,
+    // The rest is in memory only, as the app sent it.
+    /// Critical urgency: alerts through Do Not Disturb and stays until handled.
+    pub urgent: bool,
+    /// How long the alert stays up, when the app asked for something specific.
+    pub timeout: Option<Duration>,
+    /// Carries a progress value: updates never alert again.
+    pub progress: bool,
+    /// First web link of the body.
+    pub link: Option<String>,
+    pub icon: crate::tray::TrayIcon,
+    /// Thumbnail of the attached picture.
+    pub image: crate::tray::TrayIcon,
+    /// The app accepts an inline reply; the hint to show in its empty field.
+    pub reply_placeholder: Option<String>,
+    /// Process that sent it, to find its exact window.
+    pub sender_pid: Option<u32>,
 }
 
 /// What isle itself can do with a notification's attached file.
@@ -198,12 +214,76 @@ pub struct NotifButton {
 pub enum PendingNotifAction {
     App { server_id: u32, key: String },
     File { url: String, op: FileOp },
+    Link(String),
+    Reply { server_id: u32, text: String },
 }
 
 /// At most this many buttons on one notification.
 const MAX_NOTIF_BUTTONS: usize = 4;
 /// Time an alert stays up after the pointer leaves it, at least.
 const NOTIFICATION_HOVER_GRACE: Duration = Duration::from_millis(1500);
+/// Urgent alerts have no deadline; a far one keeps the timer arithmetic plain.
+const NOTIFICATION_URGENT: Duration = Duration::from_secs(365 * 24 * 3600);
+/// Body lines of a hovered alert, at most.
+const ALERT_BODY_LINES: usize = 5;
+/// Height of one body line of an alert.
+pub const ALERT_LINE_H: f32 = 15.0;
+/// Columns and visible lines of a notification opened on its tab.
+const OPEN_COLS: usize = 70;
+pub const OPEN_LINES: usize = 4;
+/// Longest inline reply, in characters.
+const MAX_REPLY_CHARS: usize = 500;
+
+/// Breaks `text` into at most `max_lines` lines of `max_chars`, at spaces when possible;
+/// text left out is marked with `…`.
+pub fn wrap_words(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let max_chars = max_chars.max(2);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    let mut len = 0;
+    for word in text.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        if len > 0 && len + 1 + word.len() > max_chars {
+            lines.push(std::mem::take(&mut line));
+            len = 0;
+        }
+        while word.len() > max_chars {
+            lines.push(word.drain(..max_chars).collect());
+        }
+        if lines.len() > max_lines {
+            break;
+        }
+        if len > 0 {
+            line.push(' ');
+            len += 1;
+        }
+        len += word.len();
+        line.extend(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let kept: String = last.chars().take(max_chars - 1).collect();
+            *last = format!("{}…", kept.trim_end());
+        }
+    }
+    lines
+}
+
+/// An update that only moves a progress forward (same text but for its digits).
+pub fn is_progress_update(old: &NotificationRecord, new: &NotificationRecord) -> bool {
+    fn fixed(r: &NotificationRecord) -> impl Iterator<Item = char> + '_ {
+        r.summary
+            .chars()
+            .chain(std::iter::once('\n'))
+            .chain(r.body.chars())
+            .filter(|c| !c.is_ascii_digit())
+    }
+    new.progress || fixed(old).eq(fixed(new))
+}
 
 /// Local path of a `file://` URL, percent-decoded (`%20` → space, UTF-8 sequences).
 /// A `%` not followed by two hex digits is kept as is.
@@ -260,22 +340,39 @@ pub fn notification_buttons(
             });
         }
     }
-    let mut buttons: Vec<NotifButton> = if record.server_id.is_some() {
-        record
-            .actions
-            .iter()
-            .enumerate()
-            .filter(|(_, (key, _))| key != "default")
-            .map(|(i, (_, label))| NotifButton {
-                label: label.clone(),
-                action: HitAction::NotificationAction(record.id, i),
-            })
-            .take(MAX_NOTIF_BUTTONS.saturating_sub(files.len()))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut buttons = Vec::new();
+    if record.server_id.is_some() && record.reply_placeholder.is_some() {
+        buttons.push(NotifButton {
+            label: "Responder".to_string(),
+            action: HitAction::NotificationReply(record.id),
+        });
+    }
+    let link = record.link.is_some().then(|| NotifButton {
+        label: "Abrir enlace".to_string(),
+        action: HitAction::NotificationLink(record.id),
+    });
+    if record.server_id.is_some() {
+        let room =
+            MAX_NOTIF_BUTTONS.saturating_sub(buttons.len() + files.len() + link.iter().len());
+        buttons.extend(
+            record
+                .actions
+                .iter()
+                .enumerate()
+                .filter(|(_, (key, _))| key != "default" && key != "inline-reply")
+                .map(|(i, (_, label))| NotifButton {
+                    label: match label.chars().count() {
+                        0..=18 => label.clone(),
+                        _ => format!("{}…", label.chars().take(17).collect::<String>()),
+                    },
+                    action: HitAction::NotificationAction(record.id, i),
+                })
+                .take(room),
+        );
+    }
+    buttons.extend(link);
     buttons.extend(files);
+    buttons.truncate(MAX_NOTIF_BUTTONS);
     buttons
 }
 
@@ -483,7 +580,16 @@ pub enum IslandCommand {
     /// Same record id, new content (`replaces_id`): no new alert.
     UpdateNotification(NotificationRecord),
     /// The app behind this server id is gone: its action buttons no longer work.
-    NotificationGone(u32),
+    NotificationGone {
+        server_id: u32,
+        /// The app (or isle) closed it, rather than the app leaving the bus: a
+        /// `notify-send` exits right away and its alert must stay.
+        closed: bool,
+    },
+    /// Shows one notification's full text on the Notifications tab.
+    ShowNotification(i64),
+    /// Thumbnail for the notification with this server id.
+    SetNotificationImage(u32, crate::tray::TrayIcon),
     SetNotifications(Vec<NotificationRecord>),
     /// Mouse wheel over the island (positive = down).
     Scroll(f32),
@@ -524,6 +630,12 @@ pub enum HitAction {
     /// (record id, index into `record.actions`).
     NotificationAction(i64, usize),
     NotificationFile(i64, FileOp),
+    NotificationLink(i64),
+    /// Opens the reply field on the notification's alert.
+    NotificationReply(i64),
+    SendReply,
+    /// Back from one notification's full text to the list.
+    CloseNotification,
     ToggleDnd,
     FocusTaskInput,
     ToggleTask(i64),
@@ -639,6 +751,14 @@ pub struct IslandState {
     pub pending_notification_mutations: Vec<NotificationMutation>,
     /// Notification whose app window should be focused (resolved by the Wayland layer).
     pub pending_focus: Option<NotificationRecord>,
+    /// Server ids the user dismissed, to tell their apps.
+    pub pending_notif_close: Vec<u32>,
+    /// Urgent notifications not handled yet, oldest first.
+    urgent: Vec<i64>,
+    /// Notification whose full text the Notifications tab shows instead of the list.
+    pub notif_open: Option<i64>,
+    /// Inline reply being written: record id and text.
+    pub reply: Option<(i64, String)>,
     pub pending_notif_action: Option<(NotificationRecord, PendingNotifAction)>,
     /// Time left on a notification alert while the pointer rests on it.
     transient_paused: Option<Duration>,
@@ -744,6 +864,10 @@ impl IslandState {
             notif_scroll: 0,
             pending_notification_mutations: Vec::new(),
             pending_focus: None,
+            pending_notif_close: Vec::new(),
+            urgent: Vec::new(),
+            notif_open: None,
+            reply: None,
             pending_notif_action: None,
             transient_paused: None,
             burst_count: 0,
@@ -1172,12 +1296,21 @@ impl IslandState {
             // Exact zickrian/isle Peek alerts: HEIGHT = 32 + 2*9 = 50, full pill radius = 25
             IslandMode::Transient => match self.transient.as_ref().map(|(e, _)| e) {
                 Some(TransientEvent::Notification { .. }) => {
-                    let h = if self.transient_buttons().is_empty() {
-                        52.0
+                    let buttons = self.transient_buttons();
+                    let extra = self.alert_body_lines().len().saturating_sub(1) as f32;
+                    let row = if buttons.is_empty() && self.reply.is_none() {
+                        0.0
                     } else {
-                        88.0
+                        36.0
                     };
-                    (340.0, h, 26.0, 1.0)
+                    // Wide enough for its buttons (about 7.2 px per character).
+                    let w = buttons
+                        .iter()
+                        .map(|b| b.label.chars().count() as f32 * 7.2 + 28.0)
+                        .sum::<f32>()
+                        + 16.0;
+                    let h = 52.0 + extra * ALERT_LINE_H + row;
+                    (w.clamp(340.0, 560.0), h, 26.0, 1.0)
                 }
                 Some(TransientEvent::Battery { .. }) => (286.0, 50.0, 25.0, 1.0),
                 Some(TransientEvent::MicMute { .. }) => (258.0, 50.0, 25.0, 1.0),
@@ -1248,9 +1381,179 @@ impl IslandState {
         self.recent_notifications.iter().find(|n| n.id == *id)
     }
 
+    /// Record id of the reply being written on the current alert.
+    fn replying(&self) -> Option<i64> {
+        let id = self.reply.as_ref()?.0;
+        (self.transient_record()?.id == id).then_some(id)
+    }
+
+    /// Record behind the current alert, for its icon and picture.
+    pub fn alert_record(&self) -> Option<&NotificationRecord> {
+        self.transient_record()
+    }
+
+    /// Body of the current notification alert: one line, or all of it while hovered.
+    pub fn alert_body_lines(&self) -> Vec<String> {
+        let Some((TransientEvent::Notification { app, body, .. }, _)) = &self.transient else {
+            return Vec::new();
+        };
+        let text = if body.trim().is_empty() { app } else { body };
+        let picture = self
+            .transient_record()
+            .is_some_and(|r| r.image != crate::tray::TrayIcon::None);
+        let cols = if picture { 31 } else { 38 };
+        let open = self.notification_hovered() || self.reply.is_some();
+        wrap_words(text, cols, if open { ALERT_BODY_LINES } else { 1 })
+    }
+
+    /// The notification opened on its tab and all the lines of its text.
+    pub fn open_notification(&self) -> Option<(&NotificationRecord, Vec<String>)> {
+        let id = self.notif_open?;
+        let record = self.recent_notifications.iter().find(|n| n.id == id)?;
+        Some((record, wrap_words(&record.body, OPEN_COLS, usize::MAX)))
+    }
+
+    /// Furthest scroll position of the Notifications tab.
+    fn notif_scroll_max(&self) -> usize {
+        match self.open_notification() {
+            Some((_, lines)) => lines.len().saturating_sub(OPEN_LINES),
+            None => self
+                .recent_notifications
+                .len()
+                .saturating_sub(NOTIFICATION_PAGE_ROWS),
+        }
+    }
+
+    /// Puts `id` on the alert, urgent ones without a deadline.
+    fn raise_alert(&mut self, id: i64) {
+        let Some(r) = self.recent_notifications.iter().find(|n| n.id == id) else {
+            return;
+        };
+        let ttl = if r.urgent {
+            NOTIFICATION_URGENT
+        } else {
+            r.timeout.unwrap_or(NOTIFICATION_PEEK)
+        };
+        let event = TransientEvent::Notification {
+            app: r.app.clone(),
+            summary: r.summary.clone(),
+            body: r.body.clone(),
+            record_id: Some(id),
+        };
+        self.transient = Some((event, self.last_now + ttl));
+        // A new alert under a resting pointer pauses afresh.
+        self.transient_paused = None;
+        self.mode = IslandMode::Transient;
+    }
+
+    /// Brings back what an OSD or another alert covered: the reply being written, then
+    /// urgent notifications nobody handled.
+    fn raise_waiting(&mut self) {
+        if self.transient.is_some()
+            || self.mode == IslandMode::Expanded
+            || (self.fullscreen_hidden && self.config.general.hide_on_fullscreen)
+        {
+            return;
+        }
+        let known = &self.recent_notifications;
+        self.urgent.retain(|id| known.iter().any(|n| n.id == *id));
+        let reply = self.reply.as_ref().map(|(id, _)| *id);
+        if let Some(id) = reply.or(self.urgent.last().copied()) {
+            self.raise_alert(id);
+        }
+    }
+
+    /// Removes the alert of `id`, if it is the one on screen.
+    fn drop_alert(&mut self, id: i64) {
+        self.urgent.retain(|u| *u != id);
+        if self.reply.as_ref().is_some_and(|(r, _)| *r == id) {
+            self.reply = None;
+        }
+        if self.transient_record().is_some_and(|r| r.id == id) {
+            self.transient = None;
+        }
+    }
+
+    /// Counts and alerts a notification that just arrived (or came back with news).
+    fn alert_notification(&mut self, id: i64, now: Instant) -> bool {
+        let Some(r) = self.recent_notifications.iter().find(|n| n.id == id) else {
+            return false;
+        };
+        let (app, summary, urgent) = (r.app.clone(), r.summary.clone(), r.urgent);
+        if self.mode == IslandMode::Expanded {
+            if self.active_tab == ExpandedTab::Notifications {
+                self.notif_scroll = 0;
+                return true;
+            }
+            self.unread_notifications = (self.unread_notifications + 1).min(9);
+            if urgent {
+                self.urgent.push(id);
+            }
+            return true;
+        }
+        self.unread_notifications = (self.unread_notifications + 1).min(9);
+        if self.dnd && !urgent {
+            return false;
+        }
+        if urgent {
+            self.urgent.retain(|u| *u != id);
+            self.urgent.push(id);
+        }
+        if self.fullscreen_hidden && self.config.general.hide_on_fullscreen {
+            self.queued_while_hidden += u32::from(!urgent);
+            return false;
+        }
+        // Do not cover what is being written; the history has it.
+        if self.reply.is_some() {
+            return true;
+        }
+        if urgent {
+            self.raise_alert(id);
+            self.sync_mode_and_targets();
+            return true;
+        }
+        let in_burst = self.burst_until.is_some_and(|until| now < until)
+            && matches!(
+                self.transient,
+                Some((TransientEvent::Notification { .. }, _))
+            );
+        self.burst_count = if in_burst { self.burst_count + 1 } else { 1 };
+        self.burst_until = Some(now + NOTIFICATION_BURST_WINDOW);
+        if self.burst_count >= 3 {
+            let event = TransientEvent::Notification {
+                app: "Notificaciones".to_string(),
+                summary: format!("{} nuevas", self.burst_count),
+                body: if summary.is_empty() {
+                    app
+                } else {
+                    format!("{app} · {summary}")
+                },
+                record_id: None,
+            };
+            self.transient = Some((event, now + NOTIFICATION_PEEK));
+            self.transient_paused = None;
+            self.mode = IslandMode::Transient;
+        } else {
+            self.raise_alert(id);
+        }
+        self.sync_mode_and_targets();
+        true
+    }
+
+    /// Opens the Notifications tab, on one notification's full text if given.
+    fn open_notifications(&mut self, id: Option<i64>, now: Instant) {
+        self.apply(IslandCommand::SelectTab(ExpandedTab::Notifications), now);
+        self.notif_open = id;
+        self.notif_scroll = 0;
+        self.unread_notifications = 0;
+        self.urgent.clear();
+        self.mode = IslandMode::Expanded;
+        self.sync_mode_and_targets();
+    }
+
     /// Buttons of the alert under the pointer (none when not hovered or folded).
     pub fn transient_buttons(&self) -> Vec<NotifButton> {
-        if !self.notification_hovered() {
+        if !self.notification_hovered() || self.replying().is_some() {
             return Vec::new();
         }
         self.transient_record()
@@ -1262,7 +1565,7 @@ impl IslandState {
     /// least `NOTIFICATION_HOVER_GRACE`, once the pointer leaves.
     fn sync_notification_pause(&mut self) {
         let now = self.last_now;
-        let hovered = self.notification_hovered();
+        let hovered = self.notification_hovered() || self.replying().is_some();
         let Some((_, expires_at)) = &mut self.transient else {
             self.transient_paused = None;
             return;
@@ -1270,7 +1573,7 @@ impl IslandState {
         match (hovered, self.transient_paused) {
             (true, None) => {
                 self.transient_paused = Some(expires_at.saturating_duration_since(now));
-                *expires_at = now + Duration::from_secs(24 * 3600);
+                *expires_at = now + NOTIFICATION_URGENT;
             }
             (false, Some(left)) => {
                 *expires_at = now + left.max(NOTIFICATION_HOVER_GRACE);
@@ -1281,7 +1584,8 @@ impl IslandState {
     }
 
     /// The user acted on the alert or a card: close the alert and the island.
-    fn close_after_notification_action(&mut self) {
+    fn close_after_notification_action(&mut self, id: i64) {
+        self.drop_alert(id);
         self.transient = None;
         self.task_input_focused = false;
         self.mode = IslandMode::Idle;
@@ -1289,6 +1593,10 @@ impl IslandState {
     }
 
     fn sync_mode_and_targets(&mut self) {
+        self.raise_waiting();
+        if self.mode != IslandMode::Expanded {
+            self.notif_open = None;
+        }
         self.sync_notification_pause();
         if self.mode != IslandMode::Expanded {
             if self.transient.is_some() {
@@ -1411,15 +1719,24 @@ impl IslandState {
                     {
                         return self.handle_hit_action(action, now);
                     }
-                    // Click on a notification alert's body: its default action or its window.
-                    // Internal alerts (USB, agents…) have no app to act on: keep expanding.
                     if self.mode == IslandMode::Transient
-                        && let Some(id) = self
-                            .transient_record()
-                            .filter(|r| r.desktop_entry.is_some() || r.server_id.is_some())
-                            .map(|r| r.id)
+                        && let Some((TransientEvent::Notification { record_id, .. }, _)) =
+                            &self.transient
                     {
-                        return self.handle_hit_action(HitAction::FocusNotification(id), now);
+                        match *record_id {
+                            // Writing a reply: a stray click must not throw it away.
+                            Some(_) if self.replying().is_some() => return false,
+                            Some(id) => {
+                                return self
+                                    .handle_hit_action(HitAction::FocusNotification(id), now);
+                            }
+                            // "N nuevas".
+                            None => {
+                                self.transient = None;
+                                self.open_notifications(None, now);
+                                return true;
+                            }
+                        }
                     }
                     self.mode = IslandMode::Expanded;
                     self.unread_notifications = 0;
@@ -1452,6 +1769,10 @@ impl IslandState {
                 false
             }
             IslandCommand::Escape => {
+                if self.reply.take().is_some() {
+                    self.sync_mode_and_targets();
+                    return true;
+                }
                 if self.task_input_focused {
                     self.task_input_focused = false;
                     return true;
@@ -1465,6 +1786,11 @@ impl IslandState {
                 }
             }
             IslandCommand::TextInput(text) => {
+                if let Some((_, reply)) = &mut self.reply {
+                    let room = MAX_REPLY_CHARS.saturating_sub(reply.chars().count());
+                    reply.extend(text.chars().filter(|c| !c.is_control()).take(room));
+                    return true;
+                }
                 if self.mode == IslandMode::Expanded
                     && self.active_tab == ExpandedTab::Tasks
                     && self.task_input_focused
@@ -1478,6 +1804,9 @@ impl IslandState {
                 false
             }
             IslandCommand::Backspace => {
+                if let Some((_, reply)) = &mut self.reply {
+                    return reply.pop().is_some();
+                }
                 if self.mode == IslandMode::Expanded
                     && self.active_tab == ExpandedTab::Tasks
                     && self.task_input_focused
@@ -1489,6 +1818,21 @@ impl IslandState {
                 false
             }
             IslandCommand::SubmitInput => {
+                if let Some((id, text)) = &self.reply {
+                    let (id, text) = (*id, text.trim().to_string());
+                    let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
+                        return false;
+                    };
+                    let Some(server_id) = record.server_id.filter(|_| !text.is_empty()) else {
+                        return false;
+                    };
+                    self.pending_notif_action = Some((
+                        record.clone(),
+                        PendingNotifAction::Reply { server_id, text },
+                    ));
+                    self.close_after_notification_action(id);
+                    return true;
+                }
                 if self.mode == IslandMode::Expanded
                     && self.active_tab == ExpandedTab::Tasks
                     && self.task_input_focused
@@ -1513,6 +1857,7 @@ impl IslandState {
                 true
             }
             IslandCommand::SelectTab(tab) => {
+                let was_open = self.notif_open.take().is_some();
                 if self.active_tab != tab {
                     self.prev_tab = self.active_tab;
                     self.active_tab = tab;
@@ -1527,7 +1872,7 @@ impl IslandState {
                     }
                     true
                 } else {
-                    false
+                    was_open
                 }
             }
             IslandCommand::OpenTab(tab) => {
@@ -1667,105 +2012,88 @@ impl IslandState {
                 if !self.config.modules.notifications {
                     return false;
                 }
-                let (app, summary, body, record_id) = (
-                    record.app.clone(),
-                    record.summary.clone(),
-                    record.body.clone(),
-                    record.id,
-                );
-                self.recent_notifications.retain(|n| n.id != record.id);
+                let id = record.id;
+                self.recent_notifications.retain(|n| n.id != id);
                 self.recent_notifications.insert(0, record);
                 self.recent_notifications.truncate(NOTIFICATION_HISTORY);
-                if self.mode == IslandMode::Expanded {
-                    if self.active_tab == ExpandedTab::Notifications {
-                        self.notif_scroll = 0;
-                    } else {
-                        self.unread_notifications = (self.unread_notifications + 1).min(9);
-                    }
-                    return true;
-                }
-                self.unread_notifications = (self.unread_notifications + 1).min(9);
-                if self.dnd {
-                    return false;
-                }
-                if self.fullscreen_hidden && self.config.general.hide_on_fullscreen {
-                    self.queued_while_hidden += 1;
-                    return false;
-                }
-                let in_burst = self.burst_until.is_some_and(|until| now < until)
-                    && matches!(
-                        self.transient,
-                        Some((TransientEvent::Notification { .. }, _))
-                    );
-                self.burst_count = if in_burst { self.burst_count + 1 } else { 1 };
-                self.burst_until = Some(now + NOTIFICATION_BURST_WINDOW);
-                let event = if self.burst_count >= 3 {
-                    TransientEvent::Notification {
-                        app: "Notificaciones".to_string(),
-                        summary: format!("{} nuevas", self.burst_count),
-                        body: if summary.is_empty() {
-                            app
-                        } else {
-                            format!("{app} · {summary}")
-                        },
-                        record_id: None,
-                    }
-                } else {
-                    TransientEvent::Notification {
-                        app,
-                        summary,
-                        body,
-                        record_id: Some(record_id),
-                    }
-                };
-                self.transient = Some((event, now + NOTIFICATION_PEEK));
-                // A new alert under a resting pointer pauses afresh.
-                self.transient_paused = None;
-                self.mode = IslandMode::Transient;
-                self.sync_mode_and_targets();
-                true
+                self.alert_notification(id, now)
             }
             IslandCommand::UpdateNotification(record) => {
-                let Some(slot) = self
+                let Some(at) = self
                     .recent_notifications
-                    .iter_mut()
-                    .find(|n| n.id == record.id)
+                    .iter()
+                    .position(|n| n.id == record.id)
                 else {
                     return false;
                 };
+                let id = record.id;
+                let news = !is_progress_update(&self.recent_notifications[at], &record);
                 // The alert on screen shows this record: refresh its text too.
+                let mut visible = false;
                 if let Some((
                     TransientEvent::Notification {
                         app,
                         summary,
                         body,
-                        record_id: Some(id),
+                        record_id: Some(shown),
                     },
                     _,
                 )) = &mut self.transient
-                    && *id == record.id
+                    && *shown == id
                 {
                     app.clone_from(&record.app);
                     summary.clone_from(&record.summary);
                     body.clone_from(&record.body);
+                    visible = true;
                 }
-                *slot = record;
+                if !record.urgent {
+                    self.urgent.retain(|u| *u != id);
+                }
+                let urgent_now = record.urgent && !self.recent_notifications[at].urgent;
+                if (news && !visible) || urgent_now {
+                    self.recent_notifications.remove(at);
+                    self.recent_notifications.insert(0, record);
+                    return self.alert_notification(id, now);
+                }
+                self.recent_notifications[at] = record;
                 self.sync_mode_and_targets();
                 true
             }
-            IslandCommand::NotificationGone(server_id) => {
-                let mut changed = false;
-                for n in &mut self.recent_notifications {
-                    if n.server_id == Some(server_id) {
-                        n.server_id = None;
-                        n.actions.clear();
-                        changed = true;
-                    }
+            IslandCommand::NotificationGone { server_id, closed } => {
+                let Some(n) = self
+                    .recent_notifications
+                    .iter_mut()
+                    .find(|n| n.server_id == Some(server_id))
+                else {
+                    return false;
+                };
+                let id = n.id;
+                n.server_id = None;
+                n.actions.clear();
+                if self.reply.as_ref().is_some_and(|(r, _)| *r == id) {
+                    self.reply = None;
                 }
-                if changed {
-                    self.sync_mode_and_targets();
+                if closed {
+                    self.drop_alert(id);
                 }
-                changed
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::ShowNotification(id) => {
+                self.transient = None;
+                self.open_notifications(Some(id), now);
+                true
+            }
+            IslandCommand::SetNotificationImage(server_id, image) => {
+                let Some(n) = self
+                    .recent_notifications
+                    .iter_mut()
+                    .find(|n| n.server_id == Some(server_id))
+                else {
+                    return false;
+                };
+                n.image = image;
+                true
             }
             IslandCommand::SetNotifications(list) => {
                 self.recent_notifications = list;
@@ -1816,10 +2144,7 @@ impl IslandState {
                 {
                     return false;
                 }
-                let max = self
-                    .recent_notifications
-                    .len()
-                    .saturating_sub(NOTIFICATION_PAGE_ROWS);
+                let max = self.notif_scroll_max();
                 let next = if dy > 0.0 {
                     (self.notif_scroll + 1).min(max)
                 } else {
@@ -1979,6 +2304,10 @@ impl IslandState {
                 true
             }
             HitAction::ClearNotifications => {
+                self.pending_notif_close
+                    .extend(self.recent_notifications.iter().filter_map(|n| n.server_id));
+                self.urgent.clear();
+                self.notif_open = None;
                 self.recent_notifications.clear();
                 self.unread_notifications = 0;
                 self.notif_scroll = 0;
@@ -1987,20 +2316,55 @@ impl IslandState {
                 true
             }
             HitAction::DismissNotification(id) => {
+                self.drop_alert(id);
+                if self.notif_open == Some(id) {
+                    self.notif_open = None;
+                }
+                self.pending_notif_close.extend(
+                    self.recent_notifications
+                        .iter()
+                        .filter(|n| n.id == id)
+                        .filter_map(|n| n.server_id),
+                );
                 self.recent_notifications.retain(|n| n.id != id);
-                let max = self
-                    .recent_notifications
-                    .len()
-                    .saturating_sub(NOTIFICATION_PAGE_ROWS);
+                let max = self.notif_scroll_max();
                 self.notif_scroll = self.notif_scroll.min(max);
                 self.pending_notification_mutations
                     .push(NotificationMutation::Delete(id));
+                self.sync_mode_and_targets();
                 true
             }
+            HitAction::CloseNotification => {
+                self.notif_scroll = 0;
+                self.notif_open.take().is_some()
+            }
+            HitAction::NotificationLink(id) => {
+                let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
+                    return false;
+                };
+                let Some(link) = record.link.clone() else {
+                    return false;
+                };
+                self.pending_notif_action = Some((record.clone(), PendingNotifAction::Link(link)));
+                self.close_after_notification_action(id);
+                true
+            }
+            HitAction::NotificationReply(id) => {
+                self.reply = Some((id, String::new()));
+                self.mode = IslandMode::Idle;
+                self.raise_alert(id);
+                self.sync_mode_and_targets();
+                true
+            }
+            HitAction::SendReply => self.apply(IslandCommand::SubmitInput, now),
             HitAction::FocusNotification(id) => {
                 let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
                     return false;
                 };
+                // Raised by isle itself (USB, agents…): no app to go to.
+                if record.desktop_entry.is_none() && record.server_id.is_none() {
+                    return self.apply(IslandCommand::ShowNotification(id), now);
+                }
                 let default = record
                     .server_id
                     .filter(|_| record.actions.iter().any(|(k, _)| k == "default"));
@@ -2016,7 +2380,7 @@ impl IslandState {
                     self.pending_focus = Some(record.clone());
                 }
                 // The user acted on it: do not let a stale alert reopen the pill.
-                self.close_after_notification_action();
+                self.close_after_notification_action(id);
                 true
             }
             HitAction::NotificationAction(id, index) => {
@@ -2035,7 +2399,7 @@ impl IslandState {
                         key: key.clone(),
                     },
                 ));
-                self.close_after_notification_action();
+                self.close_after_notification_action(id);
                 true
             }
             HitAction::NotificationFile(id, op) => {
@@ -2052,7 +2416,7 @@ impl IslandState {
                         op,
                     },
                 ));
-                self.close_after_notification_action();
+                self.close_after_notification_action(id);
                 true
             }
             HitAction::ControlTile(tile) => {
@@ -2639,7 +3003,13 @@ mod tests {
         r.actions = vec![("annotate".into(), "Anotar".into())];
         r.urls = vec!["file:///tmp/x.png".into()];
         st.apply(IslandCommand::PushNotification(r), t0);
-        st.apply(IslandCommand::NotificationGone(7), t0);
+        st.apply(
+            IslandCommand::NotificationGone {
+                server_id: 7,
+                closed: false,
+            },
+            t0,
+        );
         let rec = &st.recent_notifications[0];
         assert!(rec.actions.is_empty() && rec.server_id.is_none());
         assert_eq!(rec.urls.len(), 1);
@@ -2763,6 +3133,7 @@ mod tests {
         st.transient = None;
         let mut r = note(1, "dl");
         r.summary = "50 %".into();
+        r.progress = true;
         st.apply(IslandCommand::UpdateNotification(r), t0);
         assert_eq!(st.recent_notifications.len(), 1);
         assert_eq!(st.recent_notifications[0].summary, "50 %");
@@ -2825,5 +3196,193 @@ mod tests {
             t0 + Duration::from_millis(500),
         );
         assert_eq!(st.mode, IslandMode::Expanded);
+    }
+
+    fn urgent(id: i64) -> NotificationRecord {
+        NotificationRecord {
+            urgent: true,
+            server_id: Some(id as u32),
+            ..note(id, "bateria")
+        }
+    }
+
+    fn alert_id(st: &IslandState) -> Option<i64> {
+        st.alert_record().map(|r| r.id)
+    }
+
+    #[test]
+    fn urgent_passes_dnd_and_stays_until_handled() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        st.dnd = true;
+        st.apply(IslandCommand::PushNotification(urgent(1)), t0);
+        st.tick(0.016, t0 + Duration::from_secs(3600));
+        assert_eq!(alert_id(&st), Some(1));
+        // Its short-lived sender leaving the bus does not take it away.
+        st.apply(
+            IslandCommand::NotificationGone {
+                server_id: 1,
+                closed: false,
+            },
+            t0,
+        );
+        assert_eq!(alert_id(&st), Some(1));
+        st.handle_hit_action(HitAction::FocusNotification(1), t0);
+        assert!(st.transient.is_none());
+    }
+
+    #[test]
+    fn urgent_returns_after_what_covered_it() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        st.apply(IslandCommand::PushNotification(urgent(1)), t0);
+        st.apply(IslandCommand::PushNotification(note(2, "chat")), t0);
+        assert_eq!(alert_id(&st), Some(2));
+        st.tick(0.016, t0 + Duration::from_secs(5));
+        assert_eq!(alert_id(&st), Some(1));
+        st.apply(
+            IslandCommand::NotificationGone {
+                server_id: 1,
+                closed: true,
+            },
+            t0,
+        );
+        assert!(st.transient.is_none(), "the app closed it");
+    }
+
+    #[test]
+    fn urgent_waits_for_fullscreen_to_end() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        st.apply(IslandCommand::SetFullscreen(true), t0);
+        st.apply(IslandCommand::PushNotification(urgent(1)), t0);
+        assert!(st.transient.is_none());
+        st.apply(IslandCommand::SetFullscreen(false), t0);
+        assert_eq!(alert_id(&st), Some(1));
+    }
+
+    #[test]
+    fn news_alert_again_but_progress_does_not() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        let with = |body: &str| NotificationRecord {
+            body: body.into(),
+            ..note(1, "chat")
+        };
+        st.apply(IslandCommand::PushNotification(with("Copiando 10 %")), t0);
+        st.tick(0.016, t0 + Duration::from_secs(5));
+        assert!(st.transient.is_none());
+        st.apply(IslandCommand::UpdateNotification(with("Copiando 55 %")), t0);
+        assert!(st.transient.is_none());
+        st.apply(
+            IslandCommand::UpdateNotification(with("Copia terminada")),
+            t0,
+        );
+        assert_eq!(alert_id(&st), Some(1));
+    }
+
+    #[test]
+    fn dismissing_tells_the_apps() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        for id in 1..=3 {
+            st.apply(IslandCommand::PushNotification(urgent(id)), t0);
+        }
+        st.handle_hit_action(HitAction::DismissNotification(3), t0);
+        assert_eq!(st.pending_notif_close, vec![3]);
+        assert_eq!(alert_id(&st), Some(2), "the next urgent one shows");
+        st.handle_hit_action(HitAction::ClearNotifications, t0);
+        assert_eq!(st.pending_notif_close, vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn folded_alert_opens_the_list_and_internal_one_its_text() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        for i in 1..=3 {
+            st.apply(IslandCommand::PushNotification(note(i, "chat")), t0);
+        }
+        let (cx, cy) = pill_center(&st);
+        st.apply(IslandCommand::LeftClick(cx, cy), t0);
+        assert_eq!(
+            (st.mode, st.active_tab, st.notif_open),
+            (IslandMode::Expanded, ExpandedTab::Notifications, None)
+        );
+        st.apply(IslandCommand::ToggleExpand, t0);
+        st.apply(IslandCommand::ShowNotification(2), t0);
+        assert_eq!((st.mode, st.notif_open), (IslandMode::Expanded, Some(2)));
+        st.apply(IslandCommand::Escape, t0);
+        assert_eq!(st.notif_open, None);
+    }
+
+    #[test]
+    fn wraps_words_within_limits() {
+        assert_eq!(wrap_words("uno dos tres", 7, 3), vec!["uno dos", "tres"]);
+        assert_eq!(wrap_words("abcdefgh ij", 4, 3), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(
+            wrap_words("uno dos tres cuatro", 7, 2),
+            vec!["uno dos", "tres…"]
+        );
+        assert_eq!(wrap_words("abcdefgh", 4, 1), vec!["abc…"]);
+        assert!(wrap_words("  ", 4, 2).is_empty());
+    }
+
+    #[test]
+    fn link_and_reply_buttons() {
+        let mut r = urgent(1);
+        r.link = Some("https://a.io".into());
+        r.reply_placeholder = Some("…".into());
+        r.actions = vec![
+            ("inline-reply".into(), "Reply".into()),
+            ("read".into(), "Leído".into()),
+        ];
+        let labels = |r: &NotificationRecord| -> Vec<String> {
+            let buttons = notification_buttons(r, |_| true);
+            buttons.into_iter().map(|b| b.label).collect()
+        };
+        assert_eq!(labels(&r), ["Responder", "Leído", "Abrir enlace"]);
+        r.server_id = None;
+        assert_eq!(labels(&r), ["Abrir enlace"]);
+    }
+
+    #[test]
+    fn reply_is_written_sent_and_cancelled() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        let mut r = urgent(1);
+        r.urgent = false;
+        r.reply_placeholder = Some("…".into());
+        st.apply(IslandCommand::PushNotification(r), t0);
+        st.handle_hit_action(HitAction::NotificationReply(1), t0);
+        st.tick(0.016, t0 + Duration::from_secs(60));
+        assert_eq!(alert_id(&st), Some(1), "stays while writing");
+        assert!(!st.apply(IslandCommand::SubmitInput, t0), "empty: not sent");
+        st.apply(IslandCommand::TextInput("voyy".into()), t0);
+        st.apply(IslandCommand::Backspace, t0);
+        // Another alert does not cover it.
+        st.apply(IslandCommand::PushNotification(note(2, "chat")), t0);
+        assert_eq!(alert_id(&st), Some(1));
+        st.apply(IslandCommand::SubmitInput, t0);
+        assert!(matches!(
+            &st.pending_notif_action,
+            Some((_, PendingNotifAction::Reply { server_id: 1, text })) if text == "voy"
+        ));
+        assert!(st.reply.is_none());
+
+        st.pending_notif_action = None;
+        st.handle_hit_action(HitAction::NotificationReply(1), t0);
+        st.apply(IslandCommand::TextInput("no".into()), t0);
+        st.apply(IslandCommand::Escape, t0);
+        assert!(st.reply.is_none() && st.pending_notif_action.is_none());
+
+        st.handle_hit_action(HitAction::NotificationReply(1), t0);
+        st.apply(
+            IslandCommand::NotificationGone {
+                server_id: 1,
+                closed: false,
+            },
+            t0,
+        );
+        assert!(st.reply.is_none(), "nobody left to receive it");
     }
 }

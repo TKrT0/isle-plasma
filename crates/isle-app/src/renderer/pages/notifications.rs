@@ -1,7 +1,10 @@
 //! Notifications tab (recent notification cards).
 
 use super::*;
-use isle_core::{NOTIFICATION_PAGE_ROWS, NotifButton, notification_buttons};
+use isle_core::{
+    NOTIFICATION_PAGE_ROWS, NotifButton, NotificationRecord, OPEN_LINES, TrayIcon,
+    notification_buttons,
+};
 
 /// Horizontal padding inside a notification button and gap between buttons.
 const NOTIF_BTN_PAD: f32 = 10.0;
@@ -66,6 +69,179 @@ impl Renderer {
             });
             x += bw + NOTIF_BTN_GAP;
         }
+    }
+
+    /// Draws `icon` centred on (`cx`, `cy`), `size` logical px wide. False if there is none.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::renderer) fn draw_icon_at(
+        &mut self,
+        pixmap: &mut Pixmap,
+        icon: &TrayIcon,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        alpha: f32,
+        scale: f32,
+    ) -> bool {
+        let px = (size * scale).round().max(1.0) as u32;
+        let Some(image) = self.tray_icons.get(icon, px) else {
+            return false;
+        };
+        pixmap.draw_pixmap(
+            ((cx - size * 0.5) * scale).round() as i32,
+            ((cy - size * 0.5) * scale).round() as i32,
+            image.as_ref(),
+            &tiny_skia::PixmapPaint {
+                opacity: alpha.clamp(0.0, 1.0),
+                ..Default::default()
+            },
+            Transform::identity(),
+            None,
+        );
+        true
+    }
+
+    /// Icon of the app behind a notification: the one it sent, or its desktop entry's.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::renderer) fn draw_app_icon(
+        &mut self,
+        pixmap: &mut Pixmap,
+        record: Option<&NotificationRecord>,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        alpha: f32,
+        scale: f32,
+    ) -> bool {
+        let Some(record) = record else {
+            return false;
+        };
+        if self.draw_icon_at(pixmap, &record.icon, cx, cy, size, alpha, scale) {
+            return true;
+        }
+        // ponytail: assumes the icon is named after the entry (nearly always); read `Icon=`
+        // from the .desktop file if an app shows the bell instead.
+        let Some(name) = record
+            .desktop_entry
+            .as_deref()
+            .and_then(crate::windows::valid_desktop_entry)
+        else {
+            return false;
+        };
+        let named = TrayIcon::Named {
+            name: name.to_string(),
+            theme_path: String::new(),
+        };
+        self.draw_icon_at(pixmap, &named, cx, cy, size, alpha, scale)
+    }
+
+    /// One notification with its whole text, in place of the list. A click goes back.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_open_notification(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        n: &NotificationRecord,
+        lines: &[String],
+        x: f32,
+        y: f32,
+        w: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let h = 110.0;
+        hits.cards.push((x, y, w, h));
+        if let Some(p) = rounded_rect_path(x * scale, y * scale, w * scale, h * scale, 12.0 * scale)
+        {
+            let bg = theme.glass_card;
+            fill_path(pixmap, &p, bg.with_alpha((bg.a as f32 / 255.0) * alpha));
+        }
+        if !self.draw_app_icon(pixmap, Some(n), x + 21.0, y + 21.0, 22.0, alpha, scale) {
+            self.draw_cached_icon(
+                pixmap,
+                CachedIconId::Bell,
+                (x + 21.0) * scale,
+                (y + 21.0) * scale,
+                12.5 * scale,
+                Rgba::rgb(255, 255, 255).with_alpha(alpha),
+            );
+        }
+        let title = if n.summary.is_empty() {
+            &n.app
+        } else {
+            &n.summary
+        };
+        self.draw_text(
+            pixmap,
+            &truncate(title, 56),
+            x + 42.0,
+            y + 9.0,
+            12.2,
+            true,
+            theme.text_primary.with_alpha(alpha),
+            scale,
+        );
+        self.draw_text(
+            pixmap,
+            &n.time_label,
+            x + w - 44.0,
+            y + 10.0,
+            10.8,
+            false,
+            theme.text_secondary.with_alpha(0.72 * alpha),
+            scale,
+        );
+        let first = state
+            .notif_scroll
+            .min(lines.len().saturating_sub(OPEN_LINES));
+        for (i, line) in lines.iter().skip(first).take(OPEN_LINES).enumerate() {
+            self.draw_text(
+                pixmap,
+                line,
+                x + 42.0,
+                y + 27.0 + i as f32 * 14.0,
+                11.5,
+                false,
+                theme.text_secondary.with_alpha(0.86 * alpha),
+                scale,
+            );
+        }
+        let more = lines.len().saturating_sub(first + OPEN_LINES);
+        if more > 0 {
+            self.draw_text(
+                pixmap,
+                &format!("+{more} líneas"),
+                x + w - 80.0,
+                y + 88.0,
+                10.8,
+                false,
+                theme.text_secondary.with_alpha(0.72 * alpha),
+                scale,
+            );
+        }
+        let buttons = notification_buttons(n, |p| std::path::Path::new(p).exists());
+        let widths = self.notif_button_widths(&buttons, scale);
+        self.draw_notif_buttons(
+            pixmap,
+            state,
+            hits,
+            &buttons,
+            &widths,
+            x + 42.0,
+            y + 86.0,
+            20.0,
+            alpha,
+            scale,
+        );
+        hits.targets.push(HitTarget {
+            x,
+            y,
+            width: w,
+            height: h,
+            action: HitAction::CloseNotification,
+        });
     }
 
     /// 1:1 replica of `notifications.webp`:
@@ -220,6 +396,13 @@ impl Renderer {
         let card_gap = 6.0;
         let start_y = y + 32.0;
 
+        if let Some((n, lines)) = state.open_notification() {
+            self.draw_open_notification(
+                pixmap, state, hits, n, &lines, x, start_y, w, alpha, scale,
+            );
+            return;
+        }
+
         let total = state.recent_notifications.len();
         let first = state
             .notif_scroll
@@ -286,23 +469,33 @@ impl Renderer {
             // 22×22 rounded icon tile (exact .isle-notification-glyph)
             let tile_x = x + 10.0;
             let tile_y = cy + 10.0;
-            if let Some(tp) = rounded_rect_path(
-                tile_x * scale,
-                tile_y * scale,
-                22.0 * scale,
-                22.0 * scale,
-                6.0 * scale,
-            ) {
-                fill_path(pixmap, &tp, theme.signal_blue.with_alpha(0.32 * alpha));
-            }
-            self.draw_cached_icon(
+            if !self.draw_app_icon(
                 pixmap,
-                CachedIconId::Bell,
-                (tile_x + 11.0) * scale,
-                (tile_y + 11.0) * scale,
-                12.5 * scale,
-                Rgba::rgb(255, 255, 255).with_alpha(alpha),
-            );
+                Some(n),
+                tile_x + 11.0,
+                tile_y + 11.0,
+                22.0,
+                alpha,
+                scale,
+            ) {
+                if let Some(tp) = rounded_rect_path(
+                    tile_x * scale,
+                    tile_y * scale,
+                    22.0 * scale,
+                    22.0 * scale,
+                    6.0 * scale,
+                ) {
+                    fill_path(pixmap, &tp, theme.signal_blue.with_alpha(0.32 * alpha));
+                }
+                self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::Bell,
+                    (tile_x + 11.0) * scale,
+                    (tile_y + 11.0) * scale,
+                    12.5 * scale,
+                    Rgba::rgb(255, 255, 255).with_alpha(alpha),
+                );
+            }
 
             let title = if n.summary.is_empty() {
                 truncate(&n.app, 42)
