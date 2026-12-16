@@ -7,7 +7,7 @@ use isle_core::{
     CANVAS_HEIGHT, CANVAS_WIDTH, Config, ControlAction, Desktop, ExpandedTab, KdeActivity,
     TrayAction, TrayMenu, WorkspaceView, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
     LayerKind, PillRect, PositionAnchor, PositionConfig, ResolvedTheme, NotificationMutation, NotificationRecord, NotificationStore, TaskMutation, TaskStore,
-    TransientEvent, load_local_ics_event_days, FileOp, PendingNotifAction,
+    TransientEvent, load_local_ics_event_days, FileOp, PendingNotifAction, PermissionAnswer,
 };
 use isle_integrations::{
     AgyUsageController, AsyncPipeIo, AudioController, ClipboardController, ControlController, TrayController, EventSink, NotifyController,
@@ -125,7 +125,31 @@ struct PendingInvoke {
     deadline: Instant,
 }
 
+/// What agy's terminal notification says when it asks for a permission.
+const AGY_ASKS: &str = "Antigravity CLI needs tool confirmation";
+
+/// An agent's hook waiting on its socket for the answer to a permission.
+struct WaitingHook {
+    id: u64,
+    session: String,
+    stream: std::os::unix::net::UnixStream,
+    /// Notices the hook leaving: answered in its terminal, or the agent was stopped.
+    watch: RegistrationToken,
+    pids: Vec<u32>,
+}
+
+/// An agent's later reminder of a question already shown is dropped this long.
+const ASKED_MEMORY: Duration = Duration::from_secs(130);
+
 pub struct IsleApp {
+    waiting_hooks: Vec<WaitingHook>,
+    next_permission_id: u64,
+    /// The window each agent session was last written to from.
+    session_windows: HashMap<String, u32>,
+    /// Sessions whose question was shown, and when.
+    asked: HashMap<String, Instant>,
+    /// Agents (as they name themselves) whose hooks work: their terminal alerts repeat them.
+    hooked_agents: Vec<&'static str>,
     activation: Option<ActivationState>,
     pending_invoke: Option<PendingInvoke>,
     /// Serial of the last click on the island, which authorizes the token.
@@ -199,7 +223,6 @@ pub struct IsleApp {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
     has_keyboard_focus: bool,
-    release_focus_pending: bool,
 
     exit: bool,
     closed_by_compositor: bool,
@@ -300,8 +323,6 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         bg_effect: bg_effect_manager.as_ref(),
         qh: &qh,
     };
-    // After the first configure the pill switches to OnDemand keyboard focus so clicking it
-    // grants focus immediately (Esc + click-outside collapse).
     let island = IslandSurface::create(
         &surface_globals,
         SurfaceKind::Island,
@@ -424,13 +445,17 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         keyboard: None,
         modifiers: Modifiers::default(),
         has_keyboard_focus: false,
-        release_focus_pending: false,
         exit: false,
         closed_by_compositor: false,
         last_frame_instant: Instant::now(),
         last_clock_key: (99, 99),
         loop_handle: loop_handle.clone(),
         activation: ActivationState::bind(&globals, &qh).ok(),
+        waiting_hooks: Vec::new(),
+        next_permission_id: 1,
+        session_windows: HashMap::new(),
+        asked: HashMap::new(),
+        hooked_agents: Vec::new(),
         pending_invoke: None,
         click_serial: None,
         timer_token: None,
@@ -494,14 +519,15 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
                     Generic::new(listener, Interest::READ, Mode::Level),
                     move |_, listener, app| {
                         while let Ok((stream, _)) = listener.accept() {
-                            if let Some(req) = crate::ipc::read_request(stream) {
+                            if let Some(req) = crate::ipc::read_request(&stream) {
                                 if let Some(tab) = req.open.as_deref() {
                                     if let Some(tab) = crate::ipc::tab_by_name(tab) {
                                         app.apply_command(IslandCommand::OpenTab(tab), &qh_ipc);
                                     }
                                     continue;
                                 }
-                                if req.quiet_if_terminal && app.terminal_in_front() {
+                                if req.agent.is_some() {
+                                    app.on_agent(req, stream, &qh_ipc);
                                     continue;
                                 }
                                 app.push_notification(
@@ -589,9 +615,6 @@ fn apply_layer_position(
 impl IsleApp {
     fn desired_maintenance_delay(&self, now: Instant) -> Duration {
         let mut delay = self.state.next_maintenance_delay(now);
-        if self.release_focus_pending {
-            delay = delay.min(Duration::from_millis(50));
-        }
         if let Some(at) = self.collapse_check_at {
             delay = delay.min(at.saturating_duration_since(now));
         }
@@ -839,7 +862,20 @@ impl IsleApp {
             SystemEvent::Battery { status, show_osd } => {
                 self.apply_command(IslandCommand::UpdateBattery { status, show_osd }, qh);
             }
-            SystemEvent::Notification { record, replaces } => {
+            SystemEvent::Notification {
+                mut record,
+                replaces,
+            } => {
+                if self.repeats_agent_alert(&record) {
+                    if let Some(id) = record.server_id {
+                        self.notify.close(id);
+                    }
+                    return;
+                }
+                if record.body.contains(AGY_ASKS) || record.summary.contains(AGY_ASKS) {
+                    record.summary = "Antigravity".into();
+                    record.body = "Necesita tu permiso".into();
+                }
                 self.last_notification = Some((
                     Instant::now(),
                     record.app.clone(),
@@ -928,13 +964,6 @@ impl IsleApp {
             }
         }
 
-        // After releasing keyboard focus on Esc/collapse, restore OnDemand so the next click grabs focus cleanly.
-        if self.release_focus_pending && !self.has_keyboard_focus {
-            self.release_focus_pending = false;
-            self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
-            self.island.wl_surface().commit();
-        }
-
         let dt = now.duration_since(self.last_frame_instant).as_secs_f32();
         self.last_frame_instant = now;
         let dirty = self.state.tick(dt, now);
@@ -958,9 +987,12 @@ impl IsleApp {
         let now = Instant::now();
         // Open = the keyboard is the island's: expanded, or writing a reply.
         let was_expanded = self.state.mode == IslandMode::Expanded || self.state.reply.is_some();
-        // A click gives the island the keyboard; hand it back if nothing needs it.
-        let clicked = matches!(cmd, IslandCommand::LeftClick(..));
         if self.state.apply(cmd, now) {
+            // First, so that whatever the command opens or focuses wins.
+            if was_expanded && self.state.mode != IslandMode::Expanded && self.state.reply.is_none()
+            {
+                self.return_focus();
+            }
             if let Some(clip_id) = self.state.pending_clipboard_select.take() {
                 self.activate_clipboard_item(clip_id, qh);
             }
@@ -979,6 +1011,9 @@ impl IsleApp {
             }
             if let Some(record) = self.state.pending_focus.take() {
                 self.go_to_notification(&record, qh);
+            }
+            for (id, answer) in std::mem::take(&mut self.state.pending_permissions) {
+                self.answer_permission(id, answer);
             }
             for server_id in std::mem::take(&mut self.state.pending_notif_close) {
                 self.notify.close(server_id);
@@ -1021,33 +1056,22 @@ impl IsleApp {
 
             let is_expanded = self.state.mode == IslandMode::Expanded || self.state.reply.is_some();
             if was_expanded && !is_expanded {
-                // Never keep the exclusive grab of an opening that never got focus: a
-                // collapsed island holding every key press would freeze the keyboard.
-                if self.island_grab_pending {
-                    self.island_grab_pending = false;
-                    self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
-                }
+                // Closed, the island never takes the keyboard, so clicking an alert does not
+                // steal it.
+                self.island_grab_pending = false;
+                self.set_kbd_interactivity(KeyboardInteractivity::None);
                 // Opened from the status pill: hand its keyboard focus back too.
                 self.collapse_check_at = None;
                 self.release_status_focus();
-            }
-            if (was_expanded || clicked) && !is_expanded && self.has_keyboard_focus {
-                // Temporarily drop keyboard interactivity to None so KWin immediately restores focus
-                // to the previously active desktop window.
-                self.set_kbd_interactivity(KeyboardInteractivity::None);
-                self.release_focus_pending = true;
             } else if is_expanded
                 && !was_expanded
                 && !self.has_keyboard_focus
                 && !self.opening_from_status
             {
-                // Opened without a click on it (status pill, `isle open`): take focus so Esc
-                // and a click elsewhere close it as usual.
-                self.release_focus_pending = false;
+                // Take focus so Esc and a click elsewhere close it.
                 self.island_grab_pending = true;
                 self.set_kbd_interactivity(KeyboardInteractivity::Exclusive);
             } else if is_expanded && !self.island_grab_pending {
-                self.release_focus_pending = false;
                 self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
             }
 
@@ -1662,7 +1686,11 @@ impl IsleApp {
                     record.desktop_entry.as_deref(),
                     &record.app,
                 );
-                let rank = crate::windows::window_rank(w.pid, record.sender_pid, score);
+                let rank = if record.sender_window == Some(*key) {
+                    u8::MAX
+                } else {
+                    crate::windows::window_rank(w.pid, record.sender_pid, score)
+                };
                 (rank, w.last_active, *key, win)
             })
             .filter(|(rank, ..)| *rank > 0)
@@ -1682,36 +1710,256 @@ impl IsleApp {
         }
     }
 
-    /// A window started demanding attention: show it like a notification, unless the
-    /// user excluded the app or the same app has just sent a real notification.
+    /// The windows an agent may be in: the one you last wrote to it from, else those of the
+    /// process it runs under. Empty when it cannot be told (tmux…).
+    fn agent_windows(&self, session: &str, pids: &[u32]) -> Vec<u32> {
+        if let Some(key) = self.session_windows.get(session)
+            && self.tracked_windows.contains_key(key)
+        {
+            return vec![*key];
+        }
+        self.tracked_windows
+            .iter()
+            .filter(|(_, (_, w))| w.pid.is_some_and(|p| pids.contains(&p)))
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    /// The one to go to: the last used of its windows, or of all terminals.
+    fn agent_window(&self, session: &str, pids: &[u32]) -> Option<u32> {
+        let own = self.agent_windows(session, pids);
+        self.tracked_windows
+            .iter()
+            .filter(|(key, (_, w))| own.contains(key) || (own.is_empty() && is_terminal(&w.app_id)))
+            .max_by_key(|(_, (_, w))| w.last_active)
+            .map(|(key, _)| *key)
+    }
+
+    /// You are already looking at the agent: its window is active (or, if it cannot be
+    /// told, any terminal is).
+    fn agent_in_front(&self, session: &str, pids: &[u32]) -> bool {
+        let own = self.agent_windows(session, pids);
+        if own.is_empty() {
+            return self.terminal_in_front();
+        }
+        own.iter().any(|key| self.tracked_windows[key].1.active)
+    }
+
+    /// You have just written to this session: remembers the active window as its own.
+    fn remember_session(&mut self, session: String, pids: &[u32]) {
+        let own = self.agent_windows("", pids);
+        let active = self
+            .tracked_windows
+            .iter()
+            .find(|(key, (_, w))| {
+                w.active && (own.contains(key) || (own.is_empty() && is_terminal(&w.app_id)))
+            })
+            .map(|(key, _)| *key);
+        if let Some(key) = active {
+            let open = &self.tracked_windows;
+            self.session_windows.retain(|_, k| open.contains_key(k));
+            self.session_windows.insert(session, key);
+        }
+    }
+
+    /// An alert or a permission from an agent's hook. Dropping `stream` is "no decision".
+    fn on_agent(
+        &mut self,
+        req: crate::ipc::NotifyRequest,
+        stream: std::os::unix::net::UnixStream,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(call) = req.agent else { return };
+        let name = match req.app.as_deref() {
+            Some("Claude Code") => Some("Claude Code"),
+            Some("Codex") => Some("Codex"),
+            Some("Antigravity") => Some("Antigravity"),
+            _ => None,
+        };
+        if let Some(name) = name
+            && !self.hooked_agents.contains(&name)
+        {
+            self.hooked_agents.push(name);
+        }
+        let reminder = !call.asking && req.body.contains("permiso");
+        if !call.asking && !reminder {
+            // The session moved on: what it asked was answered elsewhere, and Claude Code
+            // leaves the hook of an answered question running.
+            let answered: Vec<u64> = self
+                .waiting_hooks
+                .iter()
+                .filter(|h| h.session == call.session)
+                .map(|h| h.id)
+                .collect();
+            self.dismiss_permissions(&answered, qh);
+        }
+        if call.prompted {
+            self.remember_session(call.session, &call.pids);
+            return;
+        }
+        if self.agent_in_front(&call.session, &call.pids) {
+            return;
+        }
+        let now = Instant::now();
+        self.asked
+            .retain(|_, at| now.duration_since(*at) < ASKED_MEMORY);
+        if reminder && self.asked.contains_key(&call.session) {
+            return;
+        }
+        let window = self.agent_window(&call.session, &call.pids);
+        let icon = match window.map(|key| &self.tracked_windows[&key].1.app_id) {
+            Some(app_id) if !app_id.is_empty() => isle_core::TrayIcon::Named {
+                name: app_id.clone(),
+                theme_path: String::new(),
+            },
+            _ => isle_core::TrayIcon::None,
+        };
+        let silenced = self.state.dnd
+            || (self.state.fullscreen_hidden && self.state.config.general.hide_on_fullscreen);
+        if let Some(p) = call.permission {
+            if silenced || !self.state.config.modules.notifications {
+                return;
+            }
+            let id = self.next_permission_id;
+            let Some(watch) = self.watch_hook(id, &stream, qh) else {
+                return;
+            };
+            self.next_permission_id += 1;
+            self.asked.insert(call.session.clone(), now);
+            self.waiting_hooks.push(WaitingHook {
+                id,
+                session: call.session,
+                stream,
+                watch,
+                pids: call.pids,
+            });
+            let ask = isle_core::PermissionAsk {
+                id,
+                title: req.title,
+                verb: p.verb,
+                detail: p.detail,
+                complete: p.complete,
+                icon,
+            };
+            self.apply_command(IslandCommand::AskPermission(ask), qh);
+            return;
+        }
+        if call.asking && !silenced {
+            self.asked.insert(call.session, now);
+        }
+        let draft = NotificationRecord {
+            app: req.app.unwrap_or_default(),
+            summary: req.title,
+            body: req.body,
+            sender_window: window,
+            icon,
+            ..Default::default()
+        };
+        self.push_record(draft, false, qh);
+    }
+
+    /// Withdraws permission `id` when its hook closes the connection.
+    fn watch_hook(
+        &self,
+        id: u64,
+        stream: &std::os::unix::net::UnixStream,
+        qh: &QueueHandle<Self>,
+    ) -> Option<RegistrationToken> {
+        stream.set_nonblocking(true).ok()?;
+        let source = Generic::new(stream.try_clone().ok()?, Interest::READ, Mode::Level);
+        let qh = qh.clone();
+        self.loop_handle
+            .insert_source(source, move |_, _, app| {
+                // The hook sends nothing more: readable means it is gone.
+                app.waiting_hooks.retain(|h| h.id != id);
+                app.apply_command(IslandCommand::WithdrawPermission(id), &qh);
+                Ok(PostAction::Remove)
+            })
+            .ok()
+    }
+
+    fn answer_permission(&mut self, id: u64, answer: PermissionAnswer) {
+        use std::io::Write;
+        let Some(at) = self.waiting_hooks.iter().position(|h| h.id == id) else {
+            return;
+        };
+        let mut hook = self.waiting_hooks.remove(at);
+        self.loop_handle.remove(hook.watch);
+        let word = match answer {
+            PermissionAnswer::Allow => crate::ipc::ALLOW,
+            PermissionAnswer::Deny => crate::ipc::DENY,
+            PermissionAnswer::Terminal | PermissionAnswer::Dismiss => "",
+        };
+        if !word.is_empty()
+            && let Err(err) = writeln!(hook.stream, "{word}")
+        {
+            warn!("the agent did not get the answer: {err}");
+        }
+        if answer == PermissionAnswer::Terminal {
+            let target = NotificationRecord {
+                sender_window: self.agent_window(&hook.session, &hook.pids),
+                ..Default::default()
+            };
+            self.focus_notification_window(&target);
+        }
+    }
+
+    /// Hands back to their terminals the permissions you are already looking at there, and
+    /// all of them when a fullscreen window hides the island.
+    fn release_permissions(&mut self, qh: &QueueHandle<Self>) {
+        if self.waiting_hooks.is_empty() {
+            return;
+        }
+        let hidden = self.state.fullscreen_hidden && self.state.config.general.hide_on_fullscreen;
+        let seen: Vec<u64> = self
+            .waiting_hooks
+            .iter()
+            .filter(|h| hidden || self.agent_in_front(&h.session, &h.pids))
+            .map(|h| h.id)
+            .collect();
+        self.dismiss_permissions(&seen, qh);
+    }
+
+    fn dismiss_permissions(&mut self, ids: &[u64], qh: &QueueHandle<Self>) {
+        for &id in ids {
+            self.answer_permission(id, PermissionAnswer::Dismiss);
+            self.apply_command(IslandCommand::WithdrawPermission(id), qh);
+        }
+    }
+
+    /// A terminal's notification about an agent: noise while you look at that window, and
+    /// when the agent's own hooks already tell the same. agy's prompts have no hook.
+    fn repeats_agent_alert(&self, record: &NotificationRecord) -> bool {
+        let sender = record.desktop_entry.as_deref().unwrap_or(&record.app);
+        if !is_terminal(sender) {
+            return false;
+        }
+        let text = format!("{} {}", record.summary, record.body);
+        let Some(agent) = ["Claude Code", "Codex", "Antigravity"]
+            .into_iter()
+            .find(|a| text.contains(a))
+        else {
+            return false;
+        };
+        // With several windows in one process, which one it is cannot be told: show it.
+        let windows = record
+            .sender_pid
+            .map(|pid| self.agent_windows("", &[pid]))
+            .unwrap_or_default();
+        let in_front = matches!(windows[..], [key] if self.tracked_windows[&key].1.active);
+        in_front || (self.hooked_agents.contains(&agent) && !text.contains(AGY_ASKS))
+    }
+
     /// A terminal (or an editor with one) is the active window: an agent's alert would tell
     /// you what you are already looking at.
     fn terminal_in_front(&self) -> bool {
-        const TERMINALS: [&str; 12] = [
-            "kitty",
-            "konsole",
-            "alacritty",
-            "foot",
-            "wezterm",
-            "ghostty",
-            "yakuake",
-            "terminator",
-            "tilix",
-            "xterm",
-            "code",
-            "cursor",
-        ];
-        self.tracked_windows.values().any(|(_, w)| {
-            w.active && {
-                let id = w.app_id.to_ascii_lowercase();
-                let tail = id.rsplit('.').next().unwrap_or(&id);
-                TERMINALS
-                    .iter()
-                    .any(|t| tail == *t || tail.starts_with(&format!("{t}-")))
-            }
-        })
+        self.tracked_windows
+            .values()
+            .any(|(_, w)| w.active && is_terminal(&w.app_id))
     }
 
+    /// A window started demanding attention: show it like a notification, unless the
+    /// user excluded the app or the same app has just sent a real notification.
     fn on_window_attention(&mut self, app_id: String, title: String, qh: &QueueHandle<Self>) {
         let cfg = &self.state.config.notifications;
         if !cfg.window_attention
@@ -1822,6 +2070,40 @@ impl IsleApp {
             .sync_blur_region(&self.compositor_state, &[pill], want_blur, animating);
     }
 
+    /// Windows not minimized, on the current desktop and activity.
+    fn windows_in_view(&self) -> impl Iterator<Item = &(OrgKdePlasmaWindow, TrackedWindow)> {
+        let desktop = self
+            .desktops
+            .iter()
+            .find(|(_, d)| d.active)
+            .map(|(_, d)| &d.id);
+        let activity = &self.state.workspaces.current_activity;
+        self.tracked_windows.values().filter(move |(_, w)| {
+            !w.minimized
+                && (w.on_all_desktops
+                    || w.desktops.is_empty()
+                    || desktop.is_none_or(|d| w.desktops.contains(d)))
+                && (w.activities.is_empty()
+                    || activity.is_empty()
+                    || w.activities.contains(activity))
+        })
+    }
+
+    /// Closing with the keyboard still here (Esc): KWin leaves it on the closed island, so
+    /// the last window used on this desktop gets it back.
+    fn return_focus(&self) {
+        if !self.has_keyboard_focus && !self.status_has_focus {
+            return;
+        }
+        let last = self
+            .windows_in_view()
+            .filter(|(_, w)| w.last_active.is_some())
+            .max_by_key(|(_, w)| w.last_active);
+        if let Some((win, _)) = last {
+            win.set_state(PLASMA_STATE_ACTIVE, PLASMA_STATE_ACTIVE);
+        }
+    }
+
     fn recompute_fullscreen(&mut self, qh: &QueueHandle<Self>) {
         let any_active_fs = self
             .tracked_windows
@@ -1860,24 +2142,8 @@ impl IsleApp {
         let Some((ow, _)) = info.logical_size else {
             return;
         };
-        let active_desktop = self
-            .desktops
-            .iter()
-            .find(|(_, d)| d.active)
-            .map(|(_, d)| &d.id);
-        let activity = &self.state.workspaces.current_activity;
         let windows: Vec<RectI32> = self
-            .tracked_windows
-            .values()
-            .filter(|(_, w)| {
-                !w.minimized
-                    && (w.on_all_desktops
-                        || w.desktops.is_empty()
-                        || active_desktop.is_none_or(|d| w.desktops.contains(d)))
-                    && (w.activities.is_empty()
-                        || activity.is_empty()
-                        || w.activities.contains(activity))
-            })
+            .windows_in_view()
             .filter_map(|(_, w)| w.geometry)
             .map(|(x, y, width, height)| RectI32 {
                 x: x - ox,
@@ -2355,11 +2621,7 @@ impl LayerShellHandler for IsleApp {
             self.draw_status(qh);
             return;
         }
-        let first = !self.island.configured;
         self.island.configured = true;
-        if first {
-            self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
-        }
         self.draw(qh);
     }
 }
@@ -2705,11 +2967,6 @@ impl KeyboardHandler for IsleApp {
             debug!("keyboard focus left isle (click outside)");
             if self.state.mode == IslandMode::Expanded || self.state.reply.is_some() {
                 self.apply_command(IslandCommand::Escape, qh);
-            }
-            if self.release_focus_pending {
-                self.release_focus_pending = false;
-                self.set_kbd_interactivity(KeyboardInteractivity::OnDemand);
-                self.island.wl_surface().commit();
             }
         } else if let Some(status) = &mut self.status
             && status.is(surface)
@@ -3065,6 +3322,7 @@ impl Dispatch<OrgKdePlasmaWindow, u32> for IsleApp {
                 }
                 state.recompute_fullscreen(qh);
                 state.recompute_coverage(qh);
+                state.release_permissions(qh);
                 if let Some((app_id, title)) = attention {
                     state.on_window_attention(app_id, title, qh);
                 }
@@ -3295,6 +3553,29 @@ fn island_canvas_x(pos: &PositionConfig, output_w: i32) -> i32 {
         }
         _ => (output_w - CANVAS_WIDTH as i32) / 2,
     }
+}
+
+/// Terminals, and editors that have one.
+fn is_terminal(app_id: &str) -> bool {
+    const TERMINALS: [&str; 12] = [
+        "kitty",
+        "konsole",
+        "alacritty",
+        "foot",
+        "wezterm",
+        "ghostty",
+        "yakuake",
+        "terminator",
+        "tilix",
+        "xterm",
+        "code",
+        "cursor",
+    ];
+    let id = app_id.to_ascii_lowercase();
+    let tail = id.rsplit('.').next().unwrap_or(&id);
+    TERMINALS
+        .iter()
+        .any(|t| tail == *t || tail.starts_with(&format!("{t}-")))
 }
 
 /// A command in its own systemd scope: an app opened from the island must not live in

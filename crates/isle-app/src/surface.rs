@@ -101,8 +101,7 @@ impl IslandSurface {
             globals
                 .layer_shell
                 .create_layer_surface(qh, surface, layer, Some(namespace), None);
-        // Start with None so KWin never steals focus on startup/autostart; the app switches
-        // to OnDemand after the first configure.
+        // Start with None so KWin never gives it focus on its own; the app asks when needed.
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_size(width, height);
 

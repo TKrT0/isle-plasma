@@ -47,7 +47,14 @@ El lenguaje visual (*frosted glass* con borde especular, dimensiones `600×216` 
   - **Bandeja del sistema** en la píldora de estado: iconos de las apps (Discord, Steam, actualizadores…) con su menú; clic derecho abre el menú, clic izquierdo activa la app.
   - **Pestaña Control:** Wi-Fi, Bluetooth, No molestar, luz nocturna, perfil de energía y micrófono (clic derecho abre su página de Ajustes), deslizadores de volumen y brillo, y batería. `isle open control` la abre o cierra: asígnalo a un atajo global en Ajustes del sistema → Atajos.
   - **`isle notify`** para scripts, compilaciones y hooks: `isle notify --app cargo "Compilación terminada" "28 pruebas en verde"` (socket `$XDG_RUNTIME_DIR/isle.sock`, modo 0600).
-  - **Avisos de agentes de IA:** `isle hooks install` añade los hooks de isle a Claude Code (`~/.claude/settings.json`: permiso pedido y turno terminado), Codex (`~/.codex/hooks.json`) y Antigravity (`~/.gemini/config/hooks.json`, `Stop`), solo para los que estén instalados; `isle hooks remove` quita solo las entradas de isle. Cada hook ejecuta `isle agent-hook <agente>`, que avisa en la isla y sale al instante (si isle no corre, no pasa nada). Con una terminal como ventana activa no avisa: ya estás mirando al agente. Solo avisa; el permiso se sigue dando en la terminal.
+  - **Agentes de IA:** `isle hooks install` añade los hooks de isle a Claude Code (`~/.claude/settings.json`), Codex (`~/.codex/hooks.json`; después hay que aceptarlos con `/hooks`) y Antigravity (`~/.gemini/config/hooks.json`, más `notifications` en `~/.gemini/antigravity-cli/settings.json`), solo para los que estén instalados; `isle hooks remove` los quita.
+    - **Permisos de Claude Code y Codex:** la isla muestra el comando literal con **Permitir**, **Denegar** e **Ir a la terminal**. Si no cabe, hay que bajar con la rueda hasta el final para que aparezca Permitir. Sin respuesta en 110 s, o si isle no corre, decide la terminal como siempre: el silencio nunca aprueba.
+    - **Antigravity** avisa cuando necesita tu permiso; se responde en su terminal.
+    - Tocar cualquier aviso lleva a la ventana de esa sesión. Con ella delante no se avisa.
+    - **Al instalar Codex** (hasta ahora solo tiene pruebas automáticas):
+      1. Abre Codex una vez, para que exista `~/.codex`, y ejecuta `isle hooks install`.
+      2. En Codex, escribe `/hooks` y acepta los de isle. Hay que repetirlo si cambian.
+      3. Pide algo que necesite permiso y cambia a otra ventana: debe salir con **Permitir** y **Denegar**. Codex no muestra su pregunta en la terminal mientras la isla espera; vuelve al pulsar **Ir a la terminal**, al ponerla delante o a los 110 s.
 - **Ventanas (`[general]`):**
   - `window_mode = "dodge"` (por defecto): una píldora tapada por una ventana se reduce a una línea pegada al borde; con el cursor encima asoma.
   - `window_mode = "panel"`: reserva una franja de `panel_height` px arriba (las ventanas maximizadas empiezan debajo); cuando una ventana la alcanza, las píldoras se funden en un panel difuminado de lado a lado, y sin ventana vuelven las píldoras.

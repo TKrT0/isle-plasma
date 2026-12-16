@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Largest request accepted from a client.
-const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyRequest {
@@ -27,11 +27,38 @@ pub struct NotifyRequest {
     /// Tab to open instead of notifying (`isle open`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
-    /// Agent alerts: say nothing while a terminal is the active window (you are already
-    /// looking at the agent).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub quiet_if_terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentCall>,
 }
+
+/// Where an agent's alert comes from, and the permission it waits for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCall {
+    pub session: String,
+    /// The hook's ancestors, nearest first: one of them is the terminal's process.
+    pub pids: Vec<u32>,
+    /// The agent is asking something right now (not a reminder of it).
+    #[serde(default)]
+    pub asking: bool,
+    /// No alert: you have just written to the agent, so its window is the active one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<Permission>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Permission {
+    pub verb: String,
+    pub detail: String,
+    /// `detail` was not cut.
+    pub complete: bool,
+}
+
+/// How long a hook waits for an answer; its own timeout in the agent's config is longer.
+const ANSWER_WAIT: Duration = Duration::from_secs(110);
+pub const ALLOW: &str = "allow";
+pub const DENY: &str = "deny";
 
 pub fn socket_path() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("isle.sock"))
@@ -58,7 +85,7 @@ pub fn bind() -> std::io::Result<UnixListener> {
 
 /// Reads one request from an accepted client. A slow or silent client is cut off after
 /// a short timeout so it can never stall the event loop.
-pub fn read_request(stream: UnixStream) -> Option<NotifyRequest> {
+pub fn read_request(stream: &UnixStream) -> Option<NotifyRequest> {
     stream.set_nonblocking(false).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_millis(250)))
@@ -72,8 +99,29 @@ pub fn read_request(stream: UnixStream) -> Option<NotifyRequest> {
         .then_some(req)
 }
 
+/// Asks isle and waits for the answer: `Some(true)` to allow, `Some(false)` to deny.
+/// Anything else (isle closed, no answer in time) is no decision.
+pub fn ask(req: &NotifyRequest) -> Option<bool> {
+    read_answer(connect_and_send(req).ok()?, ANSWER_WAIT)
+}
+
+fn read_answer(stream: UnixStream, wait: Duration) -> Option<bool> {
+    stream.set_read_timeout(Some(wait)).ok()?;
+    let mut line = String::new();
+    BufReader::new(stream.take(64)).read_line(&mut line).ok()?;
+    match line.as_str() {
+        "allow\n" => Some(true),
+        "deny\n" => Some(false),
+        _ => None,
+    }
+}
+
 /// Client side of `isle notify`.
 pub fn send(req: &NotifyRequest) -> Result<(), String> {
+    connect_and_send(req).map(drop)
+}
+
+fn connect_and_send(req: &NotifyRequest) -> Result<UnixStream, String> {
     let path = socket_path().ok_or("XDG_RUNTIME_DIR no está definido")?;
     let mut stream = UnixStream::connect(&path).map_err(|_| {
         format!(
@@ -85,7 +133,8 @@ pub fn send(req: &NotifyRequest) -> Result<(), String> {
     line.push('\n');
     stream
         .write_all(line.as_bytes())
-        .map_err(|e| format!("no se pudo enviar a isle: {e}"))
+        .map_err(|e| format!("no se pudo enviar a isle: {e}"))?;
+    Ok(stream)
 }
 
 /// Parses `isle notify` arguments: `[--app APP] TITLE [BODY]`, or `--title/-t`,
@@ -215,13 +264,30 @@ mod tests {
             .write_all(b"{\"title\":\"Hola\",\"body\":\"mundo\"}\n")
             .unwrap();
         drop(client);
-        let req = read_request(server).unwrap();
+        let req = read_request(&server).unwrap();
         assert_eq!(req.title, "Hola");
         assert_eq!(req.body, "mundo");
 
         let (mut client, server) = UnixStream::pair().unwrap();
         client.write_all(b"not json\n").unwrap();
         drop(client);
-        assert!(read_request(server).is_none());
+        assert!(read_request(&server).is_none());
+    }
+
+    #[test]
+    fn only_a_whole_answer_decides() {
+        let answer = |sent: &[u8]| {
+            let (mut isle, hook) = UnixStream::pair().unwrap();
+            isle.write_all(sent).unwrap();
+            drop(isle);
+            read_answer(hook, Duration::from_millis(50))
+        };
+        assert_eq!(answer(b"allow\n"), Some(true));
+        assert_eq!(answer(b"deny\n"), Some(false));
+        for none in [&b""[..], b"allow", b"\n", b"allowed\n"] {
+            assert_eq!(answer(none), None);
+        }
+        let (_isle, hook) = UnixStream::pair().unwrap();
+        assert_eq!(read_answer(hook, Duration::from_millis(50)), None);
     }
 }

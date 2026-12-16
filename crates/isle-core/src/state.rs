@@ -192,6 +192,79 @@ pub struct NotificationRecord {
     pub reply_placeholder: Option<String>,
     /// Process that sent it, to find its exact window.
     pub sender_pid: Option<u32>,
+    /// Its exact window, when isle knows it (agents).
+    pub sender_window: Option<u32>,
+}
+
+/// An AI agent waiting for a permission, shown until someone decides.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PermissionAsk {
+    pub id: u64,
+    /// Agent and project: `Claude Code · isle`.
+    pub title: String,
+    /// What it wants to do: `Quiere ejecutar`.
+    pub verb: String,
+    /// The command or file, literal.
+    pub detail: String,
+    /// `detail` is all of it; otherwise it cannot be approved from here.
+    pub complete: bool,
+    pub icon: crate::tray::TrayIcon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionAnswer {
+    Allow,
+    Deny,
+    /// Leave it to the terminal, and go there.
+    Terminal,
+    /// Leave it to the terminal.
+    Dismiss,
+}
+
+/// Columns and lines of a permission alert, and its logical width.
+const PERMISSION_COLS: usize = 56;
+pub const PERMISSION_LINES: usize = 8;
+const PERMISSION_W: f32 = 460.0;
+/// A permission alert ignores clicks this long after it changes: it may appear right
+/// under a click meant for something else.
+const PERMISSION_GUARD: Duration = Duration::from_millis(500);
+
+/// Breaks `text` into lines of `cols` without altering it: spaces stay, and whatever
+/// could hide part of a command (control, bidirectional or zero-width characters) is
+/// spelled out.
+pub fn wrap_literal(text: &str, cols: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        let hidden = c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{e0000}'..='\u{e0fff}');
+        let piece = match c {
+            '\n' => "¶".to_string(),
+            _ if hidden => format!("\\u{{{:x}}}", c as u32),
+            _ => c.to_string(),
+        };
+        // Other scripts may be twice as wide: count them so nothing runs off the pill.
+        let width: usize = piece
+            .chars()
+            .map(|c| if c < '\u{250}' { 1 } else { 2 })
+            .sum();
+        if used + width > cols && used > 0 {
+            lines.push(String::new());
+            used = 0;
+        }
+        lines.last_mut().expect("never empty").push_str(&piece);
+        used += width;
+        if c == '\n' {
+            lines.push(String::new());
+            used = 0;
+        }
+    }
+    if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
 }
 
 /// What isle itself can do with a notification's attached file.
@@ -440,6 +513,8 @@ pub enum TransientEvent {
         /// History record the alert shows; `None` for folded summaries ("N nuevas").
         record_id: Option<i64>,
     },
+    /// The first of `permissions`.
+    Permission,
     Info {
         title: String,
         /// Something didn't happen (cancelled, an error): drawn with ✕ instead of ✓.
@@ -588,6 +663,9 @@ pub enum IslandCommand {
     },
     /// Shows one notification's full text on the Notifications tab.
     ShowNotification(i64),
+    AskPermission(PermissionAsk),
+    /// Decided elsewhere (its terminal), or the agent is gone.
+    WithdrawPermission(u64),
     /// Thumbnail for the notification with this server id.
     SetNotificationImage(u32, crate::tray::TrayIcon),
     SetNotifications(Vec<NotificationRecord>),
@@ -634,6 +712,8 @@ pub enum HitAction {
     /// Opens the reply field on the notification's alert.
     NotificationReply(i64),
     SendReply,
+    /// Answer to the permission with this id.
+    Permission(u64, PermissionAnswer),
     /// Back from one notification's full text to the list.
     CloseNotification,
     ToggleDnd,
@@ -753,6 +833,14 @@ pub struct IslandState {
     pub pending_focus: Option<NotificationRecord>,
     /// Server ids the user dismissed, to tell their apps.
     pub pending_notif_close: Vec<u32>,
+    /// Agents waiting for a permission, the one shown first.
+    pub permissions: std::collections::VecDeque<PermissionAsk>,
+    /// First line shown of a long permission.
+    pub permission_scroll: usize,
+    /// When the permission alert last changed, for `PERMISSION_GUARD`.
+    permission_shown_at: Option<Instant>,
+    /// Answers given, for the app to send.
+    pub pending_permissions: Vec<(u64, PermissionAnswer)>,
     /// Urgent notifications not handled yet, oldest first.
     urgent: Vec<i64>,
     /// Notification whose full text the Notifications tab shows instead of the list.
@@ -865,6 +953,10 @@ impl IslandState {
             pending_notification_mutations: Vec::new(),
             pending_focus: None,
             pending_notif_close: Vec::new(),
+            permissions: Default::default(),
+            permission_scroll: 0,
+            permission_shown_at: None,
+            pending_permissions: Vec::new(),
             urgent: Vec::new(),
             notif_open: None,
             reply: None,
@@ -1238,6 +1330,7 @@ impl IslandState {
             && self.hovered
             && self.mode != IslandMode::Expanded
             && !self.notification_hovered()
+            && !self.permission_visible()
             && let Some(since) = self.hover_since
         {
             let target = since + Duration::from_millis(self.config.general.hover_expand_ms);
@@ -1311,6 +1404,11 @@ impl IslandState {
                         + 16.0;
                     let h = 52.0 + extra * ALERT_LINE_H + row;
                     (w.clamp(340.0, 560.0), h, 26.0, 1.0)
+                }
+                Some(TransientEvent::Permission) => {
+                    let lines = self.permission_lines().len().min(PERMISSION_LINES) as f32;
+                    let h = 52.0 + lines * ALERT_LINE_H + 40.0;
+                    (PERMISSION_W, h, 26.0, 1.0)
                 }
                 Some(TransientEvent::Battery { .. }) => (286.0, 50.0, 25.0, 1.0),
                 Some(TransientEvent::MicMute { .. }) => (258.0, 50.0, 25.0, 1.0),
@@ -1446,8 +1544,41 @@ impl IslandState {
         self.mode = IslandMode::Transient;
     }
 
+    fn permission_visible(&self) -> bool {
+        matches!(self.transient, Some((TransientEvent::Permission, _)))
+    }
+
+    /// All the lines of the permission on screen.
+    pub fn permission_lines(&self) -> Vec<String> {
+        self.permissions
+            .front()
+            .map(|p| wrap_literal(&p.detail, PERMISSION_COLS))
+            .unwrap_or_default()
+    }
+
+    /// The permission can be granted: its whole text exists and has been scrolled to the end.
+    pub fn permission_allowable(&self) -> bool {
+        self.permissions.front().is_some_and(|p| p.complete)
+            && self.permission_scroll + PERMISSION_LINES >= self.permission_lines().len()
+    }
+
+    /// Takes a permission off the queue and the screen.
+    fn drop_permission(&mut self, id: u64) -> bool {
+        let before = self.permissions.len();
+        let front = self.permissions.front().is_some_and(|p| p.id == id);
+        self.permissions.retain(|p| p.id != id);
+        if front && self.permission_visible() {
+            self.transient = None;
+            if self.mode == IslandMode::Transient {
+                self.mode = IslandMode::Idle;
+            }
+        }
+        self.sync_mode_and_targets();
+        self.permissions.len() != before
+    }
+
     /// Brings back what an OSD or another alert covered: the reply being written, then
-    /// urgent notifications nobody handled.
+    /// the permission an agent waits for, then urgent notifications nobody handled.
     fn raise_waiting(&mut self) {
         if self.transient.is_some()
             || self.mode == IslandMode::Expanded
@@ -1458,6 +1589,17 @@ impl IslandState {
         let known = &self.recent_notifications;
         self.urgent.retain(|id| known.iter().any(|n| n.id == *id));
         let reply = self.reply.as_ref().map(|(id, _)| *id);
+        if reply.is_none() && !self.permissions.is_empty() {
+            self.transient = Some((
+                TransientEvent::Permission,
+                self.last_now + NOTIFICATION_URGENT,
+            ));
+            self.transient_paused = None;
+            self.permission_shown_at = Some(self.last_now);
+            self.permission_scroll = 0;
+            self.mode = IslandMode::Transient;
+            return;
+        }
         if let Some(id) = reply.or(self.urgent.last().copied()) {
             self.raise_alert(id);
         }
@@ -1503,8 +1645,8 @@ impl IslandState {
             self.queued_while_hidden += u32::from(!urgent);
             return false;
         }
-        // Do not cover what is being written; the history has it.
-        if self.reply.is_some() {
+        // Do not cover what is being written or decided; the history has it.
+        if self.reply.is_some() || self.permission_visible() {
             return true;
         }
         if urgent {
@@ -1737,6 +1879,12 @@ impl IslandState {
                                 return true;
                             }
                         }
+                    }
+                    if self.permission_visible()
+                        && let Some(id) = self.permissions.front().map(|p| p.id)
+                    {
+                        let go = HitAction::Permission(id, PermissionAnswer::Terminal);
+                        return self.handle_hit_action(go, now);
                     }
                     self.mode = IslandMode::Expanded;
                     self.unread_notifications = 0;
@@ -2079,6 +2227,18 @@ impl IslandState {
                 self.sync_mode_and_targets();
                 true
             }
+            IslandCommand::AskPermission(ask) => {
+                self.permissions.push_back(ask);
+                if self.mode == IslandMode::Transient
+                    && self.reply.is_none()
+                    && !self.permission_visible()
+                {
+                    self.transient = None;
+                }
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::WithdrawPermission(id) => self.drop_permission(id),
             IslandCommand::ShowNotification(id) => {
                 self.transient = None;
                 self.open_notifications(Some(id), now);
@@ -2100,6 +2260,24 @@ impl IslandState {
                 self.recent_notifications.truncate(NOTIFICATION_HISTORY);
                 self.notif_scroll = 0;
                 self.mode == IslandMode::Expanded
+            }
+            IslandCommand::Scroll(dy) if self.permission_visible() && dy != 0.0 => {
+                let max = self
+                    .permission_lines()
+                    .len()
+                    .saturating_sub(PERMISSION_LINES);
+                let next = if dy > 0.0 {
+                    (self.permission_scroll + 1).min(max)
+                } else {
+                    self.permission_scroll.saturating_sub(1)
+                };
+                let changed = next != self.permission_scroll;
+                self.permission_scroll = next;
+                if changed {
+                    // "Permitir" may have just appeared under the pointer.
+                    self.permission_shown_at = Some(now);
+                }
+                changed
             }
             IslandCommand::Scroll(dy) if self.active_tab == ExpandedTab::Control => {
                 let slider = self.pointer_pos.and_then(|(x, y)| {
@@ -2357,12 +2535,30 @@ impl IslandState {
                 true
             }
             HitAction::SendReply => self.apply(IslandCommand::SubmitInput, now),
+            HitAction::Permission(id, answer) => {
+                let settled = self
+                    .permission_shown_at
+                    .is_some_and(|at| now.duration_since(at) >= PERMISSION_GUARD);
+                if !settled
+                    || !self.permission_visible()
+                    || self.permissions.front().is_none_or(|p| p.id != id)
+                    || (answer == PermissionAnswer::Allow && !self.permission_allowable())
+                {
+                    return false;
+                }
+                self.pending_permissions.push((id, answer));
+                self.drop_permission(id);
+                true
+            }
             HitAction::FocusNotification(id) => {
                 let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
                     return false;
                 };
                 // Raised by isle itself (USB, agents…): no app to go to.
-                if record.desktop_entry.is_none() && record.server_id.is_none() {
+                if record.desktop_entry.is_none()
+                    && record.server_id.is_none()
+                    && record.sender_window.is_none()
+                {
                     return self.apply(IslandCommand::ShowNotification(id), now);
                 }
                 let default = record
@@ -2559,6 +2755,7 @@ impl IslandState {
         if self.config.general.expand_on_hover
             && self.hovered
             && self.mode != IslandMode::Expanded
+            && !self.permission_visible()
             && let Some(since) = self.hover_since
             && now.duration_since(since)
                 >= Duration::from_millis(self.config.general.hover_expand_ms)
@@ -3384,5 +3581,111 @@ mod tests {
             t0,
         );
         assert!(st.reply.is_none(), "nobody left to receive it");
+    }
+
+    fn ask(id: u64, detail: &str) -> PermissionAsk {
+        PermissionAsk {
+            id,
+            title: "Claude Code · isle".into(),
+            verb: "Quiere ejecutar".into(),
+            detail: detail.into(),
+            complete: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn permission_waits_for_an_explicit_settled_click() {
+        let t0 = Instant::now();
+        let late = t0 + Duration::from_millis(600);
+        let allow = |id| HitAction::Permission(id, PermissionAnswer::Allow);
+        let mut st = test_state();
+        st.apply(IslandCommand::AskPermission(ask(1, "ls")), t0);
+        st.apply(IslandCommand::AskPermission(ask(2, "rm x")), t0);
+        assert!(!st.handle_hit_action(allow(1), t0 + Duration::from_millis(400)));
+        assert!(!st.handle_hit_action(allow(2), late), "not the one shown");
+        st.tick(0.016, t0 + Duration::from_secs(3600));
+        assert!(st.permission_visible() && st.pending_permissions.is_empty());
+        st.last_now = late;
+        assert!(st.handle_hit_action(allow(1), late));
+        assert_eq!(st.pending_permissions, vec![(1, PermissionAnswer::Allow)]);
+        // The next one takes its place and needs its own settled click.
+        assert!(st.permission_visible());
+        assert!(!st.handle_hit_action(allow(2), late));
+        st.apply(IslandCommand::WithdrawPermission(2), late);
+        assert!(st.transient.is_none());
+    }
+
+    #[test]
+    fn clicking_the_permission_text_never_grants_it() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        st.apply(IslandCommand::AskPermission(ask(1, "ls")), t0);
+        for i in 1..=60 {
+            st.tick(0.016, t0 + Duration::from_millis(16 * i));
+        }
+        let (cx, cy) = pill_center(&st);
+        st.apply(
+            IslandCommand::LeftClick(cx, cy),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            st.pending_permissions,
+            vec![(1, PermissionAnswer::Terminal)]
+        );
+    }
+
+    #[test]
+    fn long_permission_needs_reading_to_the_end() {
+        let t0 = Instant::now();
+        let late = t0 + Duration::from_secs(5);
+        let mut st = test_state();
+        let long = "x".repeat(PERMISSION_COLS * (PERMISSION_LINES + 2));
+        st.apply(IslandCommand::AskPermission(ask(1, &long)), t0);
+        let allow = HitAction::Permission(1, PermissionAnswer::Allow);
+        assert!(!st.handle_hit_action(allow, late));
+        st.apply(IslandCommand::Scroll(1.0), t0);
+        assert!(!st.permission_allowable());
+        st.apply(IslandCommand::Scroll(1.0), t0);
+        assert!(st.handle_hit_action(allow, late));
+
+        let cut = PermissionAsk {
+            complete: false,
+            ..ask(2, "ls")
+        };
+        st.apply(IslandCommand::AskPermission(cut), t0);
+        assert!(!st.permission_allowable(), "part of it is missing");
+    }
+
+    #[test]
+    fn permission_survives_osd_and_other_alerts() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        st.apply(IslandCommand::PushNotification(note(1, "chat")), t0);
+        st.apply(IslandCommand::AskPermission(ask(1, "ls")), t0);
+        assert!(st.permission_visible(), "covers a plain alert");
+        st.apply(IslandCommand::PushNotification(note(2, "chat")), t0);
+        assert!(st.permission_visible());
+        st.apply(
+            IslandCommand::TriggerTransient(
+                TransientEvent::Brightness { percent: 5 },
+                Duration::from_secs(1),
+            ),
+            t0,
+        );
+        st.tick(0.016, t0 + Duration::from_secs(2));
+        assert!(st.permission_visible());
+    }
+
+    #[test]
+    fn literal_wrap_hides_nothing() {
+        assert_eq!(wrap_literal("a  b", 10), vec!["a  b"]);
+        assert_eq!(wrap_literal("ab\ncd", 10), vec!["ab¶", "cd"]);
+        assert_eq!(wrap_literal("abcdef", 4), vec!["abcd", "ef"]);
+        assert_eq!(
+            wrap_literal("a\u{202e}b\u{1b}", 30),
+            vec!["a\\u{202e}b\\u{1b}"]
+        );
+        assert_eq!(wrap_literal("日本語", 4), vec!["日本", "語"]);
     }
 }

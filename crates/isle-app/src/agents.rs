@@ -1,14 +1,21 @@
 //! AI agent alerts: Claude Code, Codex and Antigravity (agy) run `isle agent-hook <agent>`
-//! when they need you or finish a turn, and the island shows it. Alert only: the agent
-//! still asks in its terminal. `isle hooks install|remove` adds or takes out isle's own
+//! when they need you or finish a turn, and the island shows it. Claude Code and Codex
+//! permissions can be answered from the island; without an answer the agent asks in its
+//! terminal as usual. agy has no hook for its permission prompts, so its own desktop
+//! notification (through the terminal) announces them. `isle hooks install|remove` adds or takes out isle's own
 //! entries in each agent's config; the user's other hooks and settings are kept.
 
-use crate::ipc::NotifyRequest;
+use crate::ipc::{AgentCall, NotifyRequest, Permission};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// Marks isle's entries in the agents' configs.
 const MARK: &str = "isle agent-hook";
+
+/// Seconds an agent waits for a permission hook: more than the hook waits for isle.
+const PERMISSION_TIMEOUT: u32 = 120;
+/// Longest command sent to the island. A longer one can only be approved in the terminal.
+const MAX_DETAIL_CHARS: usize = 8_000;
 
 /// What the island says for one hook call, `None` when it should stay quiet.
 pub fn alert(agent: &str, input: &Value) -> Option<NotifyRequest> {
@@ -37,7 +44,13 @@ pub fn alert(agent: &str, input: &Value) -> Option<NotifyRequest> {
                 message.to_string()
             }
         }
-        "PermissionRequest" => permission_body(input),
+        "PermissionRequest" => match input["tool_name"].as_str() {
+            Some("AskUserQuestion") => "Tiene una pregunta para ti".to_string(),
+            Some("ExitPlanMode") => "Su plan está listo para revisar".to_string(),
+            _ => permission_body(input),
+        },
+        // Only tells where the session is; what you wrote stays here.
+        "UserPromptSubmit" => String::new(),
         "Stop" => match input["terminationReason"].as_str() {
             Some("USER_CANCELED") => return None,
             Some("ERROR") => "Se detuvo por un error".to_string(),
@@ -57,8 +70,83 @@ pub fn alert(agent: &str, input: &Value) -> Option<NotifyRequest> {
         body,
         app: Some(app.to_string()),
         open: None,
-        quiet_if_terminal: true,
+        agent: Some(AgentCall {
+            session: ["session_id", "conversationId"]
+                .iter()
+                .find_map(|k| input[*k].as_str())
+                .unwrap_or_default()
+                .to_string(),
+            pids: Vec::new(),
+            asking: event == "PermissionRequest",
+            prompted: event == "UserPromptSubmit",
+            permission: (event == "PermissionRequest")
+                .then(|| permission(input))
+                .flatten(),
+        }),
     })
+}
+
+/// What the agent wants to do, if it can be answered with a yes or no.
+fn permission(input: &Value) -> Option<Permission> {
+    let tool = input["tool_name"].as_str()?;
+    let args = &input["tool_input"];
+    let path = ["file_path", "notebook_path"]
+        .iter()
+        .find_map(|k| args[*k].as_str());
+    let (verb, detail) = match tool {
+        "AskUserQuestion" | "ExitPlanMode" => return None,
+        // Codex patches: the command is the patch itself.
+        "apply_patch" => (
+            "Quiere aplicar este cambio",
+            args["command"].as_str()?.to_string(),
+        ),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            ("Quiere modificar el archivo", path?.to_string())
+        }
+        _ => match args["command"].as_str() {
+            Some(command) => ("Quiere ejecutar", command.to_string()),
+            None => ("Quiere usar", format!("{tool} {args}")),
+        },
+    };
+    let complete = detail.chars().count() <= MAX_DETAIL_CHARS;
+    Some(Permission {
+        verb: verb.to_string(),
+        detail: detail.chars().take(MAX_DETAIL_CHARS).collect(),
+        complete,
+    })
+}
+
+/// The hook's answer to the agent; `{}` leaves the decision to its terminal.
+fn decision(answer: Option<bool>) -> Value {
+    let decision = match answer {
+        Some(true) => json!({"behavior": "allow"}),
+        Some(false) => {
+            json!({"behavior": "deny", "message": "El usuario lo ha denegado desde la isla."})
+        }
+        None => return json!({}),
+    };
+    json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
+}
+
+/// Parent process from `/proc/<pid>/stat`; the name in parentheses may hold anything.
+fn parent_pid(stat: &str) -> Option<u32> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+fn ancestors() -> Vec<u32> {
+    let parent = |pid: &u32| {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        parent_pid(&String::from_utf8_lossy(&stat)).filter(|p| *p > 1)
+    };
+    std::iter::successors(Some(std::process::id()), parent)
+        .skip(1)
+        .take(32)
+        .collect()
 }
 
 fn permission_body(input: &Value) -> String {
@@ -69,19 +157,28 @@ fn permission_body(input: &Value) -> String {
 }
 
 /// `isle agent-hook <agent>`: reads the hook's JSON on stdin, tells the island, and always
-/// exits 0 with an empty JSON answer, so the agent carries on as it would without isle.
+/// exits 0. Only an explicit answer from the island decides anything; otherwise it prints
+/// `{}` and the agent carries on as it would without isle.
 pub fn run_hook(agent: &str) {
     use std::io::Read;
     let mut raw = String::new();
-    let _ = std::io::stdin().take(1 << 20).read_to_string(&mut raw);
-    if let Some(req) = serde_json::from_str(&raw)
+    // A `Write` carries the whole file.
+    let _ = std::io::stdin().take(64 << 20).read_to_string(&mut raw);
+    let mut answer = None;
+    if let Some(mut req) = serde_json::from_str(&raw)
         .ok()
         .and_then(|v| alert(agent, &v))
+        && let Some(call) = &mut req.agent
     {
-        // isle not running: the agent asks in its terminal as usual.
-        let _ = crate::ipc::send(&req);
+        call.pids = ancestors();
+        if call.permission.is_some() {
+            answer = crate::ipc::ask(&req);
+        } else {
+            // isle not running: the agent asks in its terminal as usual.
+            let _ = crate::ipc::send(&req);
+        }
     }
-    println!("{{}}");
+    println!("{}", decision(answer));
 }
 
 /// `isle hooks install|remove`. Only agents that are present are touched.
@@ -116,6 +213,12 @@ pub fn run_hooks_command(args: &[String]) -> Result<(), String> {
             agy_hooks,
             command("agy"),
         ),
+        (
+            home.join(".gemini/antigravity-cli/settings.json"),
+            "Antigravity",
+            agy_settings,
+            command("agy"),
+        ),
     ];
     for (path, name, edit, cmd) in targets {
         // The agent's own folder must exist: never create config for an agent not installed.
@@ -143,6 +246,11 @@ pub fn run_hooks_command(args: &[String]) -> Result<(), String> {
             );
         }
     }
+    if install && env_dir("CODEX_HOME", ".codex").is_dir() {
+        println!(
+            "Codex: revisa y acepta los hooks nuevos con /hooks; hasta entonces no los ejecuta"
+        );
+    }
     Ok(())
 }
 
@@ -158,7 +266,9 @@ fn strip_grouped(groups: &mut Vec<Value>) {
 }
 
 /// Claude Code (`settings.json`) and Codex (`hooks.json`) share the `hooks.<Event>` shape.
-fn grouped_hooks(config: &mut Value, events: &[&str], cmd: Option<&str>) {
+///
+/// `events` pairs each event with its timeout in seconds.
+fn grouped_hooks(config: &mut Value, events: &[(&str, u32)], cmd: Option<&str>) {
     if !config.is_object() {
         *config = json!({});
     }
@@ -170,7 +280,7 @@ fn grouped_hooks(config: &mut Value, events: &[&str], cmd: Option<&str>) {
     if !hooks.is_object() {
         return;
     }
-    for event in events {
+    for (event, timeout) in events {
         let list = hooks
             .as_object_mut()
             .expect("object")
@@ -181,7 +291,8 @@ fn grouped_hooks(config: &mut Value, events: &[&str], cmd: Option<&str>) {
         };
         strip_grouped(groups);
         if let Some(cmd) = cmd {
-            groups.push(json!({"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}));
+            groups
+                .push(json!({"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}));
         }
     }
     let map = hooks.as_object_mut().expect("object");
@@ -192,11 +303,18 @@ fn grouped_hooks(config: &mut Value, events: &[&str], cmd: Option<&str>) {
 }
 
 fn claude_hooks(config: &mut Value, cmd: Option<&str>) {
-    grouped_hooks(config, &["Notification", "Stop"], cmd);
+    let events = [
+        ("Notification", 5),
+        ("PermissionRequest", PERMISSION_TIMEOUT),
+        ("Stop", 5),
+        ("UserPromptSubmit", 5),
+    ];
+    grouped_hooks(config, &events, cmd);
 }
 
 fn codex_hooks(config: &mut Value, cmd: Option<&str>) {
-    grouped_hooks(config, &["PermissionRequest", "Stop"], cmd);
+    let events = [("PermissionRequest", PERMISSION_TIMEOUT), ("Stop", 5)];
+    grouped_hooks(config, &events, cmd);
 }
 
 /// agy's `hooks.json`: named hooks, each with flat handler lists per event.
@@ -214,9 +332,84 @@ fn agy_hooks(config: &mut Value, cmd: Option<&str>) {
     }
 }
 
+/// agy announces its permission prompts itself, with a terminal notification, when this is
+/// on. A value already chosen is kept; removing takes it back to agy's default.
+fn agy_settings(config: &mut Value, cmd: Option<&str>) {
+    if let Some(map) = config.as_object_mut() {
+        if cmd.is_some() {
+            map.entry("notifications").or_insert(json!(true));
+        } else {
+            map.remove("notifications");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permissions_carry_the_literal_request() {
+        let ask = |tool: &str, args: Value| {
+            let input = json!({"hook_event_name": "PermissionRequest", "session_id": "s",
+                "cwd": "/x/isle", "tool_name": tool, "tool_input": args});
+            let call = alert("claude", &input).unwrap().agent.unwrap();
+            assert!(call.asking);
+            assert_eq!(call.session, "s");
+            call.permission
+        };
+        let p = ask(
+            "Bash",
+            json!({"command": "ls  -la\nrm x", "description": "list"}),
+        )
+        .unwrap();
+        assert_eq!((p.detail.as_str(), p.complete), ("ls  -la\nrm x", true));
+        let p = ask("Write", json!({"file_path": "/a/b", "content": "…"})).unwrap();
+        assert_eq!(p.detail, "/a/b");
+        let p = ask("mcp__x__y", json!({"q": 1})).unwrap();
+        assert_eq!(p.detail, "mcp__x__y {\"q\":1}");
+        let p = ask("Bash", json!({"command": "x".repeat(MAX_DETAIL_CHARS + 1)})).unwrap();
+        assert!(!p.complete);
+        assert!(ask("AskUserQuestion", json!({})).is_none());
+        assert!(ask("ExitPlanMode", json!({})).is_none());
+    }
+
+    #[test]
+    fn what_you_write_is_not_sent() {
+        let input = json!({"hook_event_name": "UserPromptSubmit", "session_id": "s",
+            "cwd": "/x/isle", "prompt": "secreto"});
+        let req = alert("claude", &input).unwrap();
+        assert!(!serde_json::to_string(&req).unwrap().contains("secreto"));
+        assert!(req.agent.unwrap().prompted);
+    }
+
+    #[test]
+    fn only_an_explicit_answer_is_a_decision() {
+        assert_eq!(decision(None), json!({}));
+        let out = |a| decision(Some(a))["hookSpecificOutput"].clone();
+        assert_eq!(out(true)["hookEventName"], "PermissionRequest");
+        assert_eq!(out(true)["decision"], json!({"behavior": "allow"}));
+        assert_eq!(out(false)["decision"]["behavior"], "deny");
+    }
+
+    #[test]
+    fn finds_the_parent_process() {
+        assert_eq!(parent_pid("12 (a) b (c) S 7 12 12 0"), Some(7));
+        assert_eq!(parent_pid("garbage"), None);
+        assert!(ancestors().contains(&std::os::unix::process::parent_id()));
+    }
+
+    #[test]
+    fn agy_notifications_are_switched_back() {
+        let mut cfg = json!({"model": "x"});
+        agy_settings(&mut cfg, Some("isle"));
+        assert_eq!(cfg, json!({"model": "x", "notifications": true}));
+        agy_settings(&mut cfg, None);
+        assert_eq!(cfg, json!({"model": "x"}));
+        let mut off = json!({"notifications": false});
+        agy_settings(&mut off, Some("isle"));
+        assert_eq!(off, json!({"notifications": false}));
+    }
 
     #[test]
     fn alerts_say_who_needs_you_and_skip_noise() {
@@ -225,7 +418,7 @@ mod tests {
         let req = alert("claude", &perm).unwrap();
         assert_eq!(req.title, "Claude Code · isle");
         assert_eq!(req.body, "Necesita tu permiso para usar Bash");
-        assert!(req.quiet_if_terminal);
+        assert!(!req.agent.unwrap().asking);
         let idle = json!({"hook_event_name": "Notification", "message": "Claude is waiting for your input"});
         assert!(alert("claude", &idle).is_none());
         let done = json!({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"});
@@ -244,6 +437,8 @@ mod tests {
         claude_hooks(&mut cfg, Some(cmd));
         assert_eq!(cfg["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(cfg["hooks"]["Notification"].as_array().unwrap().len(), 1);
+        let ask = &cfg["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert_eq!(ask["timeout"], PERMISSION_TIMEOUT);
         claude_hooks(&mut cfg, None);
         assert_eq!(
             cfg,

@@ -851,3 +851,31 @@ fn snapshot_notification_open() {
     st.apply(IslandCommand::ShowNotification(1), t0);
     assert_snapshot("notification_open", &render(&mut st, t0, 1.25));
 }
+
+fn permission(detail: &str) -> (IslandState, Instant) {
+    let (mut st, t0) = frozen_state();
+    let ask = isle_core::PermissionAsk {
+        id: 1,
+        title: "Claude Code · proyecto".into(),
+        verb: "Quiere ejecutar".into(),
+        detail: detail.into(),
+        complete: true,
+        ..Default::default()
+    };
+    st.apply(IslandCommand::AskPermission(ask), t0);
+    (st, t0)
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_permission() {
+    let (mut st, t0) = permission("npm run build && git push origin main");
+    assert_snapshot("permission", &render(&mut st, t0, 1.25));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_permission_long() {
+    let (mut st, t0) = permission(&"for f in *.rs; do wc -l \"$f\"; done && ".repeat(16));
+    assert_snapshot("permission_long", &render(&mut st, t0, 1.25));
+}

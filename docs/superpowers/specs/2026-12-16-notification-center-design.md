@@ -49,9 +49,8 @@ la isla.
 
 1. Tocar el aviso enfoca la ventana de la terminal de esa sesión.
 2. El aviso de permiso muestra el agente, el proyecto y el comando o archivo completo, con
-   **Permitir**, **Denegar** e **Ir a la terminal**. En agy, también **Permitir en esta sesión**.
-3. Claude Code y Codex usan `PermissionRequest`. agy usa `PreToolUse`, solo para comandos y
-   cambios de archivo, y solo cuando su terminal no está al frente.
+   **Permitir**, **Denegar** e **Ir a la terminal** (Claude Code y Codex, `PermissionRequest`).
+3. agy solo avisa cuando de verdad pide permiso, y al tocar lleva a su terminal. Sin botones.
 
 ## No objetivos
 
@@ -69,12 +68,12 @@ la isla.
 
 ## Enfoques considerados
 
-**Permisos de agy** (decidido por el usuario: A)
+**Permisos de agy** (decidido por el usuario: B, cambiado durante la construcción)
 
-- **A — Preguntar desde la isla antes de comandos y cambios (elegido).** agy no tiene un evento
-  de «voy a pedir permiso», así que a veces se preguntará por algo que habría hecho sin
-  consultar. «Permitir en esta sesión» lo compensa.
-- **B — Solo avisar e ir a la terminal.** Sin preguntas de más, pero sin botones en agy.
+- **A — Preguntar desde la isla antes de comandos y cambios.** agy no tiene un evento de «voy a
+  pedir permiso»: en su modo Auto se preguntaría por cosas que hace sin consultar.
+- **B — Solo avisar e ir a la terminal (elegido).** Sin preguntas de más, pero sin botones en agy.
+  Su ajuste `notifications` hace que la terminal avise cuando espera una confirmación.
 
 **Cómo se conecta el permiso** (decisión mía)
 
@@ -108,7 +107,9 @@ la isla.
 
 - El hook añade a la petición el identificador de sesión, sus PID antecesores (leídos de
   `/proc`) y, si es un permiso, la herramienta y el comando o archivo.
-- isle compara los PID antecesores con los de las ventanas. Si no coincide ninguno (por
+- Al escribir a Claude Code (`UserPromptSubmit`, sin enviar el texto), isle recuerda la ventana
+  activa como la de esa sesión: un mismo proceso de kitty puede tener varias ventanas.
+- Si no la conoce, compara los PID antecesores con los de las ventanas. Si no coincide ninguno (por
   ejemplo, dentro de tmux), usa cualquier terminal al frente para decidir si interviene, y al
   tocar enfoca la terminal usada más recientemente.
 - En un permiso, la conexión queda abierta hasta recibir `allow`, `deny` o nada. La espera vive
@@ -118,7 +119,6 @@ la isla.
 | Agente | Permitir | Denegar | Sin decisión |
 |---|---|---|---|
 | Claude Code, Codex | `decision.behavior: "allow"` | `"deny"` con mensaje | `{}` |
-| agy | `decision: "auto_approve"` | `"deny"` con motivo | `{}` |
 
 - Se devuelve «sin decisión» cuando:
   - la terminal de la sesión está al frente o pasa a estarlo;
@@ -127,16 +127,15 @@ la isla.
   - No molestar o la pantalla completa impiden mostrarlo;
   - pasan 110 s (el hook se instala con `timeout` de 120 s);
   - isle no responde o se cierra.
-- Si el agente cierra la conexión, el aviso se retira.
+- Si el agente cierra la conexión, el aviso se retira. Claude Code no la cierra al contestar en
+  la terminal, así que también se retira cuando la sesión termina su turno o recibe un mensaje.
 - Varias peticiones se muestran de una en una, con «1 de N».
-- «Permitir en esta sesión» vale para ese `conversationId`, solo en memoria. Al reiniciar isle
-  se olvida. agy sigue respetando las reglas explícitas del usuario.
 - `isle hooks install` añade los eventos nuevos, con sus tiempos, y conserva los hooks ajenos.
 
 ### Avisos duplicados
 
 Claude Code avisa por su hook y también a través de kitty. Se descarta el de kitty si nombra a
-un agente cuyo hook avisó en los últimos 10 s. El `permission_prompt` de Claude se ignora si la
+un agente cuyo hook ya ha avisado, salvo la confirmación de agy, que no tiene hook. El `permission_prompt` de Claude se ignora si la
 misma sesión ya mostró esa petición.
 
 ### Aviso de permiso
@@ -160,17 +159,10 @@ misma sesión ya mostró esa petición.
   instalado**, así que solo tendrá pruebas automáticas.
 - `scripts/bench.sh` antes y después.
 
-## Por confirmar al construir
+## Comprobado al construir
 
-- Que Claude Code aplique la decisión en la sesión interactiva y si muestra su diálogo a la vez.
-- Que agy 1.5.31 acepte `auto_approve`: consta en su documentación web y en su binario, pero no
-  en la guía local instalada.
-- Los nombres exactos de las herramientas de edición de agy.
-- Que KWin acepte el token pedido desde una superficie `layer-shell`.
-
-Si agy no acepta `auto_approve`, se para y se consulta: Permitir no funcionaría.
-
-## A criterio de quien lo construya
-
-Alturas, animaciones y posición exacta de los elementos, siguiendo `compact.rs` y
-`pages/notifications.rs`. Sin dependencias nuevas.
+- Claude Code 2.1.350 aplica la decisión en la sesión interactiva; su diálogo se muestra a la vez.
+- KWin acepta el token pedido desde una superficie `layer-shell`.
+- KWin no quita el foco a una superficie que deja de aceptar teclado: al cerrarse, la isla activa
+  la última ventana usada.
+- Codex no está instalado: su parte solo tiene pruebas automáticas.

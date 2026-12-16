@@ -60,13 +60,14 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 - **Modo panel ✅** (`general.window_mode = "panel"`, `panel_height`): franja reservada arriba (las ventanas maximizadas empiezan debajo); cuando una ventana la alcanza, el cristal de las píldoras se estira hasta fundirse en un panel difuminado de lado a lado y sus fondos se desvanecen; sin ventana vuelven las píldoras. Píldoras a 28 px en todos los modos.
 - **`StatusNotifierWatcher` propio ✅:** si `kded6` no lo ofrece, isle lo sirve para que las apps puedan registrar iconos de bandeja.
 - **Fase 9 — Lo que se trae de `zickrian/isle` ✅:**
-  - Avisos de Claude Code, Codex y Antigravity por hooks (`isle hooks install|remove`, `isle agent-hook`), callados con una terminal delante. Solo aviso: el permiso se sigue respondiendo en la terminal.
+  - Avisos de Claude Code, Codex y Antigravity por hooks (`isle hooks install|remove`, `isle agent-hook`), callados con su terminal delante. Permitir/Denegar desde la isla para Claude Code y Codex; tocar el aviso lleva a la ventana de la sesión.
   - Uso de IA con Claude y ChatGPT/Codex además de Antigravity, hasta 3 límites por tarjeta y cambio de tarjeta con la rueda.
   - Descartado por rendimiento: asistente de voz (Whisper), bandeja de archivos GTK, compartir por QR. Fuera por decisión: música/letras (Punchi Dock), atajos globales, enlaces de reunión, to-do.
 
 - **Centro de notificaciones ✅:** el clic lleva siempre a algún sitio (acción de la app con `ActivationToken`, la ventana que envió el aviso, abrir la app o el texto completo); urgentes que atraviesan No molestar, reaviso cuando hay novedades, cierre comunicado a la app, icono y miniatura, enlaces y respuesta en línea. Lo que se abre desde la isla vive en su propio scope de systemd y sobrevive a un reinicio.
 
 ### Pendientes menores
-- Avisos de agentes con respuesta (Permitir/Denegar desde la isla), como el original: hoy solo avisa.
 - Uso de ChatGPT desde los logs de Codex cuando no hay red (el original lo hace; hoy se queda con el último dato).
-- Permisos de Claude Code, Codex y Antigravity desde la isla (entrega 2 del [centro de notificaciones](./docs/superpowers/specs/2026-12-16-notification-center-design.md)).
+- Codex: probar los permisos con Codex real al instalarlo (pasos en el [README](./README.md)) y recordar la ventana de su sesión, como con Claude Code; hoy se busca por el proceso.
+- Ir a la pestaña exacta de la terminal, no solo a la ventana.
+- Mostrar los cambios, y no solo el archivo, cuando un agente pide permiso para editar.

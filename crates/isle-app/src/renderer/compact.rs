@@ -1,6 +1,7 @@
 //! Idle pill, compact activity pill and transient peek alerts.
 
 use super::*;
+use isle_core::{ALERT_LINE_H, PERMISSION_LINES, PermissionAnswer};
 
 impl Renderer {
     /// zickrian/isle closed idle pill (32 px tall, centered bold clock + quiet date + subtle side dot).
@@ -371,6 +372,146 @@ impl Renderer {
         );
     }
 
+    /// An agent asking for a permission: who, what (literally), and the answers.
+    fn draw_permission(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        pill: PillRect,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let Some(ask) = state.permissions.front() else {
+            return;
+        };
+        let theme = &state.theme;
+        let (icon_x, cy) = (pill.x + 25.0, pill.y + 26.0);
+        if !self.draw_icon_at(pixmap, &ask.icon, icon_x, cy, 30.0, alpha, scale) {
+            self.draw_cached_icon(
+                pixmap,
+                CachedIconId::Bell,
+                icon_x * scale,
+                cy * scale,
+                16.0 * scale,
+                theme.text_primary.with_alpha(alpha),
+            );
+        }
+        let title = match state.permissions.len() {
+            1 => truncate(&ask.title, 44),
+            n => format!("{} (1 de {n})", truncate(&ask.title, 34)),
+        };
+        let x = pill.x + 51.0;
+        self.draw_text(
+            pixmap,
+            &title,
+            x,
+            cy - 15.0,
+            13.5,
+            true,
+            theme.text_primary.with_alpha(alpha),
+            scale,
+        );
+        self.draw_text(
+            pixmap,
+            &format!("{}:", ask.verb),
+            x,
+            cy + 1.5,
+            11.5,
+            false,
+            theme.text_secondary.with_alpha(0.84 * alpha),
+            scale,
+        );
+
+        let lines = state.permission_lines();
+        let shown = lines.len().min(PERMISSION_LINES);
+        let row_y = pill.y + 52.0 + shown as f32 * ALERT_LINE_H + 6.0;
+        // Text and answers come in together, once the pill has room for all of it.
+        let open = ((pill.y + pill.height - row_y - 10.0) / 22.0).clamp(0.0, 1.0);
+        let alpha = alpha * open;
+        if alpha <= 0.01 {
+            return;
+        }
+        if let Some(p) = rounded_rect_path(
+            (pill.x + 12.0) * scale,
+            (pill.y + 49.0) * scale,
+            (pill.width - 24.0) * scale,
+            (shown as f32 * ALERT_LINE_H + 5.0) * scale,
+            7.0 * scale,
+        ) {
+            fill_path(pixmap, &p, Rgba::rgb(0, 0, 0).with_alpha(0.22 * alpha));
+        }
+        let first = state.permission_scroll;
+        for (i, line) in lines.iter().skip(first).take(shown).enumerate() {
+            self.draw_text(
+                pixmap,
+                line,
+                pill.x + 20.0,
+                pill.y + 52.0 + i as f32 * ALERT_LINE_H,
+                11.5,
+                false,
+                theme.text_primary.with_alpha(alpha),
+                scale,
+            );
+        }
+
+        let button = |label: &str, answer| isle_core::NotifButton {
+            label: label.to_string(),
+            action: HitAction::Permission(ask.id, answer),
+        };
+        let mut buttons = vec![
+            button("Denegar", PermissionAnswer::Deny),
+            button("Ir a la terminal", PermissionAnswer::Terminal),
+        ];
+        if state.permission_allowable() {
+            buttons.insert(0, button("Permitir", PermissionAnswer::Allow));
+        } else {
+            let left = lines.len().saturating_sub(first + shown);
+            let hint = if left > 0 {
+                format!("Baja: {left} líneas más")
+            } else {
+                "Demasiado largo".to_string()
+            };
+            self.draw_text(
+                pixmap,
+                &hint,
+                pill.x + 20.0,
+                row_y + 5.5,
+                11.5,
+                true,
+                theme.reminders_orange.with_alpha(alpha),
+                scale,
+            );
+        }
+        let widths = self.notif_button_widths(&buttons, scale);
+        let bx = pill.x + pill.width - 14.0 - Self::notif_row_width(&widths);
+        // Answers only count when they can be read.
+        let mut faint = UiHits {
+            targets: Vec::new(),
+            cards: Vec::new(),
+        };
+        let hits = if open > 0.9 { hits } else { &mut faint };
+        let dismiss = (pill.x + pill.width - 24.0, pill.y + 6.0);
+        hits.targets.push(HitTarget {
+            x: dismiss.0,
+            y: dismiss.1,
+            width: 18.0,
+            height: 18.0,
+            action: HitAction::Permission(ask.id, PermissionAnswer::Dismiss),
+        });
+        self.draw_cached_icon(
+            pixmap,
+            CachedIconId::Close,
+            (dismiss.0 + 9.0) * scale,
+            (dismiss.1 + 9.0) * scale,
+            11.0 * scale,
+            theme.text_primary.with_alpha(0.8 * alpha),
+        );
+        self.draw_notif_buttons(
+            pixmap, state, hits, &buttons, &widths, bx, row_y, 26.0, alpha, scale,
+        );
+    }
+
     /// What a notification alert shows below its text: its buttons and × while hovered, or
     /// the reply field.
     fn draw_alert_row(
@@ -384,7 +525,7 @@ impl Renderer {
     ) {
         let theme = &state.theme;
         let extra = state.alert_body_lines().len().saturating_sub(1) as f32;
-        let y = pill.y + 52.0 + extra * isle_core::ALERT_LINE_H;
+        let y = pill.y + 52.0 + extra * ALERT_LINE_H;
         // Fade the row in as the pill opens past its text.
         let row_alpha = alpha * ((pill.y + pill.height - y - 8.0) / 24.0).clamp(0.0, 1.0);
         if let Some((_, text)) = &state.reply {
@@ -493,7 +634,9 @@ impl Renderer {
         let theme = &state.theme;
         // Notification alerts grow downwards for their buttons: content stays in the top 52.
         let content_h = match event {
-            TransientEvent::Notification { .. } => pill.height.min(52.0),
+            TransientEvent::Notification { .. } | TransientEvent::Permission => {
+                pill.height.min(52.0)
+            }
             _ => pill.height,
         };
         let cy = pill.y + content_h * 0.5;
@@ -797,6 +940,9 @@ impl Renderer {
                     scale,
                 );
             }
+            TransientEvent::Permission => {
+                self.draw_permission(pixmap, state, hits, pill, alpha, scale);
+            }
             TransientEvent::Notification { app, summary, .. } => {
                 // 1:1 replica of pill-notification.webp: 32px rounded icon badge + bold sender/summary + muted body
                 let record = state.alert_record();
@@ -841,7 +987,7 @@ impl Renderer {
                     scale,
                 );
                 for (i, line) in state.alert_body_lines().iter().enumerate() {
-                    let y = cy + 1.5 + i as f32 * isle_core::ALERT_LINE_H;
+                    let y = cy + 1.5 + i as f32 * ALERT_LINE_H;
                     // Lines appear as the pill opens over them.
                     let room = ((pill.y + pill.height - y - 10.0) / 10.0).clamp(0.0, 1.0);
                     let room = if i == 0 { 1.0 } else { room };
