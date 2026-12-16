@@ -74,6 +74,8 @@ enum CachedIconId {
     Sliders,
     Bluetooth,
     NightLight,
+    Cup,
+    Dropper,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

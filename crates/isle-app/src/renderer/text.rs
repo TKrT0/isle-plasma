@@ -242,6 +242,8 @@ impl Renderer {
             CachedIconId::Usage => icons::draw_usage_icon(&mut scratch, half, half, size_px, white),
             CachedIconId::AgyMark => icons::draw_agy_mark(&mut scratch, half, half, size_px, white),
             CachedIconId::Bell => icons::draw_bell(&mut scratch, half, half, size_px, white),
+            CachedIconId::Cup => icons::draw_cup(&mut scratch, half, half, size_px, white),
+            CachedIconId::Dropper => icons::draw_dropper(&mut scratch, half, half, size_px, white),
             CachedIconId::Moon => icons::draw_moon(&mut scratch, half, half, size_px, white),
             CachedIconId::Close => icons::draw_close(&mut scratch, half, half, size_px, white),
             CachedIconId::Check => icons::draw_check(&mut scratch, half, half, size_px, white),

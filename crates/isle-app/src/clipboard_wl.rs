@@ -315,6 +315,14 @@ pub fn file_clip(url: &str, image: Option<(&str, Vec<u8>)>) -> Option<CapturedCl
     Some(clip)
 }
 
+pub fn text_clip(text: &str) -> Option<CapturedClip> {
+    build_captured_clip(
+        ClipboardKind::Text,
+        "text/plain;charset=utf-8",
+        text.as_bytes().to_vec(),
+    )
+}
+
 fn build_captured_clip(kind: ClipboardKind, mime: &str, raw: Vec<u8>) -> Option<CapturedClip> {
     let hash = fnv1a_hash(&raw);
     match kind {

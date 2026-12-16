@@ -141,7 +141,13 @@ struct WaitingHook {
 /// An agent's later reminder of a question already shown is dropped this long.
 const ASKED_MEMORY: Duration = Duration::from_secs(130);
 
+/// A copy shorter than this ends without an alert.
+const LONG_JOB: Duration = Duration::from_secs(5);
+
 pub struct IsleApp {
+    /// When each running copy started, and when the last one ended.
+    job_started: HashMap<u32, Instant>,
+    last_job_end: Option<Instant>,
     waiting_hooks: Vec<WaitingHook>,
     next_permission_id: u64,
     /// The window each agent session was last written to from.
@@ -359,6 +365,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         RuntimeMonitorOptions {
             osd_enabled: config.modules.osd,
             notifications_enabled: config.modules.notifications,
+            downloads_enabled: config.modules.notifications && config.notifications.downloads,
             clipboard_enabled: config.modules.clipboard,
             klipper_seed_only: data_control_mgr.is_some(),
             recorder: config.recorder.clone(),
@@ -451,6 +458,8 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         last_clock_key: (99, 99),
         loop_handle: loop_handle.clone(),
         activation: ActivationState::bind(&globals, &qh).ok(),
+        job_started: HashMap::new(),
+        last_job_end: None,
         waiting_hooks: Vec::new(),
         next_permission_id: 1,
         session_windows: HashMap::new(),
@@ -883,6 +892,42 @@ impl IsleApp {
                 ));
                 self.push_record(*record, replaces, qh);
             }
+            SystemEvent::Job(job) => {
+                self.job_started.entry(job.id).or_insert_with(Instant::now);
+                self.apply_command(IslandCommand::UpdateJob(job), qh);
+            }
+            SystemEvent::JobEnded {
+                id,
+                cancelled,
+                error,
+            } => self.on_job_ended(id, cancelled, error, qh),
+            SystemEvent::Downloaded(record) => {
+                // With the browser's Plasma integration it was already shown as a job.
+                let shown = !self.state.jobs.is_empty()
+                    || self
+                        .last_job_end
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
+                if !shown {
+                    self.push_record(*record, false, qh);
+                }
+            }
+            SystemEvent::KeepAwake(on) => {
+                self.apply_command(IslandCommand::SetKeepAwake(on), qh);
+                self.redraw_status_if_changed(qh);
+            }
+            SystemEvent::ColorPicked(hex) => {
+                let copied = crate::clipboard_wl::text_clip(&hex)
+                    .is_some_and(|clip| self.copy_clip(clip, qh));
+                let event = TransientEvent::Info {
+                    title: if copied { "Color copiado" } else { "Color" }.to_string(),
+                    failed: false,
+                    subtitle: hex,
+                };
+                self.apply_command(
+                    IslandCommand::TriggerTransient(event, Duration::from_millis(2400)),
+                    qh,
+                );
+            }
             SystemEvent::NotificationImage { server_id, image } => {
                 self.apply_command(IslandCommand::SetNotificationImage(server_id, image), qh);
             }
@@ -1280,6 +1325,8 @@ impl IsleApp {
                     warn!("cannot open System Settings ({module}): {err}");
                 }
             }
+            // The delay lets the island close first.
+            ControlAction::Screenshot => spawn_detached(&["spectacle", "-b", "-r", "-d", "400"]),
             other => self.control.send(other),
         }
     }
@@ -1529,6 +1576,28 @@ impl IsleApp {
                             qh,
                         );
                     }
+                    FileOp::Edit => spawn_detached(&["spectacle", "--edit-existing", &path]),
+                    FileOp::Trash => {
+                        let sink = self.event_sink.clone();
+                        std::thread::spawn(move || {
+                            let trashed = std::process::Command::new("gio")
+                                .args(["trash", "--", &path])
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status()
+                                .is_ok_and(|s| s.success());
+                            sink(SystemEvent::InfoToast {
+                                title: if trashed {
+                                    "En la papelera"
+                                } else {
+                                    "No se pudo borrar"
+                                }
+                                .to_string(),
+                                failed: !trashed,
+                                subtitle: path.rsplit('/').next().unwrap_or(&path).to_string(),
+                            });
+                        });
+                    }
                     FileOp::Open => spawn_detached(&["xdg-open", &url]),
                     FileOp::Folder => {
                         let parent = std::path::Path::new(&path)
@@ -1562,6 +1631,51 @@ impl IsleApp {
         }
     }
 
+    /// Announces how a copy ended, unless it was too short to matter or the user cancelled.
+    fn on_job_ended(
+        &mut self,
+        id: u32,
+        cancelled: bool,
+        error: Option<String>,
+        qh: &QueueHandle<Self>,
+    ) {
+        self.last_job_end = Some(Instant::now());
+        let long = self
+            .job_started
+            .remove(&id)
+            .is_some_and(|at| at.elapsed() >= LONG_JOB);
+        let job = self.state.jobs.iter().find(|j| j.id == id).cloned();
+        self.apply_command(IslandCommand::EndJob(id), qh);
+        let Some(job) = job.filter(|_| !cancelled && (long || error.is_some())) else {
+            return;
+        };
+        let what = match job.title.as_str() {
+            "" => "Trabajo con archivos",
+            title => title,
+        };
+        let outcome = match error.as_deref() {
+            None => format!("{what}: terminado"),
+            Some("") => format!("{what}: falló"),
+            Some(error) => format!("{what}: {error}"),
+        };
+        let draft = NotificationRecord {
+            app: "Archivos".into(),
+            summary: if job.detail.is_empty() {
+                "Archivos".into()
+            } else {
+                job.detail
+            },
+            body: outcome,
+            urls: job.dest.into_iter().collect(),
+            icon: isle_core::TrayIcon::Named {
+                name: "system-file-manager".into(),
+                theme_path: String::new(),
+            },
+            ..Default::default()
+        };
+        self.push_record(draft, false, qh);
+    }
+
     /// Puts an attached file on the clipboard (pixels too for images up to 12 MiB).
     fn copy_file_to_clipboard(&mut self, url: &str, path: &str, qh: &QueueHandle<Self>) -> bool {
         let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
@@ -1591,6 +1705,15 @@ impl IsleApp {
         let Some(clip) = crate::clipboard_wl::file_clip(url, image) else {
             return false;
         };
+        self.copy_clip(clip, qh)
+    }
+
+    /// Makes `clip` the clipboard's content.
+    fn copy_clip(
+        &mut self,
+        clip: crate::clipboard_wl::CapturedClip,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
         if self.data_control_mgr.is_none() || self.data_control_dev.is_none() {
             return false;
         }

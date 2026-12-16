@@ -1,7 +1,7 @@
 use crate::config::{Config, IdleMode, WindowMode};
 use crate::control::{
-    AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PhoneStatus,
-    PowerProfileStatus, Slider, UsbDrive, next_audio_output, slider_percent,
+    AudioOutput, BluetoothStatus, ControlAction, ControlTile, Job, JobOp, NightLightStatus,
+    PhoneStatus, PowerProfileStatus, Slider, UsbDrive, next_audio_output, slider_percent,
 };
 use crate::dodge::Dodge;
 use crate::geometry::PillRect;
@@ -132,6 +132,7 @@ pub struct StatusView {
     pub volume: Option<(u8, bool)>,
     pub battery: Option<BatteryStatus>,
     pub dnd: bool,
+    pub keep_awake: bool,
     pub hovered: bool,
     pub hidden: bool,
     /// Window dodging: tuck progress in ‰ (0 shown, 1000 a line) and how far down the
@@ -273,6 +274,10 @@ pub enum FileOp {
     Copy,
     Open,
     Folder,
+    /// Open a picture in Spectacle's editor.
+    Edit,
+    /// Move to the trash.
+    Trash,
 }
 
 /// One button of a notification (on the alert or its history card).
@@ -383,6 +388,25 @@ pub fn file_url_path(url: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// `file://` URL of a local path, percent-encoded.
+pub fn path_file_url(path: &str) -> String {
+    let mut url = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
+/// A picture isle can show and Spectacle can edit, by its extension.
+pub fn is_picture(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp")
+}
+
 /// The single attached local file, if any: file buttons need exactly one.
 fn single_file(record: &NotificationRecord) -> Option<&str> {
     match record.urls.as_slice() {
@@ -402,11 +426,21 @@ pub fn notification_buttons(
     if let Some(path) = single_file(record).and_then(file_url_path)
         && file_exists(&path)
     {
-        for (label, op) in [
-            ("Copiar", FileOp::Copy),
-            ("Abrir", FileOp::Open),
-            ("Carpeta", FileOp::Folder),
-        ] {
+        let ops: &[(&str, FileOp)] = if is_picture(&path) {
+            &[
+                ("Copiar", FileOp::Copy),
+                ("Editar", FileOp::Edit),
+                ("Carpeta", FileOp::Folder),
+                ("Borrar", FileOp::Trash),
+            ]
+        } else {
+            &[
+                ("Copiar", FileOp::Copy),
+                ("Abrir", FileOp::Open),
+                ("Carpeta", FileOp::Folder),
+            ]
+        };
+        for &(label, op) in ops {
             files.push(NotifButton {
                 label: label.to_string(),
                 action: HitAction::NotificationFile(record.id, op),
@@ -592,8 +626,12 @@ impl PomodoroState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Activity {
+    /// File copies: the first of `jobs`.
+    Jobs,
     Pomodoro,
-    MicActive { app_name: String },
+    MicActive {
+        app_name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -664,6 +702,9 @@ pub enum IslandCommand {
     /// Shows one notification's full text on the Notifications tab.
     ShowNotification(i64),
     AskPermission(PermissionAsk),
+    UpdateJob(Job),
+    EndJob(u32),
+    SetKeepAwake(bool),
     /// Decided elsewhere (its terminal), or the agent is gone.
     WithdrawPermission(u64),
     /// Thumbnail for the notification with this server id.
@@ -735,6 +776,7 @@ pub enum HitAction {
     Slider(Slider),
     ToggleMute,
     NextAudioOutput,
+    Job(u32, JobOp),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -833,6 +875,10 @@ pub struct IslandState {
     pub pending_focus: Option<NotificationRecord>,
     /// Server ids the user dismissed, to tell their apps.
     pub pending_notif_close: Vec<u32>,
+    /// File copies and the like in progress, oldest first.
+    pub jobs: Vec<Job>,
+    /// The screen is kept on.
+    pub keep_awake: bool,
     /// Agents waiting for a permission, the one shown first.
     pub permissions: std::collections::VecDeque<PermissionAsk>,
     /// First line shown of a long permission.
@@ -953,6 +999,8 @@ impl IslandState {
             pending_notification_mutations: Vec::new(),
             pending_focus: None,
             pending_notif_close: Vec::new(),
+            jobs: Vec::new(),
+            keep_awake: false,
             permissions: Default::default(),
             permission_scroll: 0,
             permission_shown_at: None,
@@ -1015,6 +1063,7 @@ impl IslandState {
     pub fn has_activity(&self) -> bool {
         self.recording_active.is_some()
             || self.pomodoro.running
+            || !self.jobs.is_empty()
             || self.visible_mic_active().is_some()
     }
 
@@ -1060,7 +1109,9 @@ impl IslandState {
     }
 
     pub fn active_activity(&self) -> Option<Activity> {
-        if let Some(app) = self.visible_mic_active() {
+        if !self.jobs.is_empty() {
+            Some(Activity::Jobs)
+        } else if let Some(app) = self.visible_mic_active() {
             Some(Activity::MicActive {
                 app_name: app.to_string(),
             })
@@ -1106,7 +1157,7 @@ impl IslandState {
                 if n.enabled {
                     ControlAction::SetNightLightInhibited(!n.inhibited)
                 } else {
-                    ControlAction::OpenSettings(tile.settings_module())
+                    ControlAction::OpenSettings("kcm_nightlight")
                 }
             }),
             ControlTile::Power => self
@@ -1114,9 +1165,18 @@ impl IslandState {
                 .as_ref()
                 .map(|p| ControlAction::SetPowerProfile(p.next())),
             ControlTile::Mic => Some(ControlAction::ToggleMicMute),
+            ControlTile::KeepAwake => Some(ControlAction::KeepAwake(!self.keep_awake)),
+            ControlTile::Screenshot => Some(ControlAction::Screenshot),
+            ControlTile::ColorPicker => Some(ControlAction::PickColor),
         };
         if let Some(action) = action {
-            if matches!(action, ControlAction::OpenSettings(_)) {
+            // These take you out of the island.
+            if matches!(
+                action,
+                ControlAction::OpenSettings(_)
+                    | ControlAction::Screenshot
+                    | ControlAction::PickColor
+            ) {
                 self.mode = IslandMode::Idle;
                 self.sync_mode_and_targets();
             }
@@ -1144,6 +1204,7 @@ impl IslandState {
             volume: self.volume_percent.map(|p| (p, self.volume_muted)),
             battery: self.battery,
             dnd: self.dnd,
+            keep_awake: self.keep_awake,
             hovered: self.status_hovered,
             hidden: self.fullscreen_hidden,
             tuck: (self.status_dodge.amount() * 1000.0).round() as i32,
@@ -1427,6 +1488,11 @@ impl IslandState {
                 } else {
                     0.0
                 };
+                let jobs_bump = if self.recording_active.is_none() && !self.jobs.is_empty() {
+                    56.0
+                } else {
+                    0.0
+                };
                 let mic_mute_bump = if self.recording_active.is_none()
                     && self.visible_mic_active().is_some()
                     && self.mic_muted
@@ -1436,7 +1502,7 @@ impl IslandState {
                     0.0
                 };
                 (
-                    204.0 + hover_bump + charging_bump + rec_bump + mic_mute_bump,
+                    204.0 + hover_bump + charging_bump + rec_bump + jobs_bump + mic_mute_bump,
                     28.0,
                     14.0,
                     1.0,
@@ -1906,10 +1972,10 @@ impl IslandState {
                         _ => None,
                     });
                 if self.mode == IslandMode::Expanded
-                    && let Some(tile) = tile
+                    && let Some(module) = tile.and_then(ControlTile::settings_module)
                 {
                     self.pending_controls
-                        .push(ControlAction::OpenSettings(tile.settings_module()));
+                        .push(ControlAction::OpenSettings(module));
                     self.mode = IslandMode::Idle;
                     self.sync_mode_and_targets();
                     return true;
@@ -2238,6 +2304,23 @@ impl IslandState {
                 self.sync_mode_and_targets();
                 true
             }
+            IslandCommand::UpdateJob(job) => {
+                match self.jobs.iter_mut().find(|j| j.id == job.id) {
+                    Some(old) => *old = job,
+                    None => self.jobs.push(job),
+                }
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::EndJob(id) => {
+                self.jobs.retain(|j| j.id != id);
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::SetKeepAwake(on) => {
+                self.keep_awake = on;
+                true
+            }
             IslandCommand::WithdrawPermission(id) => self.drop_permission(id),
             IslandCommand::ShowNotification(id) => {
                 self.transient = None;
@@ -2554,6 +2637,14 @@ impl IslandState {
                 let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
                     return false;
                 };
+                // A download: show where it is.
+                if record.desktop_entry.is_none()
+                    && record.server_id.is_none()
+                    && single_file(record).is_some()
+                {
+                    return self
+                        .handle_hit_action(HitAction::NotificationFile(id, FileOp::Folder), now);
+                }
                 // Raised by isle itself (USB, agents…): no app to go to.
                 if record.desktop_entry.is_none()
                     && record.server_id.is_none()
@@ -2617,6 +2708,10 @@ impl IslandState {
             }
             HitAction::ControlTile(tile) => {
                 self.control_tile_clicked(tile, now);
+                true
+            }
+            HitAction::Job(id, op) => {
+                self.pending_controls.push(ControlAction::Job(id, op));
                 true
             }
             HitAction::Slider(_) => false,
@@ -3174,7 +3269,7 @@ mod tests {
             ("a2".into(), "Dos".into()),
             ("a3".into(), "Tres".into()),
         ];
-        r.urls = vec!["file:///tmp/x.png".into()];
+        r.urls = vec!["file:///tmp/x.pdf".into()];
         let labels: Vec<_> = notification_buttons(&r, |_| true)
             .into_iter()
             .map(|b| b.label)
@@ -3687,5 +3782,48 @@ mod tests {
             vec!["a\\u{202e}b\\u{1b}"]
         );
         assert_eq!(wrap_literal("日本語", 4), vec!["日本", "語"]);
+    }
+
+    #[test]
+    fn jobs_show_until_they_end() {
+        let t0 = Instant::now();
+        let mut st = test_state();
+        let job = Job {
+            id: 3,
+            percent: 10,
+            ..Default::default()
+        };
+        st.apply(IslandCommand::UpdateJob(job.clone()), t0);
+        assert_eq!(st.mode, IslandMode::Compact);
+        st.apply(IslandCommand::UpdateJob(Job { percent: 50, ..job }), t0);
+        assert_eq!((st.jobs.len(), st.jobs[0].percent), (1, 50));
+        st.handle_hit_action(HitAction::Job(3, JobOp::Cancel), t0);
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::Job(3, JobOp::Cancel)]
+        );
+        st.apply(IslandCommand::EndJob(3), t0);
+        assert_eq!(st.mode, IslandMode::Idle);
+    }
+
+    #[test]
+    fn file_urls_survive_a_round_trip() {
+        for path in ["/a b/ñ%20#?.png", "/mnt/Imágenes/x.jpg"] {
+            assert_eq!(file_url_path(&path_file_url(path)).as_deref(), Some(path));
+        }
+        assert!(is_picture("/a/B.PNG") && !is_picture("/a/png"));
+    }
+
+    #[test]
+    fn pictures_can_be_edited_and_trashed() {
+        let mut r = note(1, "spectacle");
+        r.urls = vec!["file:///x/c.png".into()];
+        let labels = |r: &NotificationRecord| -> Vec<String> {
+            let buttons = notification_buttons(r, |_| true);
+            buttons.into_iter().map(|b| b.label).collect()
+        };
+        assert_eq!(labels(&r), ["Copiar", "Editar", "Carpeta", "Borrar"]);
+        r.urls = vec!["file:///x/c.zip".into()];
+        assert_eq!(labels(&r), ["Copiar", "Abrir", "Carpeta"]);
     }
 }

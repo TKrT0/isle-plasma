@@ -112,7 +112,7 @@ pub fn parse_image_data(hints: &HashMap<String, OwnedValue>) -> TrayIcon {
 }
 
 /// Thumbnail of a local picture; `None` if it is not one, is too big or cannot be read.
-fn load_thumbnail(path: &str) -> Option<TrayIcon> {
+pub(crate) fn load_thumbnail(path: &str) -> Option<TrayIcon> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES as u64 {
         return None;

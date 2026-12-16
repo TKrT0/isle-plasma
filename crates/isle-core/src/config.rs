@@ -233,6 +233,8 @@ pub struct NotificationsConfig {
     pub window_attention: bool,
     /// App ids whose attention requests are ignored, e.g. `org.kde.konsole`.
     pub attention_exclude: Vec<String>,
+    /// Announce files that finish downloading.
+    pub downloads: bool,
 }
 
 impl Default for NotificationsConfig {
@@ -240,6 +242,7 @@ impl Default for NotificationsConfig {
         Self {
             window_attention: true,
             attention_exclude: Vec::new(),
+            downloads: true,
         }
     }
 }
@@ -375,6 +378,7 @@ media = false              # Desactivado por defecto (lo maneja Punchi Dock)
 [notifications]
 window_attention = true    # Avisar cuando una ventana pide atención (apps sin notificaciones)
 attention_exclude = []     # app_id a ignorar, p. ej. ["org.kde.konsole"]
+downloads = true           # Avisar al terminar una descarga del navegador (se aplica al reiniciar isle)
 
 [status_pill]
 enabled = true             # Píldora de estado arriba a la derecha (red, volumen, batería)

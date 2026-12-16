@@ -419,6 +419,7 @@ fn snapshot_status_pill() {
             state: BatteryChargeState::Discharging,
         }),
         dnd: false,
+        keep_awake: false,
         hovered: false,
         hidden: false,
         tuck: 0,
@@ -518,6 +519,7 @@ fn snapshot_status_tray_menu() {
         volume: Some((70, false)),
         battery: None,
         dnd: false,
+        keep_awake: false,
         hovered: true,
         hidden: false,
         tuck: 0,
@@ -598,6 +600,7 @@ fn snapshot_status_devices() {
         volume: Some((40, false)),
         battery: None,
         dnd: false,
+        keep_awake: false,
         hovered: false,
         hidden: false,
         tuck: 0,
@@ -878,4 +881,21 @@ fn snapshot_permission() {
 fn snapshot_permission_long() {
     let (mut st, t0) = permission(&"for f in *.rs; do wc -l \"$f\"; done && ".repeat(16));
     assert_snapshot("permission_long", &render(&mut st, t0, 1.25));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_job() {
+    let (mut st, t0) = frozen_state();
+    let job = isle_core::Job {
+        id: 1,
+        title: "Copiando".into(),
+        detail: "vacaciones-2025.mkv".into(),
+        percent: 42,
+        can_cancel: true,
+        can_suspend: true,
+        ..Default::default()
+    };
+    st.apply(IslandCommand::UpdateJob(job), t0);
+    assert_snapshot("job", &render(&mut st, t0, 1.25));
 }

@@ -16,8 +16,8 @@ pub use config::{
     WindowMode, WorkspacePillConfig,
 };
 pub use control::{
-    AudioOutput, BluetoothStatus, ControlAction, ControlTile, NightLightStatus, PhoneStatus,
-    PowerProfile, PowerProfileStatus, Slider, UsbDrive,
+    AudioOutput, BluetoothStatus, ControlAction, ControlTile, Job, JobOp, NightLightStatus,
+    PhoneStatus, PowerProfile, PowerProfileStatus, Slider, UsbDrive,
 };
 pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};
 pub use motion::{CubicBezier, Spring1D};
@@ -27,8 +27,8 @@ pub use state::{
     NOTIFICATION_HISTORY, NOTIFICATION_PAGE_ROWS, NetworkKind, NetworkStatus, NotifButton,
     NotificationMutation, NotificationRecord, OPEN_LINES, PERMISSION_LINES, PendingNotifAction,
     PermissionAnswer, PermissionAsk, RecorderAction, RecordingStatus, StatusView, TaskMutation,
-    TransientEvent, UsagePool, UsageWindow, file_url_path, is_progress_update,
-    notification_buttons, wrap_words,
+    TransientEvent, UsagePool, UsageWindow, file_url_path, is_picture, is_progress_update,
+    notification_buttons, path_file_url, wrap_words,
 };
 pub use storage::{NotificationStore, TaskItem, TaskStore, load_local_ics_event_days};
 pub use theme::{ResolvedTheme, Rgba};

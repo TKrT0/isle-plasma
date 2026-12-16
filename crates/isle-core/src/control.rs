@@ -10,29 +10,60 @@ pub enum ControlTile {
     NightLight,
     Power,
     Mic,
+    KeepAwake,
+    Screenshot,
+    ColorPicker,
 }
 
 impl ControlTile {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Wifi,
         Self::Bluetooth,
         Self::Dnd,
         Self::NightLight,
         Self::Power,
         Self::Mic,
+        Self::KeepAwake,
+        Self::Screenshot,
+        Self::ColorPicker,
     ];
 
     /// KDE System Settings module opened by a right click on the tile.
-    pub fn settings_module(self) -> &'static str {
-        match self {
+    pub fn settings_module(self) -> Option<&'static str> {
+        Some(match self {
             Self::Wifi => "kcm_networkmanagement",
             Self::Bluetooth => "kcm_bluetooth",
             Self::Dnd => "kcm_notifications",
             Self::NightLight => "kcm_nightlight",
             Self::Power => "kcm_powerdevilprofilesconfig",
             Self::Mic => "kcm_pulseaudio",
-        }
+            Self::KeepAwake => "kcm_powerdevilprofilesconfig",
+            Self::Screenshot | Self::ColorPicker => return None,
+        })
     }
+}
+
+/// A file copy or similar in progress, as its app reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Job {
+    pub id: u32,
+    /// What it does: `Copiando`.
+    pub title: String,
+    /// The file it is on.
+    pub detail: String,
+    /// `file://` URL of the destination.
+    pub dest: Option<String>,
+    pub percent: u8,
+    pub suspended: bool,
+    pub can_cancel: bool,
+    pub can_suspend: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOp {
+    Cancel,
+    Suspend,
+    Resume,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -173,6 +204,13 @@ pub enum ControlAction {
     /// Unmount and power off, so it can be pulled out.
     EjectUsb(String),
     OpenSettings(&'static str),
+    /// Keep the screen on and the computer awake, until switched off or isle ends.
+    KeepAwake(bool),
+    /// Let the user choose a region, save it and announce it.
+    Screenshot,
+    /// Let the user click a colour on the screen.
+    PickColor,
+    Job(u32, JobOp),
 }
 
 /// Slider value (0-100) for a pointer at `x` over a track starting at `track_x`.

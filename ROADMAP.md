@@ -66,8 +66,11 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 
 - **Centro de notificaciones ✅:** el clic lleva siempre a algún sitio (acción de la app con `ActivationToken`, la ventana que envió el aviso, abrir la app o el texto completo); urgentes que atraviesan No molestar, reaviso cuando hay novedades, cierre comunicado a la app, icono y miniatura, enlaces y respuesta en línea. Lo que se abre desde la isla vive en su propio scope de systemd y sobrevive a un reinicio.
 
+- **Archivos, pantalla y terminal ✅:** copias de Dolphin con progreso, pausa y cancelar, y de skwir con progreso; descargas terminadas; captura y selector de color desde Control; editar y borrar capturas; No suspender; aviso de comandos largos en fish y zsh.
+
 ### Pendientes menores
 - Uso de ChatGPT desde los logs de Codex cuando no hay red (el original lo hace; hoy se queda con el último dato).
 - Codex: probar los permisos con Codex real al instalarlo (pasos en el [README](./README.md)) y recordar la ventana de su sesión, como con Claude Code; hoy se busca por el proceso.
 - Ir a la pestaña exacta de la terminal, no solo a la ventana.
 - Mostrar los cambios, y no solo el archivo, cuando un agente pide permiso para editar.
+- Ideas propuestas, sin decidir: responder a las preguntas de Claude desde la isla y panel de sesiones de agentes; recordatorios con hora y repetidos; posponer avisos; captura rápida; modo enfoque; portapapeles con buscador y fijados.

@@ -1,12 +1,12 @@
-//! Control tab: six quick toggles on the left, volume/brightness sliders and battery on
+//! Control tab: nine quick actions on the left, volume/brightness sliders and battery on
 //! the right. Click a tile to toggle, right click to open its System Settings page.
 
 use super::*;
 use isle_core::{ControlTile, NetworkKind, Slider};
 
 const TILE_W: f32 = 108.0;
-const TILE_H: f32 = 69.0;
-const TILE_GAP: f32 = 8.0;
+const TILE_H: f32 = 44.0;
+const TILE_GAP: f32 = 7.0;
 
 struct TileView {
     icon: CachedIconId,
@@ -110,6 +110,32 @@ fn tile_view(state: &IslandState, tile: ControlTile) -> TileView {
             on: !state.mic_muted,
             available: true,
         },
+        ControlTile::KeepAwake => TileView {
+            icon: CachedIconId::Cup,
+            title: "No suspender",
+            subtitle: if state.keep_awake {
+                "Activado"
+            } else {
+                "Desactivado"
+            }
+            .into(),
+            on: state.keep_awake,
+            available: true,
+        },
+        ControlTile::Screenshot => TileView {
+            icon: CachedIconId::Image,
+            title: "Captura",
+            subtitle: "Elegir zona".into(),
+            on: false,
+            available: true,
+        },
+        ControlTile::ColorPicker => TileView {
+            icon: CachedIconId::Dropper,
+            title: "Color",
+            subtitle: "Copiar HEX".into(),
+            on: false,
+            available: true,
+        },
     }
 }
 
@@ -129,7 +155,7 @@ impl Renderer {
     ) {
         let theme = &state.theme;
         let pointer = state.pointer_pos;
-        let grid_y = y + (h - (TILE_H * 2.0 + TILE_GAP)) * 0.5;
+        let grid_y = y + (h - (TILE_H * 3.0 + TILE_GAP * 2.0)) * 0.5;
 
         for (i, tile) in ControlTile::ALL.into_iter().enumerate() {
             let tx = x + (i % 3) as f32 * (TILE_W + TILE_GAP);
@@ -150,7 +176,7 @@ impl Renderer {
                     ty * scale,
                     TILE_W * scale,
                     TILE_H * scale,
-                    16.0 * scale,
+                    13.0 * scale,
                 ) {
                     fill_path(pixmap, &p, bg);
                 }
@@ -160,12 +186,12 @@ impl Renderer {
                     ty * scale,
                     TILE_W * scale,
                     TILE_H * scale,
-                    16.0 * scale,
+                    13.0 * scale,
                     a,
                     scale,
                 );
             } else {
-                let r = 16.0;
+                let r = 13.0;
                 let bg = if hovered {
                     theme.glass_button_hover
                 } else {
@@ -191,9 +217,9 @@ impl Renderer {
                 };
                 icons::draw_wifi(
                     pixmap,
-                    (tx + 21.0) * scale,
-                    (ty + 21.0) * scale,
-                    16.0 * scale,
+                    (tx + 16.0) * scale,
+                    (ty + TILE_H * 0.5) * scale,
+                    14.0 * scale,
                     bars,
                     off,
                     fg.with_alpha(a),
@@ -202,28 +228,28 @@ impl Renderer {
                 self.draw_cached_icon(
                     pixmap,
                     view.icon,
-                    (tx + 21.0) * scale,
-                    (ty + 21.0) * scale,
-                    16.0 * scale,
+                    (tx + 16.0) * scale,
+                    (ty + TILE_H * 0.5) * scale,
+                    14.0 * scale,
                     fg.with_alpha(a),
                 );
             }
             self.draw_text(
                 pixmap,
                 view.title,
-                tx + 12.0,
-                ty + 36.0,
-                11.6,
+                tx + 29.0,
+                ty + 7.5,
+                10.1,
                 true,
                 fg.with_alpha(a),
                 scale,
             );
             self.draw_text(
                 pixmap,
-                &truncate(&view.subtitle, 15),
-                tx + 12.0,
-                ty + 51.0,
-                10.4,
+                &truncate(&view.subtitle, 13),
+                tx + 29.0,
+                ty + 22.5,
+                9.8,
                 false,
                 fg.with_alpha(if view.on { 0.82 } else { 0.6 } * a),
                 scale,

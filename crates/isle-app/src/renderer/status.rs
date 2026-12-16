@@ -82,6 +82,7 @@ enum Item {
     Volume,
     Battery(String),
     Dnd,
+    KeepAwake,
 }
 
 fn items(view: &StatusView) -> Vec<Item> {
@@ -107,6 +108,9 @@ fn items(view: &StatusView) -> Vec<Item> {
     }
     if view.dnd {
         out.push(Item::Dnd);
+    }
+    if view.keep_awake {
+        out.push(Item::KeepAwake);
     }
     out
 }
@@ -605,6 +609,16 @@ impl Renderer {
                         scale,
                     );
                 }
+                Item::KeepAwake => {
+                    self.draw_cached_icon(
+                        pixmap,
+                        CachedIconId::Cup,
+                        (x + 7.5) * scale,
+                        cy * scale,
+                        14.0 * scale,
+                        theme.text_primary,
+                    );
+                }
                 Item::Dnd => {
                     self.draw_cached_icon(
                         pixmap,
@@ -653,6 +667,7 @@ mod tests {
                 state: BatteryChargeState::Discharging,
             }),
             dnd: false,
+            keep_awake: false,
             hovered: false,
             hidden: false,
             tuck: 0,
@@ -684,6 +699,7 @@ mod tests {
             volume: None,
             battery: None,
             dnd: false,
+            keep_awake: false,
             hovered: false,
             hidden: false,
             tuck: 0,

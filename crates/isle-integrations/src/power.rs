@@ -80,6 +80,7 @@ fn battery_minutes(state: BatteryChargeState, to_empty: i64, to_full: i64) -> Op
 pub struct RuntimeMonitorOptions {
     pub osd_enabled: bool,
     pub notifications_enabled: bool,
+    pub downloads_enabled: bool,
     pub clipboard_enabled: bool,
     pub klipper_seed_only: bool,
     pub recorder: RecorderConfig,
@@ -183,6 +184,7 @@ pub fn spawn_runtime_monitors(
                 let sink_p = sink.clone();
                 let sink_c = sink.clone();
                 let sink_n = sink.clone();
+                let sink_d = sink.clone();
                 tokio::join!(
                     crate::network::watch_network(sink_n),
                     crate::control::watch_bluetooth(sink.clone()),
@@ -194,7 +196,8 @@ pub fn spawn_runtime_monitors(
                     crate::devices::watch_phone(sink.clone()),
                     crate::devices::watch_usb(sink.clone()),
                     crate::devices::watch_camera(sink.clone()),
-                    crate::control::run_control_loop(control_rx),
+                    crate::control::run_control_loop(control_rx, sink.clone()),
+                    crate::jobs::serve_jobs(sink.clone()),
                     crate::tray::run_tray(sink.clone(), tray_rx),
                     async move {
                         if opts.osd_enabled {
@@ -212,6 +215,11 @@ pub fn spawn_runtime_monitors(
                         }
                     },
                     watch_upower_battery(sink_p),
+                    async move {
+                        if opts.downloads_enabled {
+                            crate::downloads::watch_downloads(sink_d).await;
+                        }
+                    },
                     async move {
                         if opts.clipboard_enabled {
                             watch_klipper_clipboard(sink_c, clipboard_rx, opts.klipper_seed_only)

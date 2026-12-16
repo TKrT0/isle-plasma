@@ -138,7 +138,7 @@ fn parent_pid(stat: &str) -> Option<u32> {
         .ok()
 }
 
-fn ancestors() -> Vec<u32> {
+pub fn ancestors() -> Vec<u32> {
     let parent = |pid: &u32| {
         let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
         parent_pid(&String::from_utf8_lossy(&stat)).filter(|p| *p > 1)

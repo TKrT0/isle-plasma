@@ -732,3 +732,51 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.close();
     pb.finish()
 }
+
+/// Steaming cup: the screen is kept on.
+pub fn draw_cup(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
+    let s = size / 16.0;
+    let (x, y) = (cx - 8.0 * s, cy - 8.0 * s);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + 2.5 * s, y + 6.5 * s);
+    pb.line_to(x + 11.0 * s, y + 6.5 * s);
+    pb.line_to(x + 11.0 * s, y + 10.5 * s);
+    pb.quad_to(x + 11.0 * s, y + 14.0 * s, x + 7.5 * s, y + 14.0 * s);
+    pb.line_to(x + 6.0 * s, y + 14.0 * s);
+    pb.quad_to(x + 2.5 * s, y + 14.0 * s, x + 2.5 * s, y + 10.5 * s);
+    pb.close();
+    // Handle, then steam.
+    pb.move_to(x + 11.0 * s, y + 7.8 * s);
+    pb.quad_to(x + 14.4 * s, y + 7.8 * s, x + 14.0 * s, y + 9.8 * s);
+    pb.quad_to(x + 13.6 * s, y + 11.6 * s, x + 11.0 * s, y + 11.4 * s);
+    for dx in [5.2, 8.4] {
+        pb.move_to(x + dx * s, y + 2.0 * s);
+        pb.line_to(x + dx * s, y + 4.2 * s);
+    }
+    if let Some(path) = pb.finish() {
+        stroke_safe(pixmap, &path, color, 1.4 * s);
+    }
+}
+
+/// Eyedropper, for the colour picker.
+pub fn draw_dropper(pixmap: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Rgba) {
+    let s = size / 16.0;
+    let (x, y) = (cx - 8.0 * s, cy - 8.0 * s);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + 8.6 * s, y + 5.0 * s);
+    pb.line_to(x + 2.6 * s, y + 11.0 * s);
+    pb.line_to(x + 2.2 * s, y + 13.8 * s);
+    pb.line_to(x + 5.0 * s, y + 13.4 * s);
+    pb.line_to(x + 11.0 * s, y + 7.4 * s);
+    pb.move_to(x + 7.4 * s, y + 3.8 * s);
+    pb.line_to(x + 12.2 * s, y + 8.6 * s);
+    if let Some(path) = pb.finish() {
+        stroke_safe(pixmap, &path, color, 1.4 * s);
+    }
+    let mut bulb = PathBuilder::new();
+    bulb.move_to(x + 10.0 * s, y + 6.0 * s);
+    bulb.line_to(x + 12.4 * s, y + 3.6 * s);
+    if let Some(path) = bulb.finish() {
+        stroke_safe(pixmap, &path, color, 3.4 * s);
+    }
+}

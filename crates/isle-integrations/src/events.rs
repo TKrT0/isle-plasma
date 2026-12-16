@@ -1,5 +1,5 @@
 use isle_core::{
-    AgyUsageState, BatteryStatus, BluetoothStatus, ClipboardEntry, MenuNode, NetworkStatus,
+    AgyUsageState, BatteryStatus, BluetoothStatus, ClipboardEntry, Job, MenuNode, NetworkStatus,
     NightLightStatus, NotificationRecord, PhoneStatus, PowerProfileStatus, RecordingStatus,
     TrayIcon, TrayItem, UsbDrive,
 };
@@ -81,6 +81,18 @@ pub enum SystemEvent {
         failed: bool,
         subtitle: String,
     },
+    /// A file copy started or moved on.
+    Job(Job),
+    JobEnded {
+        id: u32,
+        cancelled: bool,
+        error: Option<String>,
+    },
+    /// A browser finished downloading this file.
+    Downloaded(Box<NotificationRecord>),
+    KeepAwake(bool),
+    /// The colour picked on the screen, as `#RRGGBB`.
+    ColorPicked(String),
     ClipboardUpdated(Vec<ClipboardEntry>),
     AgyUsageUpdated(AgyUsageState),
     RecorderUpdated {

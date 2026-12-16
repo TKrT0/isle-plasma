@@ -245,6 +245,11 @@ impl Renderer {
             return;
         }
 
+        if let Some(job) = state.jobs.first() {
+            self.draw_job(pixmap, state, hits, job, pill, charging_pad, alpha, scale);
+            return;
+        }
+
         if let Some(app) = state.visible_mic_active().map(str::to_string) {
             if state.mic_muted {
                 // Muted microphone: calm red indicator + crossed mic icon + dimmed app + Mute badge
@@ -368,6 +373,106 @@ impl Renderer {
             12.0,
             false,
             theme.text_secondary.with_alpha(0.84 * alpha),
+            scale,
+        );
+    }
+
+    /// A file copy: ring, file, percent, and the buttons its app allows.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_job(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        job: &isle_core::Job,
+        pill: PillRect,
+        right_pad: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        use isle_core::JobOp;
+        let theme = &state.theme;
+        let cy = pill.y + pill.height * 0.5;
+        icons::draw_progress_ring(
+            pixmap,
+            (pill.x + 17.0) * scale,
+            cy * scale,
+            7.0 * scale,
+            2.0 * scale,
+            job.percent as f32 / 100.0,
+            Rgba::rgb(255, 255, 255).with_alpha(0.20 * alpha),
+            if job.suspended {
+                theme.reminders_orange
+            } else {
+                theme.signal_blue
+            }
+            .with_alpha(alpha),
+        );
+
+        let d = 20.0;
+        let mut right = pill.x + pill.width - 8.0 - right_pad;
+        let pause = if job.suspended {
+            (CachedIconId::Play, JobOp::Resume)
+        } else {
+            (CachedIconId::Pause, JobOp::Suspend)
+        };
+        let buttons = [
+            job.can_cancel
+                .then_some((CachedIconId::Close, JobOp::Cancel)),
+            job.can_suspend.then_some(pause),
+        ];
+        for (icon, op) in buttons.into_iter().flatten() {
+            let (x, y) = (right - d, cy - d * 0.5);
+            let hovered = state
+                .pointer_pos
+                .is_some_and(|(px, py)| px >= x && px <= x + d && py >= y && py <= y + d);
+            draw_frosted_button(pixmap, x, y, d, d, hovered, theme, alpha, scale);
+            self.draw_cached_icon(
+                pixmap,
+                icon,
+                (x + d * 0.5) * scale,
+                cy * scale,
+                9.5 * scale,
+                theme.text_primary.with_alpha(0.94 * alpha),
+            );
+            hits.targets.push(HitTarget {
+                x: x - 1.0,
+                y: y - 2.0,
+                width: d + 2.0,
+                height: d + 4.0,
+                action: HitAction::Job(job.id, op),
+            });
+            right = x - 5.0;
+        }
+
+        // Monospace UI font: ~0.6 em per glyph.
+        let percent = format!("{}%", job.percent);
+        let percent_x = right - 3.0 - percent.len() as f32 * 12.0 * 0.6;
+        self.draw_text(
+            pixmap,
+            &percent,
+            percent_x,
+            cy - 7.0,
+            12.0,
+            true,
+            theme.text_secondary.with_alpha(0.9 * alpha),
+            scale,
+        );
+        let label = match state.jobs.len() {
+            1 if job.detail.is_empty() => job.title.clone(),
+            1 => job.detail.clone(),
+            n => format!("{n} tareas"),
+        };
+        let x = pill.x + 31.0;
+        let room = ((percent_x - 6.0 - x) / (11.5 * 0.6)).max(1.0) as usize;
+        self.draw_text(
+            pixmap,
+            &truncate(&label, room),
+            x,
+            cy - 6.8,
+            11.5,
+            true,
+            theme.text_primary.with_alpha(alpha),
             scale,
         );
     }

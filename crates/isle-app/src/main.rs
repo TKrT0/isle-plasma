@@ -3,6 +3,7 @@ mod clipboard_wl;
 mod icons;
 mod ipc;
 mod renderer;
+mod shell;
 #[cfg(test)]
 mod snapshot_tests;
 mod surface;
@@ -29,6 +30,15 @@ fn main() {
             }
             return;
         }
+        Some("shell") => {
+            if let Err(msg) = shell::run_shell_command(&args[1..]) {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("shell-opened") => return shell::shell_opened(&args[1..]),
+        Some("command-done") => return shell::command_done(&args[1..]),
         _ => {}
     }
     let request = match args.first().map(String::as_str) {

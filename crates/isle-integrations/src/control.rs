@@ -12,7 +12,7 @@ use isle_core::{
 use std::collections::HashMap;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream, message::Type as MessageType};
 
 const BLUEZ: &str = "org.bluez";
@@ -328,10 +328,12 @@ async fn read_activities(conn: &Connection) -> (Vec<(String, String)>, String) {
 
 /// Carries out D-Bus control actions. Holds the Night Light inhibit cookie: KWin drops
 /// the inhibition if this connection closes, so a crash never leaves it paused.
-pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>) {
+pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>, sink: EventSink) {
     let mut system: Option<Connection> = None;
     let mut session: Option<Connection> = None;
     let mut night_light_cookie: Option<u32> = None;
+    // logind lifts the inhibition when this closes, so a crash never leaves it on.
+    let mut awake: Option<OwnedFd> = None;
     while let Some(action) = rx.recv().await {
         let result = match action.clone() {
             ControlAction::ToggleWifi => match system_conn(&mut system).await {
@@ -454,12 +456,68 @@ pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>) {
                 Some(conn) => set_brightness(conn, percent).await,
                 None => Ok(()),
             },
+            ControlAction::KeepAwake(on) => {
+                let result = match system_conn(&mut system).await {
+                    Some(conn) if on => inhibit_sleep(conn).await.map(|fd| awake = Some(fd)),
+                    _ => {
+                        awake = None;
+                        Ok(())
+                    }
+                };
+                sink(SystemEvent::KeepAwake(awake.is_some()));
+                result
+            }
+            ControlAction::PickColor => match session_conn(&mut session).await {
+                // It ends when the user clicks: do not hold other actions meanwhile.
+                Some(conn) => {
+                    tokio::spawn(pick_color(conn.clone(), sink.clone()));
+                    Ok(())
+                }
+                None => Ok(()),
+            },
+            ControlAction::Job(id, op) => crate::jobs::request(id, op).await,
             // Audio and settings actions are handled by the app layer.
             _ => Ok(()),
         };
         if let Err(err) = result {
             warn!(?action, "control action failed: {err}");
         }
+    }
+}
+
+async fn inhibit_sleep(conn: &Connection) -> zbus::Result<OwnedFd> {
+    conn.call_method(
+        Some("org.freedesktop.login1"),
+        "/org/freedesktop/login1",
+        Some("org.freedesktop.login1.Manager"),
+        "Inhibit",
+        &("idle:sleep", "isle", "Activado desde la isla", "block"),
+    )
+    .await?
+    .body()
+    .deserialize()
+}
+
+/// KWin's picker. Cancelling it (Esc) comes back as an error: nothing to say.
+async fn pick_color(conn: Connection, sink: EventSink) {
+    // Let the island close, or it would be in the way.
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let reply = conn
+        .call_method(
+            Some(KWIN),
+            "/ColorPicker",
+            Some("org.kde.kwin.ColorPicker"),
+            "pick",
+            &(),
+        )
+        .await
+        .and_then(|r| r.body().deserialize::<(u32,)>());
+    match reply {
+        Ok((argb,)) => sink(SystemEvent::ColorPicked(format!(
+            "#{:06X}",
+            argb & 0x00ff_ffff
+        ))),
+        Err(err) => tracing::debug!("no colour picked: {err}"),
     }
 }
 
