@@ -1,46 +1,70 @@
-//! Meta+N for a new reminder, registered with KDE so that System Settings → Shortcuts lists
-//! it under "isle" and can change it.
+//! isle's global shortcuts, registered with KDE so that System Settings → Shortcuts lists
+//! them under "isle" and can change them.
 
 use crate::events::{EventSink, SystemEvent};
 use futures_util::StreamExt;
 use tracing::{debug, warn};
 use zbus::{Connection, MatchRule, MessageStream, message::Type};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortcut {
+    QuickAdd,
+    Clipboard,
+    Scan,
+}
+
+const META: i32 = 0x1000_0000;
+const SHIFT: i32 = 0x0200_0000;
+/// Action, the name shown for it, and its default keys (`Qt::Key` is the letter's code).
+const SHORTCUTS: [(Shortcut, &str, &str, i32); 3] = [
+    (
+        Shortcut::QuickAdd,
+        "quick-add",
+        "Nuevo recordatorio",
+        META | 'N' as i32,
+    ),
+    (
+        Shortcut::Clipboard,
+        "clipboard",
+        "Portapapeles",
+        META | SHIFT | 'V' as i32,
+    ),
+    (
+        Shortcut::Scan,
+        "scan",
+        "Copiar texto o QR de la pantalla",
+        META | SHIFT | 'T' as i32,
+    ),
+];
 const SERVICE: &str = "org.kde.kglobalaccel";
-/// Component, action, and the names shown for them.
-const ACTION: [&str; 4] = ["isle", "quick-add", "isle", "Nuevo recordatorio"];
-/// `Qt::META | Qt::Key_N`.
-const META_N: i32 = 0x1000_004E;
+const COMPONENT: &str = "isle";
 /// `KGlobalAccel` flags.
 const SET_PRESENT: u32 = 2;
 const IS_DEFAULT: u32 = 8;
 
 async fn register(conn: &Connection) -> zbus::Result<()> {
-    let call = async |method: &str, flags: u32| {
-        let (path, iface) = ("/kglobalaccel", Some("org.kde.KGlobalAccel"));
-        let args = (&ACTION[..], &[META_N][..], flags);
-        conn.call_method(Some(SERVICE), path, iface, method, &args)
-            .await
-    };
-    conn.call_method(
-        Some(SERVICE),
-        "/kglobalaccel",
-        Some("org.kde.KGlobalAccel"),
-        "doRegister",
-        &(&ACTION[..],),
-    )
-    .await?;
-    call("setShortcut", IS_DEFAULT).await?;
-    // The keys in use: the default, or what the user chose in Settings.
-    let reply = call("setShortcut", SET_PRESENT).await?;
-    let keys: Vec<i32> = reply.body().deserialize()?;
-    debug!(?keys, "reminder shortcut");
+    let (path, iface) = ("/kglobalaccel", Some("org.kde.KGlobalAccel"));
+    for (_, action, label, keys) in SHORTCUTS {
+        let id = &[COMPONENT, action, COMPONENT, label][..];
+        conn.call_method(Some(SERVICE), path, iface, "doRegister", &(id,))
+            .await?;
+        let mut used = Vec::new();
+        // The last reply has the keys in use: the default, or what the user chose.
+        for flags in [IS_DEFAULT, SET_PRESENT] {
+            let args = (id, &[keys][..], flags);
+            let reply = conn
+                .call_method(Some(SERVICE), path, iface, "setShortcut", &args)
+                .await?;
+            used = reply.body().deserialize::<Vec<i32>>()?;
+        }
+        debug!(action, ?used, "global shortcut");
+    }
     Ok(())
 }
 
 pub async fn watch_shortcut(sink: EventSink) {
     if let Err(err) = run(&sink).await {
-        warn!("no global shortcut for reminders: {err}");
+        warn!("no global shortcuts: {err}");
     }
 }
 
@@ -51,7 +75,7 @@ async fn run(sink: &EventSink) -> zbus::Result<()> {
         .sender(SERVICE)?
         .interface("org.kde.kglobalaccel.Component")?
         .member("globalShortcutPressed")?
-        .arg(0, ACTION[0])?
+        .arg(0, COMPONENT)?
         .build();
     let mut pressed = MessageStream::for_match_rule(pressed, &conn, None).await?;
     let dbus = zbus::fdo::DBusProxy::new(&conn).await?;
@@ -64,9 +88,9 @@ async fn run(sink: &EventSink) -> zbus::Result<()> {
             Some(Ok(msg)) = pressed.next() => {
                 let body = msg.body();
                 if let Ok((_, action, _)) = body.deserialize::<(String, String, i64)>()
-                    && action == ACTION[1]
+                    && let Some((shortcut, ..)) = SHORTCUTS.iter().find(|s| s.1 == action)
                 {
-                    sink(SystemEvent::QuickAdd);
+                    sink(SystemEvent::Shortcut(*shortcut));
                 }
             }
             // KWin restarted: it forgot us.

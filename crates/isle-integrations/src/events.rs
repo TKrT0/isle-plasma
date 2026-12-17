@@ -93,8 +93,14 @@ pub enum SystemEvent {
     KeepAwake(bool),
     /// The colour picked on the screen, as `#RRGGBB`.
     ColorPicked(String),
-    /// The global shortcut for a new reminder.
-    QuickAdd,
+    /// One of `shortcut::Shortcut` was pressed.
+    Shortcut(crate::shortcut::Shortcut),
+    /// Text read from a picture; `code` if it was in a QR or bar code.
+    Qr(isle_core::QrCode),
+    Scanned {
+        text: String,
+        code: bool,
+    },
     ClipboardUpdated(Vec<ClipboardEntry>),
     AgyUsageUpdated(AgyUsageState),
     RecorderUpdated {

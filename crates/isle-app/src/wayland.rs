@@ -3,7 +3,10 @@ use crate::renderer::{
     Renderer, WORKSPACE_CANVAS_HEIGHT, WORKSPACE_CANVAS_WIDTH, WorkspaceFrame, WorkspaceHitKind, panel_blur_shapes, panel_shapes, status_pill_rect, workspace_pill_rect, STATUS_CANVAS_HEIGHT, STATUS_CANVAS_WIDTH, STATUS_PILL_CANVAS_HEIGHT, StatusFrame, StatusHitKind};
 use crate::surface::{IslandSurface, SurfaceGlobals, SurfaceKind};
 use chrono::Timelike;
+use isle_core::storage::PinStore;
+use isle_integrations::shortcut::Shortcut;
 use isle_core::{
+    ClipOp,
     CANVAS_HEIGHT, CANVAS_WIDTH, Config, ControlAction, Desktop, ExpandedTab, KdeActivity,
     TrayAction, TrayMenu, WorkspaceView, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
     LayerKind, PillRect, PositionAnchor, PositionConfig, ResolvedTheme, NotificationMutation, NotificationRecord, NotificationStore, TaskMutation, TaskStore,
@@ -223,6 +226,7 @@ pub struct IsleApp {
     data_control_mgr: Option<ExtDataControlManagerV1>,
     data_control_dev: Option<ExtDataControlDeviceV1>,
     clip_store: WaylandClipboardStore,
+    pin_store: Option<PinStore>,
     clip_tx: channel::Sender<CapturedClip>,
 
     pointer: Option<wl_pointer::WlPointer>,
@@ -367,7 +371,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         RuntimeMonitorOptions {
             osd_enabled: config.modules.osd,
             notifications_enabled: config.modules.notifications,
-            shortcut_enabled: config.modules.tasks,
+            shortcut_enabled: config.modules.tasks || config.modules.clipboard,
             downloads_enabled: config.modules.notifications && config.notifications.downloads,
             clipboard_enabled: config.modules.clipboard,
             klipper_seed_only: data_control_mgr.is_some(),
@@ -392,6 +396,16 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
     if calendar_enabled {
         state.calendar_event_days = load_local_ics_event_days();
     }
+    let mut clip_store = WaylandClipboardStore::new();
+    let pin_store = (state.config.modules.clipboard)
+        .then(PinStore::open_default)
+        .flatten();
+    match pin_store.as_ref().map(PinStore::list) {
+        Some(Ok(pins)) => pins.into_iter().for_each(|pin| clip_store.restore(pin)),
+        Some(Err(err)) => warn!("could not read the pinned clipboard: {err}"),
+        None => {}
+    }
+    state.clipboard_items = clip_store.ui_entries();
     let notification_store = if state.config.modules.notifications {
         let store = NotificationStore::open_default();
         if let Some(s) = &store {
@@ -449,7 +463,8 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         next_window_key: 1,
         data_control_mgr,
         data_control_dev: None,
-        clip_store: WaylandClipboardStore::new(),
+        clip_store,
+        pin_store,
         clip_tx,
         pointer: None,
         keyboard: None,
@@ -534,7 +549,9 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
                         while let Ok((stream, _)) = listener.accept() {
                             if let Some(req) = crate::ipc::read_request(&stream) {
                                 if let Some(tab) = req.open.as_deref() {
-                                    if let Some(tab) = crate::ipc::tab_by_name(tab) {
+                                    if tab == "scan" {
+                                        app.run_control(ControlAction::ScanScreen);
+                                    } else if let Some(tab) = crate::ipc::tab_by_name(tab) {
                                         app.apply_command(IslandCommand::OpenTab(tab), &qh_ipc);
                                     }
                                     continue;
@@ -936,7 +953,15 @@ impl IsleApp {
                 self.apply_command(IslandCommand::SetKeepAwake(on), qh);
                 self.redraw_status_if_changed(qh);
             }
-            SystemEvent::QuickAdd => self.apply_command(IslandCommand::QuickAdd, qh),
+            SystemEvent::Shortcut(shortcut) => match shortcut {
+                Shortcut::QuickAdd => self.apply_command(IslandCommand::QuickAdd, qh),
+                Shortcut::Clipboard => {
+                    self.apply_command(IslandCommand::OpenTab(ExpandedTab::Clipboard), qh);
+                }
+                Shortcut::Scan => self.run_control(ControlAction::ScanScreen),
+            },
+            SystemEvent::Qr(qr) => self.apply_command(IslandCommand::ShowQr(qr), qh),
+            SystemEvent::Scanned { text, code } => self.on_scanned(text, code, qh),
             SystemEvent::ColorPicked(hex) => {
                 let copied = crate::clipboard_wl::text_clip(&hex)
                     .is_some_and(|clip| self.copy_clip(clip, qh));
@@ -1150,6 +1175,9 @@ impl IsleApp {
             }
             if let Some(clip_id) = self.state.pending_clipboard_select.take() {
                 self.activate_clipboard_item(clip_id, qh);
+            }
+            for (id, op) in std::mem::take(&mut self.state.pending_clips) {
+                self.run_clip_op(id, op);
             }
             if self.state.pending_clipboard_clear {
                 self.state.pending_clipboard_clear = false;
@@ -1442,8 +1470,108 @@ impl IsleApp {
             }
             // The delay lets the island close first.
             ControlAction::Screenshot => spawn_detached(&["spectacle", "-b", "-r", "-d", "400"]),
+            ControlAction::ScanScreen => {
+                let sink = self.event_sink.clone();
+                std::thread::spawn(move || isle_integrations::scan::scan_region(&sink));
+            }
             other => self.control.send(other),
         }
+    }
+
+    /// Copies what was read from the screen; a link in a code can be opened right away.
+    fn on_scanned(&mut self, text: String, code: bool, qh: &QueueHandle<Self>) {
+        let copied =
+            crate::clipboard_wl::text_clip(&text).is_some_and(|clip| self.copy_clip(clip, qh));
+        if code && copied && isle_core::clip::flavor(&text) == isle_core::Flavor::Link {
+            let draft = NotificationRecord {
+                app: "Código QR".into(),
+                summary: "Enlace copiado".into(),
+                body: text.clone(),
+                link: Some(text),
+                ..Default::default()
+            };
+            return self.push_record(draft, false, qh);
+        }
+        let event = TransientEvent::Info {
+            title: match (copied, code) {
+                (false, _) => "No se pudo copiar",
+                (true, true) => "Código copiado",
+                (true, false) => "Texto copiado",
+            }
+            .to_string(),
+            failed: !copied,
+            subtitle: text.split_whitespace().collect::<Vec<_>>().join(" "),
+        };
+        self.apply_command(
+            IslandCommand::TriggerTransient(event, Duration::from_millis(2400)),
+            qh,
+        );
+    }
+
+    /// Carries out a button of a clipboard card.
+    fn run_clip_op(&mut self, id: i32, op: ClipOp) {
+        let Some(clip) = self.clip_store.get_by_id(id).cloned() else {
+            return;
+        };
+        let text = clip.text().unwrap_or_default().trim().to_string();
+        let sink = self.event_sink.clone();
+        let stored = match op {
+            ClipOp::Pin => {
+                let now = self.clip_store.toggle_pin(id).map(|c| c.pinned);
+                match (now, &self.pin_store, clip.payloads.first()) {
+                    (Some(true), Some(pins), Some((mime, data))) => pins.add(clip.hash, mime, data),
+                    (Some(false), Some(pins), _) => pins.remove(clip.hash),
+                    _ => Ok(()),
+                }
+            }
+            ClipOp::Delete => {
+                self.clip_store.delete(id);
+                match &self.pin_store {
+                    Some(pins) if clip.pinned => pins.remove(clip.hash),
+                    _ => Ok(()),
+                }
+            }
+            ClipOp::Open if clip.kind == isle_core::ClipboardKind::Files => {
+                let uris = clip.payloads.iter().find(|(m, _)| m == "text/uri-list");
+                let uris = uris.map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+                let uris = uris.unwrap_or_default();
+                if let Some(url) = uris.lines().find(|l| l.starts_with("file://")) {
+                    show_in_folder(url.trim().to_string());
+                }
+                Ok(())
+            }
+            ClipOp::Open => {
+                if isle_core::clip::flavor(&text) == isle_core::Flavor::Link {
+                    spawn_detached(&["xdg-open", &text]);
+                }
+                Ok(())
+            }
+            ClipOp::Qr => {
+                std::thread::spawn(move || {
+                    sink(match isle_integrations::scan::encode_qr(&text) {
+                        Ok(qr) => SystemEvent::Qr(qr),
+                        Err(why) => SystemEvent::InfoToast {
+                            title: "Sin código QR".into(),
+                            failed: true,
+                            subtitle: why,
+                        },
+                    });
+                });
+                Ok(())
+            }
+            ClipOp::Scan => {
+                let picture = clip.payloads.into_iter();
+                if let Some((_, data)) = picture.into_iter().find(|(m, _)| m.starts_with("image/"))
+                {
+                    std::thread::spawn(move || isle_integrations::scan::scan_bytes(&data, &sink));
+                }
+                Ok(())
+            }
+        };
+        if let Err(err) = stored {
+            warn!("SQLite clipboard pin failed: {err}");
+        }
+        self.state.clipboard_items = self.clip_store.ui_entries();
     }
 
     /// Creates, moves or removes the status pill surface to match `[status_pill]`.
@@ -1715,31 +1843,7 @@ impl IsleApp {
                     }
                     FileOp::Open => spawn_detached(&["xdg-open", &url]),
                     FileOp::Folder => {
-                        let parent = std::path::Path::new(&path)
-                            .parent()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "/".to_string());
-                        // Off the UI thread: activating the file manager can take seconds.
-                        std::thread::spawn(move || {
-                            let shown = std::process::Command::new("dbus-send")
-                                .args([
-                                    "--session",
-                                    "--print-reply",
-                                    "--reply-timeout=5000",
-                                    "--dest=org.freedesktop.FileManager1",
-                                    "/org/freedesktop/FileManager1",
-                                    "org.freedesktop.FileManager1.ShowItems",
-                                    &format!("array:string:{url}"),
-                                    "string:",
-                                ])
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .status()
-                                .is_ok_and(|s| s.success());
-                            if !shown {
-                                spawn_detached(&["xdg-open", &parent]);
-                            }
-                        });
+                        show_in_folder(url);
                     }
                 }
             }
@@ -3245,6 +3349,8 @@ impl KeyboardHandler for IsleApp {
             Keysym::BackSpace => {
                 self.apply_command(IslandCommand::Backspace, qh);
             }
+            Keysym::Left | Keysym::Up => self.apply_command(IslandCommand::Move(-1), qh),
+            Keysym::Right | Keysym::Down => self.apply_command(IslandCommand::Move(1), qh),
             Keysym::Return | Keysym::KP_Enter => {
                 self.apply_command(IslandCommand::SubmitInput, qh);
             }
@@ -3646,7 +3752,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for IsleApp {
         event: ext_data_control_device_v1::Event,
         _data: &(),
         conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             ext_data_control_device_v1::Event::DataOffer { id } => {
@@ -3661,6 +3767,12 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for IsleApp {
                     });
                 // Flush receive() request immediately so the source app starts writing to our pipe.
                 let _ = conn.flush();
+            }
+            // The app it was copied from closed: keep it available, as Klipper did.
+            ext_data_control_device_v1::Event::Selection { id: None } => {
+                if let Some(id) = state.clip_store.orphaned() {
+                    state.activate_clipboard_item(id, qh);
+                }
             }
             ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
                 let _ = state.clip_store.take_offer_mimes(&offer);
@@ -3840,6 +3952,38 @@ fn spawn_detached(args: &[&str]) {
         match app_command(&args).status() {
             Ok(status) if status.success() => {}
             other => warn!("cannot run {args:?}: {other:?}"),
+        }
+    });
+}
+
+/// Shows a file in the file manager, selected.
+fn show_in_folder(url: String) {
+    let Some(path) = isle_core::file_url_path(&url) else {
+        return;
+    };
+    let parent = std::path::Path::new(&path)
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    // Off the UI thread: activating the file manager can take seconds.
+    std::thread::spawn(move || {
+        let shown = std::process::Command::new("dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--reply-timeout=5000",
+                "--dest=org.freedesktop.FileManager1",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                &format!("array:string:{url}"),
+                "string:",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !shown {
+            spawn_detached(&["xdg-open", &parent]);
         }
     });
 }

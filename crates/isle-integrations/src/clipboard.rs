@@ -161,6 +161,10 @@ async fn refresh_history(proxy: &KlipperProxy<'_>, sink: &EventSink) {
                         Some(ClipboardEntry {
                             index: i as i32,
                             kind: ClipboardKind::Text,
+                            search: isle_core::clip::fold(&preview).into(),
+                            flavor: Default::default(),
+                            pinned: false,
+                            full: false,
                             preview,
                         })
                     }

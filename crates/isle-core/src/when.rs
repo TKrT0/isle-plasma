@@ -181,18 +181,7 @@ impl<'a> Words<'a> {
 }
 
 fn normalize(word: &str) -> String {
-    word.trim_matches(|c: char| ",.;:!?¡¿".contains(c))
-        .to_lowercase()
-        .chars()
-        .map(|c| match c {
-            'á' => 'a',
-            'é' => 'e',
-            'í' => 'i',
-            'ó' => 'o',
-            'ú' => 'u',
-            c => c,
-        })
-        .collect()
+    crate::clip::fold(word.trim_matches(|c: char| ",.;:!?¡¿".contains(c)))
 }
 
 fn weekday(word: &str) -> Option<u32> {

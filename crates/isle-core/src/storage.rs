@@ -254,6 +254,73 @@ impl TaskStore {
     }
 }
 
+/// Clipboard items the user pinned: the only ones that outlive isle.
+pub struct PinStore {
+    conn: Connection,
+}
+
+pub struct Pin {
+    pub hash: u64,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+impl PinStore {
+    pub fn open_default() -> Option<Self> {
+        let path = TaskStore::default_path()?;
+        fs::create_dir_all(path.parent()?).ok()?;
+        let store = Connection::open(&path).and_then(Self::init);
+        // Copied things and notifications are nobody else's business.
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        let _ = fs::set_permissions(&path, mode);
+        store
+            .map_err(|err| warn!("could not open the pinned clipboard: {err}"))
+            .ok()
+    }
+
+    fn init(conn: Connection) -> rusqlite::Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS pins (
+                hash INTEGER PRIMARY KEY,
+                mime TEXT NOT NULL,
+                data BLOB NOT NULL,
+                pinned_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn add(&self, hash: u64, mime: &str, data: &[u8]) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO pins (hash, mime, data) VALUES (?1, ?2, ?3)",
+            params![hash as i64, mime, data],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove(&self, hash: u64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM pins WHERE hash = ?1", [hash as i64])?;
+        Ok(())
+    }
+
+    /// Oldest first.
+    pub fn list(&self) -> rusqlite::Result<Vec<Pin>> {
+        self.conn
+            .prepare("SELECT hash, mime, data FROM pins ORDER BY pinned_at, rowid")?
+            .query_map([], |r| {
+                Ok(Pin {
+                    hash: r.get::<_, i64>(0)? as u64,
+                    mime: r.get(1)?,
+                    data: r.get(2)?,
+                })
+            })?
+            .collect()
+    }
+}
+
 /// Notification history and the Do Not Disturb flag, in the same `state.db` as the tasks
 /// (its own connection; SQLite WAL lets both coexist).
 pub struct NotificationStore {
@@ -629,6 +696,19 @@ mod tests {
         store.complete(id("una vez")).unwrap();
         store.complete(id("cada hora")).unwrap();
         assert_eq!(store.next_due(), Some(t0 + 6 * 3600));
+    }
+
+    #[test]
+    fn pins_round_trip() {
+        let store = PinStore::init(Connection::open_in_memory().unwrap()).unwrap();
+        store.add(u64::MAX, "text/plain", b"hola").unwrap();
+        store.add(u64::MAX, "text/plain", b"hola").unwrap();
+        store.add(2, "image/png", &[0, 255]).unwrap();
+        let pins = store.list().unwrap();
+        assert_eq!(pins.len(), 2);
+        assert!(pins.iter().any(|p| p.hash == u64::MAX && p.data == b"hola"));
+        store.remove(u64::MAX).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
     }
 
     #[test]

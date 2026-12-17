@@ -724,7 +724,7 @@ impl Renderer {
                 });
                 self.draw_cached_icon(
                     pixmap,
-                    CachedIconId::Timer,
+                    CachedIconId::Alarm,
                     (x + 9.0) * scale,
                     (y + 9.0) * scale,
                     12.0 * scale,
@@ -888,7 +888,7 @@ impl Renderer {
                     alpha,
                     scale,
                 );
-                icons::draw_speaker(
+                self.draw_speaker(
                     pixmap,
                     badge_cx * scale,
                     cy * scale,

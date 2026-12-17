@@ -210,6 +210,8 @@ pub enum ControlAction {
     Screenshot,
     /// Let the user click a colour on the screen.
     PickColor,
+    /// Let the user choose a region and copy the text or QR code in it.
+    ScanScreen,
     Job(u32, JobOp),
 }
 

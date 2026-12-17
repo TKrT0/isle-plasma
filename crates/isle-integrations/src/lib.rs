@@ -11,6 +11,7 @@ pub mod network;
 pub mod notify_server;
 pub mod power;
 pub mod recorder;
+pub mod scan;
 pub mod shortcut;
 pub mod sn_watcher;
 pub mod tray;

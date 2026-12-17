@@ -182,6 +182,55 @@ impl Renderer {
         )
     }
 
+    /// Wi-Fi fan with `bars` of 4 lit over a dim one, or crossed out.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::renderer) fn draw_wifi(
+        &mut self,
+        pixmap: &mut Pixmap,
+        cx_px: f32,
+        cy_px: f32,
+        size_px: f32,
+        bars: u8,
+        off: bool,
+        color: Rgba,
+    ) {
+        use CachedIconId::*;
+        let mut draw = |icon, color| {
+            self.draw_cached_icon(pixmap, icon, cx_px, cy_px, size_px, color);
+        };
+        if off {
+            return draw(WifiOff, color);
+        }
+        draw(WifiHigh, color.with_alpha(color.a as f32 / 255.0 * 0.3));
+        match bars {
+            0 => {}
+            1 => draw(WifiDot, color),
+            2 => draw(WifiLow, color),
+            3 => draw(WifiMedium, color),
+            _ => draw(WifiHigh, color),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::renderer) fn draw_speaker(
+        &mut self,
+        pixmap: &mut Pixmap,
+        cx_px: f32,
+        cy_px: f32,
+        size_px: f32,
+        percent: u8,
+        muted: bool,
+        color: Rgba,
+    ) {
+        let icon = match percent {
+            _ if muted => CachedIconId::SpeakerOff,
+            0 => CachedIconId::SpeakerOff,
+            1..45 => CachedIconId::SpeakerLow,
+            _ => CachedIconId::SpeakerHigh,
+        };
+        self.draw_cached_icon(pixmap, icon, cx_px, cy_px, size_px, color);
+    }
+
     pub(in crate::renderer) fn draw_cached_icon(
         &mut self,
         pixmap: &mut Pixmap,
@@ -211,52 +260,11 @@ impl Renderer {
         let Some(mut scratch) = Pixmap::new(dim, dim) else {
             return;
         };
-        let white = Rgba::rgb(255, 255, 255);
-        match icon {
-            CachedIconId::Sun => icons::draw_sun(&mut scratch, half, half, size_px, white),
-            CachedIconId::Sliders => icons::draw_sliders(&mut scratch, half, half, size_px, white),
-            CachedIconId::Bluetooth => {
-                icons::draw_bluetooth(&mut scratch, half, half, size_px, white)
-            }
-            CachedIconId::NightLight => {
-                icons::draw_night_light(&mut scratch, half, half, size_px, white)
-            }
-            CachedIconId::Mic => icons::draw_mic(&mut scratch, half, half, size_px, white),
-            CachedIconId::MicMuted => {
-                icons::draw_mic_muted(&mut scratch, half, half, size_px, white)
-            }
-            CachedIconId::Play => {
-                icons::draw_play_pause(&mut scratch, half, half, size_px, false, white)
-            }
-            CachedIconId::Pause => {
-                icons::draw_play_pause(&mut scratch, half, half, size_px, true, white)
-            }
-            CachedIconId::Reset => icons::draw_reset(&mut scratch, half, half, size_px, white),
-            CachedIconId::Timer => icons::draw_timer_icon(&mut scratch, half, half, size_px, white),
-            CachedIconId::Clipboard => {
-                icons::draw_clipboard_icon(&mut scratch, half, half, size_px, white)
-            }
-            CachedIconId::Calendar => {
-                icons::draw_calendar_icon(&mut scratch, half, half, size_px, white)
-            }
-            CachedIconId::Usage => icons::draw_usage_icon(&mut scratch, half, half, size_px, white),
-            CachedIconId::AgyMark => icons::draw_agy_mark(&mut scratch, half, half, size_px, white),
-            CachedIconId::Bell => icons::draw_bell(&mut scratch, half, half, size_px, white),
-            CachedIconId::Cup => icons::draw_cup(&mut scratch, half, half, size_px, white),
-            CachedIconId::Dropper => icons::draw_dropper(&mut scratch, half, half, size_px, white),
-            CachedIconId::Moon => icons::draw_moon(&mut scratch, half, half, size_px, white),
-            CachedIconId::Close => icons::draw_close(&mut scratch, half, half, size_px, white),
-            CachedIconId::Check => icons::draw_check(&mut scratch, half, half, size_px, white),
-            CachedIconId::Bolt => icons::draw_bolt(&mut scratch, half, half, size_px, white),
-            CachedIconId::Trash => icons::draw_trash(&mut scratch, half, half, size_px, white),
-            CachedIconId::Shelf => icons::draw_shelf_icon(&mut scratch, half, half, size_px, white),
-            CachedIconId::Reminders => {
-                icons::draw_reminders_icon(&mut scratch, half, half, size_px, white)
-            }
-            CachedIconId::Image => icons::draw_image_icon(&mut scratch, half, half, size_px, white),
-            CachedIconId::File => icons::draw_file_icon(&mut scratch, half, half, size_px, white),
-            CachedIconId::TextLines => {
-                icons::draw_text_lines_icon(&mut scratch, half, half, size_px, white)
+        match icon.svg() {
+            Some(svg) => icons::draw_svg(&mut scratch, svg, half, half, size_px),
+            None => {
+                let white = Rgba::rgb(255, 255, 255);
+                icons::draw_agy_mark(&mut scratch, half, half, size_px, white);
             }
         }
 
@@ -492,49 +500,6 @@ pub(in crate::renderer) fn blend_premul_pixel(dst: &mut [u8], sr: u8, sg: u8, sb
     dst[1] = (sg_p + (dst[1] as u32 * inv + 127) / 255).min(255) as u8;
     dst[2] = (sb_p + (dst[2] as u32 * inv + 127) / 255).min(255) as u8;
     dst[3] = (alpha + (dst[3] as u32 * inv + 127) / 255).min(255) as u8;
-}
-
-pub(in crate::renderer) fn wrap_lines(
-    text: &str,
-    max_chars: usize,
-    max_lines: usize,
-) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        let word_len = word.chars().count();
-        let cur_len = current.chars().count();
-        if cur_len > 0 && cur_len + 1 + word_len > max_chars {
-            lines.push(std::mem::take(&mut current));
-            if lines.len() >= max_lines {
-                break;
-            }
-        }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        if current.chars().count() + word_len > max_chars {
-            let take = max_chars.saturating_sub(current.chars().count());
-            current.extend(word.chars().take(take));
-            lines.push(std::mem::take(&mut current));
-            if lines.len() >= max_lines {
-                break;
-            }
-        } else {
-            current.push_str(word);
-        }
-    }
-    if !current.is_empty() && lines.len() < max_lines {
-        lines.push(current);
-    }
-    if lines.len() == max_lines
-        && text.chars().count() > max_chars * max_lines
-        && let Some(last) = lines.last_mut()
-    {
-        let trimmed: String = last.chars().take(max_chars.saturating_sub(1)).collect();
-        *last = format!("{trimmed}…");
-    }
-    lines
 }
 
 pub(in crate::renderer) fn truncate(s: &str, max_chars: usize) -> String {

@@ -573,7 +573,7 @@ impl Renderer {
                 if n.task.is_none() {
                     self.draw_cached_icon(
                         pixmap,
-                        CachedIconId::Timer,
+                        CachedIconId::Alarm,
                         (close_x - close_size * 0.5) * scale,
                         (close_y + close_size * 0.5) * scale,
                         13.0 * scale,

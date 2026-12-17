@@ -19,6 +19,14 @@ fn main() {
     // `isle notify ...` is a one-shot client: send to the running isle and exit.
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("help" | "--help" | "-h") => {
+            // Not `print!`, which panics when piped into `head`.
+            let _ = std::io::Write::write_all(
+                &mut std::io::stdout(),
+                include_bytes!("../../../docs/GUIA.md"),
+            );
+            return;
+        }
         Some("agent-hook") => {
             agents::run_hook(args.get(1).map_or("", String::as_str));
             return;
@@ -44,11 +52,19 @@ fn main() {
     let request = match args.first().map(String::as_str) {
         Some("notify") => Some(ipc::parse_notify_args(&args[1..])),
         Some("open") => Some(ipc::parse_open_args(&args[1..])),
+        Some("scan") => Some(Ok(ipc::NotifyRequest {
+            open: Some("scan".into()),
+            ..Default::default()
+        })),
         Some("add") => Some(Ok(ipc::NotifyRequest {
             add: Some(args[1..].join(" ")),
             ..Default::default()
         })),
-        _ => None,
+        // A typo must not start a second island.
+        Some(other) => Some(Err(format!(
+            "«{other}» no es un comando de isle; `isle help` los muestra todos"
+        ))),
+        None => None,
     };
     if let Some(request) = request {
         let code = match request.and_then(|req| ipc::send(&req)) {

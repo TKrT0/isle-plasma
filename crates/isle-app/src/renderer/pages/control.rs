@@ -123,7 +123,7 @@ fn tile_view(state: &IslandState, tile: ControlTile) -> TileView {
             available: true,
         },
         ControlTile::Screenshot => TileView {
-            icon: CachedIconId::Image,
+            icon: CachedIconId::Camera,
             title: "Captura",
             subtitle: "Elegir zona".into(),
             on: false,
@@ -215,7 +215,7 @@ impl Renderer {
                     Some(n) if n.wifi_enabled => (4, false),
                     _ => (0, true),
                 };
-                icons::draw_wifi(
+                self.draw_wifi(
                     pixmap,
                     (tx + 16.0) * scale,
                     (ty + TILE_H * 0.5) * scale,
@@ -284,7 +284,7 @@ impl Renderer {
             let muted = state.volume_muted;
             let icon_hover = pointer
                 .is_some_and(|(px, py)| (px - (rx + 9.0)).abs() <= 12.0 && (py - cy).abs() <= 12.0);
-            icons::draw_speaker(
+            self.draw_speaker(
                 pixmap,
                 (rx + 9.0) * scale,
                 cy * scale,

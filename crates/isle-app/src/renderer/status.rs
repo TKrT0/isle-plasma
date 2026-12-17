@@ -519,8 +519,9 @@ impl Renderer {
                     );
                 }
                 Item::Usb => {
-                    icons::draw_usb(
+                    self.draw_cached_icon(
                         pixmap,
+                        CachedIconId::Usb,
                         (x + ICON * 0.5) * scale,
                         cy * scale,
                         ICON * scale,
@@ -548,7 +549,7 @@ impl Renderer {
                     let net = view.network.as_ref().expect("network item implies status");
                     let icx = (x + ICON * 0.5) * scale;
                     match net.kind {
-                        NetworkKind::Wifi => icons::draw_wifi(
+                        NetworkKind::Wifi => self.draw_wifi(
                             pixmap,
                             icx,
                             cy * scale,
@@ -557,10 +558,15 @@ impl Renderer {
                             false,
                             fg,
                         ),
-                        NetworkKind::Wired | NetworkKind::Other => {
-                            icons::draw_ethernet(pixmap, icx, cy * scale, ICON * scale, fg)
-                        }
-                        NetworkKind::Disconnected => icons::draw_wifi(
+                        NetworkKind::Wired | NetworkKind::Other => self.draw_cached_icon(
+                            pixmap,
+                            CachedIconId::Ethernet,
+                            icx,
+                            cy * scale,
+                            ICON * scale,
+                            fg,
+                        ),
+                        NetworkKind::Disconnected => self.draw_wifi(
                             pixmap,
                             icx,
                             cy * scale,
@@ -574,7 +580,7 @@ impl Renderer {
                 Item::Volume => {
                     let (percent, muted) = view.volume.expect("volume item implies level");
                     let color = if muted { theme.negative } else { fg };
-                    icons::draw_speaker(
+                    self.draw_speaker(
                         pixmap,
                         (x + ICON * 0.5) * scale,
                         cy * scale,

@@ -1,3 +1,4 @@
+pub mod clip;
 pub mod clock;
 pub mod config;
 pub mod control;
@@ -11,6 +12,7 @@ pub mod tray;
 pub mod when;
 pub mod workspace;
 
+pub use clip::{Flavor, QrCode};
 pub use config::{
     Config, IdleMode, LayerKind, ModulesConfig, NotificationsConfig, PositionAnchor,
     PositionConfig, RecorderBackend, RecorderConfig, StatusPillConfig, ThemeConfig, ThemePreset,
@@ -23,12 +25,12 @@ pub use control::{
 pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};
 pub use motion::{CubicBezier, Spring1D};
 pub use state::{
-    ALERT_LINE_H, Activity, AgyUsageState, BatteryChargeState, BatteryStatus, ClipboardEntry,
-    ClipboardFilter, ClipboardKind, ExpandedTab, FileOp, IslandCommand, IslandMode, IslandState,
-    NOTIFICATION_HISTORY, NOTIFICATION_PAGE_ROWS, NetworkKind, NetworkStatus, NotifButton,
-    NotificationMutation, NotificationRecord, OPEN_LINES, PERMISSION_LINES, PendingNotifAction,
-    PermissionAnswer, PermissionAsk, RecorderAction, RecordingStatus, Snooze, StatusView,
-    TaskMutation, TransientEvent, UsagePool, UsageWindow, file_url_path, is_picture,
+    ALERT_LINE_H, Activity, AgyUsageState, BatteryChargeState, BatteryStatus, ClipOp,
+    ClipboardEntry, ClipboardFilter, ClipboardKind, ExpandedTab, FileOp, IslandCommand, IslandMode,
+    IslandState, NOTIFICATION_HISTORY, NOTIFICATION_PAGE_ROWS, NetworkKind, NetworkStatus,
+    NotifButton, NotificationMutation, NotificationRecord, OPEN_LINES, PERMISSION_LINES,
+    PendingNotifAction, PermissionAnswer, PermissionAsk, RecorderAction, RecordingStatus, Snooze,
+    StatusView, TaskMutation, TransientEvent, UsagePool, UsageWindow, file_url_path, is_picture,
     is_progress_update, notification_buttons, path_file_url, wrap_words,
 };
 pub use storage::{NotificationStore, TaskItem, TaskStore, load_local_ics_event_days};

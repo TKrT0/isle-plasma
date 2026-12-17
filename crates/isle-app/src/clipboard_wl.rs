@@ -1,4 +1,4 @@
-use isle_core::{ClipboardEntry, ClipboardKind};
+use isle_core::{ClipboardEntry, ClipboardKind, Flavor};
 use isle_integrations::AsyncPipeIo;
 use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
@@ -13,7 +13,9 @@ use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1
 pub(crate) const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024; // 12 MiB per image
 const MAX_TEXT_BYTES: usize = 1024 * 1024; // 1 MiB per text item
 const MAX_TOTAL_BYTES: usize = 24 * 1024 * 1024; // 24 MiB global RAM budget across all clips
-const MAX_ITEMS: usize = 12;
+const MAX_ITEMS: usize = 100;
+/// How much of a long text a search looks in.
+const MAX_SEARCH_CHARS: usize = 2000;
 const CLIP_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
@@ -31,8 +33,47 @@ pub struct StoredClip {
     pub preview: String,
     pub hash: u64,
     pub payloads: Vec<(String, Arc<Vec<u8>>)>,
+    pub pinned: bool,
+    search: Arc<str>,
+    flavor: Flavor,
     /// If seeded from Klipper D-Bus before native capture, holds Klipper's index for fallback copy.
     pub klipper_fallback_idx: Option<i32>,
+}
+
+impl StoredClip {
+    fn new(id: i32, clip: CapturedClip) -> Self {
+        let text = clip.text().unwrap_or(clip.preview.as_str().into());
+        let start: String = text.chars().take(MAX_SEARCH_CHARS).collect();
+        Self {
+            id,
+            search: isle_core::clip::fold(&start).into(),
+            flavor: match clip.kind {
+                ClipboardKind::Text => isle_core::clip::flavor(&text),
+                _ => Flavor::Plain,
+            },
+            kind: clip.kind,
+            preview: clip.preview,
+            hash: clip.hash,
+            payloads: clip.payloads,
+            pinned: false,
+            klipper_fallback_idx: None,
+        }
+    }
+
+    pub fn text(&self) -> Option<std::borrow::Cow<'_, str>> {
+        plain_text(&self.payloads)
+    }
+}
+
+impl CapturedClip {
+    fn text(&self) -> Option<std::borrow::Cow<'_, str>> {
+        plain_text(&self.payloads)
+    }
+}
+
+fn plain_text(payloads: &[(String, Arc<Vec<u8>>)]) -> Option<std::borrow::Cow<'_, str>> {
+    let (_, bytes) = payloads.iter().find(|(m, _)| m.starts_with("text/plain"))?;
+    Some(String::from_utf8_lossy(bytes))
 }
 
 pub struct WaylandClipboardStore {
@@ -41,6 +82,8 @@ pub struct WaylandClipboardStore {
     pending_offers: HashMap<ObjectId, Vec<String>>,
     pub active_sources: HashMap<ObjectId, (i32, ExtDataControlSourceV1)>,
     last_served_hash: Option<u64>,
+    /// What the clipboard holds now, if isle kept it: never a password.
+    current: Option<u64>,
 }
 
 impl WaylandClipboardStore {
@@ -51,7 +94,14 @@ impl WaylandClipboardStore {
             pending_offers: HashMap::new(),
             active_sources: HashMap::new(),
             last_served_hash: None,
+            current: None,
         }
+    }
+
+    /// The item to offer again when the app it was copied from closes.
+    pub fn orphaned(&self) -> Option<i32> {
+        let hash = self.current?;
+        self.items.iter().find(|it| it.hash == hash).map(|it| it.id)
     }
 
     pub fn register_offer(&mut self, offer: &ExtDataControlOfferV1) {
@@ -78,6 +128,7 @@ impl WaylandClipboardStore {
     ) where
         F: FnOnce(CapturedClip) + Send + 'static,
     {
+        self.current = None;
         let mimes = self.take_offer_mimes(&offer);
         if mimes.is_empty() {
             offer.destroy();
@@ -124,6 +175,7 @@ impl WaylandClipboardStore {
 
     /// Inserts a newly captured native Wayland item at the front (deduplicating by content hash).
     pub fn push_captured(&mut self, clip: CapturedClip) -> bool {
+        self.current = Some(clip.hash);
         if self.last_served_hash == Some(clip.hash) {
             self.last_served_hash = None;
             // Move existing item to top if already present
@@ -136,30 +188,57 @@ impl WaylandClipboardStore {
 
         if let Some(pos) = self.items.iter().position(|it| it.hash == clip.hash) {
             let mut existing = self.items.remove(pos);
-            existing.payloads = clip.payloads;
-            existing.kind = clip.kind;
-            existing.preview = clip.preview;
-            existing.klipper_fallback_idx = None;
+            // A pinned picture keeps what it was pinned with.
+            if !existing.pinned {
+                existing = StoredClip::new(existing.id, clip);
+            }
             self.items.insert(0, existing);
             return true;
         }
 
         let id = self.next_id;
         self.next_id += 1;
-        self.items.insert(
-            0,
-            StoredClip {
-                id,
-                kind: clip.kind,
-                preview: clip.preview,
-                hash: clip.hash,
-                payloads: clip.payloads,
-                klipper_fallback_idx: None,
-            },
-        );
-        self.items.truncate(MAX_ITEMS);
+        self.items.insert(0, StoredClip::new(id, clip));
+        while self.items.len() > MAX_ITEMS && self.evict().is_some() {}
         self.enforce_memory_budget();
         true
+    }
+
+    /// Drops the oldest item that is not pinned, never the newest.
+    fn evict(&mut self) -> Option<StoredClip> {
+        let oldest = self.items.iter().rposition(|it| !it.pinned)?;
+        (oldest > 0).then(|| self.items.remove(oldest))
+    }
+
+    /// Brings back a pinned item.
+    pub fn restore(&mut self, pin: isle_core::storage::Pin) {
+        let kind = match pin.mime.as_str() {
+            "text/uri-list" => ClipboardKind::Files,
+            mime if mime.starts_with("image/") => ClipboardKind::Image,
+            _ => ClipboardKind::Text,
+        };
+        if let Some(clip) = build_captured_clip(kind, &pin.mime, pin.data) {
+            let mut item = StoredClip::new(self.next_id, clip);
+            self.next_id += 1;
+            item.pinned = true;
+            item.hash = pin.hash;
+            self.items.insert(0, item);
+        }
+    }
+
+    /// Pins or unpins, and returns the item as it is now.
+    pub fn toggle_pin(&mut self, id: i32) -> Option<&StoredClip> {
+        let item = self.items.iter_mut().find(|it| it.id == id)?;
+        if item.payloads.is_empty() {
+            return None;
+        }
+        item.pinned = !item.pinned;
+        Some(item)
+    }
+
+    pub fn delete(&mut self, id: i32) -> Option<StoredClip> {
+        let at = self.items.iter().position(|it| it.id == id)?;
+        Some(self.items.remove(at))
     }
 
     fn enforce_memory_budget(&mut self) {
@@ -179,15 +258,16 @@ impl WaylandClipboardStore {
 
         let mut total: usize = self.items.iter().map(&item_bytes).sum();
         while total > MAX_TOTAL_BYTES && self.items.len() > 1 {
-            if let Some(evicted) = self.items.pop() {
-                total = total.saturating_sub(item_bytes(&evicted));
-            }
+            let Some(evicted) = self.evict() else {
+                break;
+            };
+            total = total.saturating_sub(item_bytes(&evicted));
         }
     }
 
     /// Seeds initial text items from Klipper only when the native store is still empty.
     pub fn seed_from_klipper_if_empty(&mut self, entries: &[ClipboardEntry]) -> bool {
-        if !self.items.is_empty() || entries.is_empty() {
+        if self.items.iter().any(|it| !it.pinned) || entries.is_empty() {
             return false;
         }
         for entry in entries.iter().take(6) {
@@ -201,6 +281,9 @@ impl WaylandClipboardStore {
                 preview: entry.preview.clone(),
                 hash,
                 payloads: Vec::new(),
+                pinned: false,
+                search: entry.search.clone(),
+                flavor: Flavor::Plain,
                 klipper_fallback_idx: Some(entry.index),
             });
         }
@@ -210,11 +293,14 @@ impl WaylandClipboardStore {
     pub fn ui_entries(&self) -> Vec<ClipboardEntry> {
         self.items
             .iter()
-            .take(6)
             .map(|it| ClipboardEntry {
                 index: it.id,
                 kind: it.kind,
                 preview: it.preview.clone(),
+                search: it.search.clone(),
+                flavor: it.flavor,
+                pinned: it.pinned,
+                full: !it.payloads.is_empty(),
             })
             .collect()
     }
@@ -232,8 +318,9 @@ impl WaylandClipboardStore {
     }
 
     pub fn clear(&mut self) {
-        self.items.clear();
+        self.items.retain(|it| it.pinned);
         self.last_served_hash = None;
+        self.current = None;
     }
 
     /// Serves requested MIME bytes into the Wayland paste pipe asynchronously (with timeout).
@@ -467,6 +554,34 @@ mod tests {
             format_image_preview("image/png", &fake_png),
             "Imagen PNG · 1920×1080"
         );
+    }
+
+    #[test]
+    fn pinned_items_survive_clearing_and_crowding() {
+        let mut store = WaylandClipboardStore::new();
+        store.push_captured(text_clip("https://kde.org").unwrap());
+        let id = store.ui_entries()[0].index;
+        let pin = store.toggle_pin(id).unwrap();
+        assert!(pin.pinned);
+        let (mime, data) = pin.payloads[0].clone();
+        let hash = pin.hash;
+        for i in 0..MAX_ITEMS + 20 {
+            store.push_captured(text_clip(&format!("n{i}")).unwrap());
+        }
+        assert_eq!(store.ui_entries().len(), MAX_ITEMS);
+        assert!(store.orphaned().is_some());
+        store.clear();
+        assert_eq!(store.ui_entries().len(), 1);
+        assert_eq!(store.orphaned(), None);
+
+        // After a restart: the same item, not a second one when copied again.
+        let mut store = WaylandClipboardStore::new();
+        let data = data.to_vec();
+        store.restore(isle_core::storage::Pin { hash, mime, data });
+        store.push_captured(text_clip("https://kde.org").unwrap());
+        let entries = store.ui_entries();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].pinned && entries[0].flavor == Flavor::Link);
     }
 
     #[test]

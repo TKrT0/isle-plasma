@@ -14,11 +14,13 @@ El lenguaje visual (*frosted glass* con borde especular, dimensiones `600×216` 
 
 ---
 
+**¿Cómo se usa?** Todo está en la [guía de uso](./docs/GUIA.md), también con `isle help`.
+
 ## Características implementadas
 
 - **Nativo KWin Wayland (100% Rust puro, orientado a rendimiento):**
   - `smithay-client-toolkit` (SCTK) + `tiny-skia` + `cosmic-text` con `FontSystem` ligero vía `fc-match`.
-  - Caché de cápsula base, caché de glifos rasterizados (256 entradas), caché de los 20 iconos vectoriales y limpieza/daño incremental por rectángulo sucio y slot SHM.
+  - Caché de cápsula base, caché de glifos rasterizados (256 entradas), caché de iconos y limpieza/daño incremental por rectángulo sucio y slot SHM.
   - `zwlr_layer_shell_v1` con posicionamiento libre (`ignore_panels = true`, `offset_x`, `offset_y`), `wl_surface.set_input_region` dinámico, auto-ocultado en pantalla completa (`org_kde_plasma_window_management`) y `event_loop.dispatch(None)` con temporizador exacto (0 wakeups en reposo).
   - Blur nativo de KWin 6.8 vía `ext_background_effect_manager_v1` (cuantizado a pasos de 4 px durante morphs y exacto al asentarse) + escala fraccional HiDPI (`wp_fractional_scale_v1` + `wp_viewport`).
 - **Estética universal sincronizada con Punchi Dock + hot-reload sin ruido:**
@@ -34,7 +36,10 @@ El lenguaje visual (*frosted glass* con borde especular, dimensiones `600×216` 
   - Cápsula compacta *Recording* con pulso rojo, icono de micrófono (activo/silenciado), cronómetro `MM:SS` y botones directos de **Pausa** y **Stop**.
 - **Productividad e IA (carga condicional según `[modules]`):**
   - **Uso de IA**: Claude (con la sesión de Claude Code), ChatGPT (con la de Codex) y Antigravity (`agy --print /usage`, sin gastar cuota). Una tarjeta por plan con sus límites (sesión de 5 h, semana, semana por modelo) y cuándo se reinician; la rueda o el riel de la derecha cambia de tarjeta. Claude y ChatGPT se consultan al abrir la página como mucho cada 5 min, Antigravity cada 30; el token nunca aparece en la línea de órdenes (va a `curl` por stdin). Un plan sin sesión iniciada no aparece.
-  - **Shelf (Portapapeles)**: captura nativa Wayland (`ext-data-control-v1`) con tope global de `24 MiB` en RAM, I/O asíncrono con timeout de 2 s (cero hilos extra), filtro de gestores de contraseñas y Klipper en modo `seed_only` (una sola lectura inicial).
+  - **Shelf (Portapapeles)**: captura nativa Wayland (`ext-data-control-v1`) con tope global de `24 MiB` en RAM, I/O asíncrono con timeout de 2 s (cero hilos extra), filtro de gestores de contraseñas y Klipper en modo `seed_only` (una sola lectura inicial). Lo copiado sigue disponible al cerrar la app de origen.
+    - **Buscar** escribiendo (sin acentos ni mayúsculas) y copiar con Enter; **fijados** que sobreviven a reinicios (SQLite).
+    - Cada tarjeta ofrece lo que tiene sentido: abrir el enlace, ver el color, mostrar un **QR** para el teléfono, abrir la carpeta o copiar el texto de una imagen.
+    - **Texto o QR de la pantalla:** `Meta+Mayús+T` o `isle scan`. Abrir el portapapeles: `Meta+Mayús+V`.
   - **Timer (Pomodoro)** con anillo circular y steppers `Work`/`Break`.
   - **Recordatorios con hora y repetición**, escritos en lenguaje normal: «llamar al banco 17:30», «dentista el viernes 16:00», «agua cada 2 horas», «renta cada mes el 1», «en 20 min sacar la pasta». Mientras escribes se ve cómo lo entendió. Al llegar la hora, el aviso atraviesa No molestar y se queda hasta que elijas **Hecho**, **10 min**, **1 h** o **Mañana** (9:00); los que vencieron con el equipo apagado suenan al iniciar.
     - **Captura rápida:** `Meta+N` abre el campo listo para escribir y Enter guarda y cierra (se cambia en Ajustes → Atajos → isle). También `isle add "llamar al banco 17:30"`.
@@ -78,6 +83,11 @@ systemctl --user enable --now isle.service
 Opcional (recomendado para grabación rápida sin abrir OBS):
 ```bash
 sudo pacman -S gpu-screen-recorder
+```
+
+Opcional (texto y códigos QR en el portapapeles):
+```bash
+sudo pacman -S tesseract tesseract-data-spa tesseract-data-eng zbar qrencode
 ```
 
 Opcional (ocultar el OSD duplicado de Plasma manteniendo los eventos hacia `isle`):
@@ -131,6 +141,7 @@ ISLE_UPDATE_SNAPSHOTS=1 cargo test -p isle-app snapshot -- --ignored   # regraba
 
 | Documento | Contenido |
 | :--- | :--- |
+| [`docs/GUIA.md`](./docs/GUIA.md) | **Guía de uso** completa: gestos, atajos, comandos y configuración. |
 | [`ARCHITECTURE.md`](./ARCHITECTURE.md) | Arquitectura 100% Rust, capas Wayland/UI, sistema visual y estructura del workspace. |
 | [`KDE_INTEGRATION.md`](./KDE_INTEGRATION.md) | Integración con KDE Plasma 6 (PipeWire, PowerDevil, `BecomeMonitor`, Klipper, blur KWin). |
 | [`ROADMAP.md`](./ROADMAP.md) | Fases 0–4 completadas y decisiones base. |
@@ -139,4 +150,4 @@ ISLE_UPDATE_SNAPSHOTS=1 cargo test -p isle-app snapshot -- --ignored   # regraba
 
 ## Licencia
 
-Distribuido bajo licencia **GPL-3.0-or-later**.
+Distribuido bajo licencia **GPL-3.0-or-later**. Iconos: [Phosphor](https://phosphoricons.com) (MIT, ver `crates/isle-app/assets/icons/LICENSE`).

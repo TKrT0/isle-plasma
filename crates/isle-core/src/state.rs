@@ -1,3 +1,4 @@
+use crate::clip::{Flavor, QrCode, fold};
 use crate::config::{Config, IdleMode, WindowMode};
 use crate::control::{
     AudioOutput, BluetoothStatus, ControlAction, ControlTile, Job, JobOp, NightLightStatus,
@@ -77,6 +78,7 @@ impl ExpandedTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardFilter {
     All,
+    Pinned,
     Text,
     Image,
     Files,
@@ -160,6 +162,41 @@ pub struct ClipboardEntry {
     pub index: i32,
     pub kind: ClipboardKind,
     pub preview: String,
+    /// Folded text a search looks in.
+    pub search: std::sync::Arc<str>,
+    pub flavor: Flavor,
+    pub pinned: bool,
+    /// isle holds its content, not just a preview (Klipper's older items).
+    pub full: bool,
+}
+
+/// What can be done with a clipboard item besides copying it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipOp {
+    Pin,
+    Delete,
+    /// Open the link, or show the files in their folder.
+    Open,
+    /// Show it as a QR code.
+    Qr,
+    /// Copy the text in the picture.
+    Scan,
+}
+
+impl ClipboardEntry {
+    /// What its card offers, besides pinning and deleting it.
+    pub fn ops(&self) -> &'static [ClipOp] {
+        match (self.kind, self.flavor) {
+            _ if !self.full => &[],
+            (ClipboardKind::Files, _) => &[ClipOp::Open],
+            (ClipboardKind::Image, _) => &[ClipOp::Scan],
+            (_, Flavor::Link) => &[ClipOp::Open, ClipOp::Qr],
+            (_, Flavor::Color(_)) => &[],
+            // Longer, a QR code is too dense to read off a screen.
+            _ if self.search.len() > 280 => &[],
+            _ => &[ClipOp::Qr],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -335,6 +372,8 @@ pub enum PendingNotifAction {
     Reply { server_id: u32, text: String },
 }
 
+/// Clipboard cards shown at once.
+pub const CLIP_CARDS: usize = 4;
 /// Reminders shown at once, above the field to write a new one.
 pub const TASK_ROWS: usize = 4;
 const MAX_TASK_CHARS: usize = 160;
@@ -770,6 +809,9 @@ pub enum IslandCommand {
     /// Mouse wheel over the island (positive = down).
     Scroll(f32),
     UpdateClipboard(Vec<ClipboardEntry>),
+    ShowQr(QrCode),
+    /// Arrow keys: previous or next item.
+    Move(i32),
     SetTasks(Vec<TaskItem>),
     CalendarStepMonth(i32),
     CalendarResetToday,
@@ -798,6 +840,9 @@ pub enum HitAction {
     PomodoroWorkDelta(i32),
     PomodoroBreakDelta(i32),
     SelectClipboardItem(i32),
+    Clip(i32, ClipOp),
+    ScanScreen,
+    CloseQr,
     SetClipboardFilter(ClipboardFilter),
     ClearClipboard,
     ClearNotifications,
@@ -926,6 +971,13 @@ pub struct IslandState {
     slider_drag: Option<(Slider, f32, f32)>,
     pub clipboard_items: Vec<ClipboardEntry>,
     pub clipboard_filter: ClipboardFilter,
+    pub clip_query: String,
+    /// First card shown.
+    pub clip_scroll: usize,
+    /// Card chosen with the arrow keys.
+    pub clip_cursor: Option<usize>,
+    pub clip_qr: Option<QrCode>,
+    pub pending_clips: Vec<(i32, ClipOp)>,
     pub recent_notifications: Vec<NotificationRecord>,
     pub unread_notifications: usize,
     /// Do Not Disturb: notifications are kept but never pop an alert.
@@ -1059,6 +1111,11 @@ impl IslandState {
             slider_drag: None,
             clipboard_items: Vec::new(),
             clipboard_filter: ClipboardFilter::All,
+            clip_query: String::new(),
+            clip_scroll: 0,
+            clip_cursor: None,
+            clip_qr: None,
+            pending_clips: Vec::new(),
             recent_notifications: Vec::new(),
             unread_notifications: 0,
             dnd: false,
@@ -1889,6 +1946,33 @@ impl IslandState {
         true
     }
 
+    /// Back to the first card, after what is listed changed.
+    fn restart_clips(&mut self) {
+        self.clip_scroll = 0;
+        self.clip_cursor = None;
+        self.clip_qr = None;
+    }
+
+    /// Clipboard items that match the filter and the search.
+    pub fn visible_clips(&self) -> Vec<&ClipboardEntry> {
+        let query = fold(self.clip_query.trim());
+        self.clipboard_items
+            .iter()
+            .filter(|e| match self.clipboard_filter {
+                ClipboardFilter::All => true,
+                ClipboardFilter::Pinned => e.pinned,
+                ClipboardFilter::Text => e.kind == ClipboardKind::Text,
+                ClipboardFilter::Image => e.kind == ClipboardKind::Image,
+                ClipboardFilter::Files => e.kind == ClipboardKind::Files,
+            })
+            .filter(|e| query.split_whitespace().all(|word| e.search.contains(word)))
+            .collect()
+    }
+
+    fn on_clips(&self) -> bool {
+        self.mode == IslandMode::Expanded && self.active_tab == ExpandedTab::Clipboard
+    }
+
     /// A reminder rings again: its earlier alert and history card go.
     pub fn forget_reminder(&mut self, task: i64, now: Instant) {
         let rang = self.recent_notifications.iter();
@@ -1950,6 +2034,9 @@ impl IslandState {
         self.raise_waiting();
         if self.mode != IslandMode::Expanded {
             self.quick_add = false;
+            self.clip_query.clear();
+            self.clipboard_filter = ClipboardFilter::All;
+            self.restart_clips();
             self.notif_open = None;
         }
         self.sync_notification_pause();
@@ -2140,6 +2227,14 @@ impl IslandState {
                     return true;
                 }
                 self.task_input_focused = false;
+                if self.on_clips() && self.clip_qr.take().is_some() {
+                    return true;
+                }
+                if self.on_clips() && !self.clip_query.is_empty() {
+                    self.clip_query.clear();
+                    self.restart_clips();
+                    return true;
+                }
                 if self.mode == IslandMode::Expanded {
                     self.mode = IslandMode::Idle;
                     self.sync_mode_and_targets();
@@ -2152,6 +2247,20 @@ impl IslandState {
                 if let Some((_, reply)) = &mut self.reply {
                     let room = MAX_REPLY_CHARS.saturating_sub(reply.chars().count());
                     reply.extend(text.chars().filter(|c| !c.is_control()).take(room));
+                    return true;
+                }
+                if self.on_clips() {
+                    let room = 60usize.saturating_sub(self.clip_query.chars().count());
+                    let typed: String = text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(room)
+                        .collect();
+                    if typed.trim().is_empty() && self.clip_query.is_empty() {
+                        return false;
+                    }
+                    self.clip_query.push_str(&typed);
+                    self.restart_clips();
                     return true;
                 }
                 if self.mode == IslandMode::Expanded
@@ -2169,6 +2278,11 @@ impl IslandState {
             IslandCommand::Backspace => {
                 if let Some((_, reply)) = &mut self.reply {
                     return reply.pop().is_some();
+                }
+                if self.on_clips() {
+                    let changed = self.clip_query.pop().is_some();
+                    self.restart_clips();
+                    return changed;
                 }
                 if self.mode == IslandMode::Expanded
                     && self.active_tab == ExpandedTab::Tasks
@@ -2195,6 +2309,13 @@ impl IslandState {
                     ));
                     self.close_after_notification_action(id);
                     return true;
+                }
+                if self.on_clips() && self.clip_qr.is_none() {
+                    let at = self.clip_cursor.unwrap_or(0);
+                    let Some(id) = self.visible_clips().get(at).map(|e| e.index) else {
+                        return false;
+                    };
+                    return self.handle_hit_action(HitAction::SelectClipboardItem(id), now);
                 }
                 if self.mode == IslandMode::Expanded
                     && self.active_tab == ExpandedTab::Tasks
@@ -2577,6 +2698,16 @@ impl IslandState {
                 if self.mode != IslandMode::Expanded || dy == 0.0 {
                     return false;
                 }
+                if self.active_tab == ExpandedTab::Clipboard {
+                    let max = self.visible_clips().len().saturating_sub(CLIP_CARDS);
+                    let before = self.clip_scroll.min(max);
+                    self.clip_scroll = if dy > 0.0 {
+                        (before + 1).min(max)
+                    } else {
+                        before.saturating_sub(1)
+                    };
+                    return self.clip_scroll != before;
+                }
                 if self.active_tab == ExpandedTab::Tasks {
                     let before = self.task_scroll;
                     let max = self.tasks.len().saturating_sub(TASK_ROWS);
@@ -2599,6 +2730,25 @@ impl IslandState {
                 let changed = next != self.notif_scroll;
                 self.notif_scroll = next;
                 changed
+            }
+            IslandCommand::ShowQr(qr) => {
+                self.clip_qr = Some(qr);
+                self.on_clips()
+            }
+            IslandCommand::Move(step) => {
+                let count = self.visible_clips().len();
+                if !self.on_clips() || count == 0 {
+                    return false;
+                }
+                let at = match self.clip_cursor {
+                    None => 0,
+                    Some(at) => at.saturating_add_signed(step as isize).min(count - 1),
+                };
+                self.clip_cursor = Some(at);
+                self.clip_scroll = self
+                    .clip_scroll
+                    .clamp((at + 1).saturating_sub(CLIP_CARDS), at);
+                true
             }
             IslandCommand::UpdateClipboard(items) => {
                 if self.clipboard_items != items {
@@ -2747,6 +2897,7 @@ impl IslandState {
             }
             HitAction::SetClipboardFilter(f) => {
                 self.clipboard_filter = f;
+                self.restart_clips();
                 true
             }
             HitAction::ClearNotifications => {
@@ -3001,11 +3152,27 @@ impl IslandState {
                 self.sync_mode_and_targets();
                 true
             }
+            HitAction::Clip(id, op) => {
+                self.pending_clips.push((id, op));
+                if op == ClipOp::Open {
+                    self.mode = IslandMode::Idle;
+                    self.sync_mode_and_targets();
+                }
+                true
+            }
+            HitAction::ScanScreen => {
+                self.pending_controls.push(ControlAction::ScanScreen);
+                self.mode = IslandMode::Idle;
+                self.sync_mode_and_targets();
+                true
+            }
+            HitAction::CloseQr => self.clip_qr.take().is_some(),
             HitAction::ClearClipboard => {
                 if self.clear_confirm_until.is_some_and(|until| now < until) {
                     self.clear_confirm_until = None;
                     self.pending_clipboard_clear = true;
-                    self.clipboard_items.clear();
+                    self.clipboard_items.retain(|e| e.pinned);
+                    self.restart_clips();
                 } else {
                     self.clear_confirm_until = Some(now + Duration::from_secs(3));
                 }
@@ -4116,5 +4283,63 @@ mod tests {
         assert_eq!(st.transient_buttons().len(), 3);
         st.apply(IslandCommand::PointerLeave, t0);
         assert!(st.snoozing.is_none());
+    }
+
+    fn clip(index: i32, text: &str, pinned: bool) -> ClipboardEntry {
+        ClipboardEntry {
+            index,
+            kind: ClipboardKind::Text,
+            preview: text.into(),
+            search: fold(text).into(),
+            flavor: crate::clip::flavor(text),
+            pinned,
+            full: true,
+        }
+    }
+
+    #[test]
+    fn typing_searches_the_clipboard_and_enter_copies() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        let mut items: Vec<_> = (0..8).map(|i| clip(i, "relleno", false)).collect();
+        items.push(clip(20, "Código postal", true));
+        items.push(clip(21, "https://kde.org/codigo", false));
+        st.apply(IslandCommand::UpdateClipboard(items), t0);
+        st.apply(IslandCommand::OpenTab(ExpandedTab::Clipboard), t0);
+        st.apply(IslandCommand::TextInput("codigo".into()), t0);
+        let found =
+            |st: &IslandState| -> Vec<i32> { st.visible_clips().iter().map(|e| e.index).collect() };
+        assert_eq!(found(&st), [20, 21]);
+        st.apply(IslandCommand::Move(1), t0);
+        st.apply(IslandCommand::Move(1), t0);
+        st.apply(IslandCommand::Move(1), t0);
+        // Esc clears the search first, and only then closes.
+        st.apply(IslandCommand::Escape, t0);
+        assert!(st.mode == IslandMode::Expanded && st.clip_query.is_empty());
+
+        for _ in 0..6 {
+            st.apply(IslandCommand::Move(1), t0);
+        }
+        assert_eq!((st.clip_cursor, st.clip_scroll), (Some(5), 2));
+        st.apply(IslandCommand::TextInput("postal".into()), t0);
+        st.apply(IslandCommand::SubmitInput, t0);
+        assert_eq!(st.pending_clipboard_select, Some(20));
+        assert!(st.mode != IslandMode::Expanded && st.clip_query.is_empty());
+    }
+
+    #[test]
+    fn clearing_keeps_the_pinned() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        let items = vec![clip(1, "uno", false), clip(2, "dos", true)];
+        st.apply(IslandCommand::UpdateClipboard(items), t0);
+        st.handle_hit_action(HitAction::ClearClipboard, t0);
+        assert_eq!(st.clipboard_items.len(), 2);
+        st.handle_hit_action(HitAction::ClearClipboard, t0);
+        assert_eq!(st.clipboard_items.len(), 1);
+        assert_eq!(
+            clip(1, "https://kde.org", false).ops(),
+            [ClipOp::Open, ClipOp::Qr]
+        );
     }
 }

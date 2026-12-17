@@ -1,11 +1,17 @@
-//! Shelf tab (clipboard history and files).
+//! Shelf tab: clipboard history, pinned items, search and QR codes.
 
 use super::*;
+use isle_core::state::CLIP_CARDS;
+use isle_core::{ClipOp, ClipboardEntry, Flavor, QrCode, wrap_words};
+
+const BAR_H: f32 = 28.0;
+const CARD_W: f32 = 134.0;
+const CARD_H: f32 = 104.0;
+const CARD_GAP: f32 = 8.0;
 
 impl Renderer {
-    /// 1:1 replica of `clipboard.webp`:
-    /// Top bar: segmented `[ Clipboard | Files ]` + icon filter strip + circular Clear button on right.
-    /// Below: horizontal row of up to 4 glass cards (`134 × 103 px`, `radius = 12px`, `8px` gap).
+    /// Top bar: `[ Recientes | Fijados ]`, a kind filter, the search, reading the screen and
+    /// the clear button. Below, a row of up to `CLIP_CARDS` cards.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer) fn draw_shelf_page(
         &mut self,
@@ -15,15 +21,18 @@ impl Renderer {
         x: f32,
         y: f32,
         w: f32,
-        _h: f32,
+        h: f32,
         alpha: f32,
         scale: f32,
     ) {
+        if let Some(qr) = &state.clip_qr {
+            return self.draw_qr(pixmap, state, qr, hits, (x, y, w, h), alpha, scale);
+        }
         let theme = &state.theme;
         let pointer = state.pointer_pos;
-        let bar_h = 28.0;
+        let bar_h = BAR_H;
 
-        // 1. Segmented pill: [ Clipboard | Files ]
+        // 1. Segmented pill
         let seg_w = 152.0;
         if let Some(p) = rounded_rect_path(
             x * scale,
@@ -40,12 +49,12 @@ impl Renderer {
                     .with_alpha((theme.glass_card.a as f32 / 255.0) * alpha),
             );
         }
-        let files_mode = state.clipboard_filter == ClipboardFilter::Files;
+        let pinned = state.clipboard_filter == ClipboardFilter::Pinned;
         let inner_h = bar_h - 6.0;
         let inner_y = y + 3.0;
         for (idx, (lbl, sw, target_filter, active)) in [
-            ("Recientes", 78.0, ClipboardFilter::All, !files_mode),
-            ("Archivos", 66.0, ClipboardFilter::Files, files_mode),
+            ("Recientes", 78.0, ClipboardFilter::All, !pinned),
+            ("Fijados", 66.0, ClipboardFilter::Pinned, pinned),
         ]
         .into_iter()
         .enumerate()
@@ -106,12 +115,12 @@ impl Renderer {
             );
         }
         let filters = [
-            ClipboardFilter::All,
-            ClipboardFilter::Text,
-            ClipboardFilter::Image,
-            ClipboardFilter::Files,
+            (ClipboardFilter::All, CachedIconId::Clipboard),
+            (ClipboardFilter::Text, CachedIconId::TextLines),
+            (ClipboardFilter::Image, CachedIconId::Image),
+            (ClipboardFilter::Files, CachedIconId::File),
         ];
-        for (i, flt) in filters.iter().enumerate() {
+        for (i, (flt, icon_id)) in filters.iter().enumerate() {
             let fx = filt_x + 3.0 + (i as f32) * 26.5;
             let fw = 26.0;
             let active = state.clipboard_filter == *flt;
@@ -142,13 +151,7 @@ impl Renderer {
             let ic = Rgba::rgb(255, 255, 255).with_alpha((if active { 1.0 } else { 0.65 }) * alpha);
             let fcx = fx + fw * 0.5;
             let fcy = inner_y + inner_h * 0.5;
-            let icon_id = match flt {
-                ClipboardFilter::All => CachedIconId::Clipboard,
-                ClipboardFilter::Text => CachedIconId::TextLines,
-                ClipboardFilter::Image => CachedIconId::Image,
-                ClipboardFilter::Files => CachedIconId::File,
-            };
-            self.draw_cached_icon(pixmap, icon_id, fcx * scale, fcy * scale, 12.0 * scale, ic);
+            self.draw_cached_icon(pixmap, *icon_id, fcx * scale, fcy * scale, 12.0 * scale, ic);
             hits.targets.push(HitTarget {
                 x: fx,
                 y: inner_y,
@@ -219,28 +222,102 @@ impl Renderer {
             action: HitAction::ClearClipboard,
         });
 
-        // 4. Horizontal row of up to 4 glass cards (134 × 104, radius 12px, gap 8px — exact clipboard.webp!)
-        let filtered: Vec<_> = state
-            .clipboard_items
-            .iter()
-            .filter(|e| match state.clipboard_filter {
-                ClipboardFilter::All => true,
-                ClipboardFilter::Text => e.kind == ClipboardKind::Text,
-                ClipboardFilter::Image => e.kind == ClipboardKind::Image,
-                ClipboardFilter::Files => e.kind == ClipboardKind::Files,
-            })
-            .take(4)
-            .collect();
+        // 4. Reading text or a QR code off the screen
+        let scan_x = trash_x - 6.0 - bar_h;
+        let scan_hover = over(pointer, scan_x, y, bar_h, bar_h);
+        draw_frosted_button(
+            pixmap, scan_x, y, bar_h, bar_h, scan_hover, theme, alpha, scale,
+        );
+        self.draw_cached_icon(
+            pixmap,
+            CachedIconId::Scan,
+            (scan_x + bar_h * 0.5) * scale,
+            (y + bar_h * 0.5) * scale,
+            14.0 * scale,
+            theme.text_primary.with_alpha(0.90 * alpha),
+        );
+        hits.targets.push(HitTarget {
+            x: scan_x,
+            y,
+            width: bar_h,
+            height: bar_h,
+            action: HitAction::ScanScreen,
+        });
 
+        // 5. Search: typing anywhere on the page writes here
+        let find_x = filt_x + filt_w + 10.0;
+        let find_w = scan_x - 10.0 - find_x;
+        if let Some(p) = rounded_rect_path(
+            find_x * scale,
+            y * scale,
+            find_w * scale,
+            bar_h * scale,
+            (bar_h * 0.5) * scale,
+        ) {
+            fill_path(
+                pixmap,
+                &p,
+                theme
+                    .glass_card
+                    .with_alpha((theme.glass_card.a as f32 / 255.0) * alpha),
+            );
+        }
+        self.draw_cached_icon(
+            pixmap,
+            CachedIconId::Search,
+            (find_x + 15.0) * scale,
+            (y + bar_h * 0.5) * scale,
+            12.0 * scale,
+            theme.text_secondary.with_alpha(0.85 * alpha),
+        );
+        let typed = !state.clip_query.is_empty();
+        let shown = if typed {
+            // The end of a long one is what is being written.
+            let mut shown = state.clip_query.as_str();
+            while self.text_width(shown, 11.5, false, scale) > find_w - 42.0 {
+                let mut chars = shown.chars();
+                chars.next();
+                shown = chars.as_str();
+            }
+            format!("{shown}|")
+        } else {
+            "Escribe para buscar".to_string()
+        };
+        self.draw_text(
+            pixmap,
+            &shown,
+            find_x + 27.0,
+            y + 7.0,
+            11.5,
+            false,
+            if typed {
+                theme.text_primary.with_alpha(alpha)
+            } else {
+                theme.text_secondary.with_alpha(0.70 * alpha)
+            },
+            scale,
+        );
+
+        // 6. Cards
         let cards_y = y + bar_h + 12.0;
-        let card_w = 134.0;
-        let card_h = 104.0;
-        let card_gap = 8.0;
-
-        if filtered.is_empty() {
+        let found = state.visible_clips();
+        if found.is_empty() {
+            let (title, hint) = if typed {
+                ("Nada coincide", "Esc borra la búsqueda")
+            } else if pinned {
+                (
+                    "Nada fijado todavía",
+                    "Lo que fijes se queda aquí aunque reinicies",
+                )
+            } else {
+                (
+                    "Sin elementos en el portapapeles",
+                    "Copia texto, capturas o archivos y aparecerán aquí",
+                )
+            };
             self.draw_text(
                 pixmap,
-                "Sin elementos en el portapapeles",
+                title,
                 x + 4.0,
                 cards_y + 34.0,
                 13.0,
@@ -250,7 +327,7 @@ impl Renderer {
             );
             self.draw_text(
                 pixmap,
-                "Copia texto, capturas o archivos y aparecerán aquí",
+                hint,
                 x + 4.0,
                 cards_y + 54.0,
                 11.2,
@@ -260,89 +337,289 @@ impl Renderer {
             );
             return;
         }
-
-        for (i, entry) in filtered.iter().enumerate() {
-            let cx = x + (i as f32) * (card_w + card_gap);
-            let hovered = pointer.is_some_and(|(px, py)| {
-                px >= cx && px <= cx + card_w && py >= cards_y && py <= cards_y + card_h
-            });
-            let bg = if hovered {
-                theme.glass_card_hover
-            } else {
-                theme.glass_card
-            };
+        let max_scroll = found.len().saturating_sub(CLIP_CARDS);
+        let first = state.clip_scroll.min(max_scroll);
+        for (slot, entry) in found.iter().skip(first).take(CLIP_CARDS).enumerate() {
+            let cx = x + (slot as f32) * (CARD_W + CARD_GAP);
+            let chosen = state.clip_cursor == Some(first + slot);
+            self.draw_clip_card(
+                pixmap,
+                state,
+                entry,
+                chosen,
+                hits,
+                (cx, cards_y),
+                alpha,
+                scale,
+            );
+        }
+        if max_scroll > 0 {
+            let track = CLIP_CARDS as f32 * (CARD_W + CARD_GAP) - CARD_GAP;
+            let thumb = (track * CLIP_CARDS as f32 / found.len() as f32).max(24.0);
+            let at = (track - thumb) * first as f32 / max_scroll as f32;
             if let Some(p) = rounded_rect_path(
-                cx * scale,
-                cards_y * scale,
-                card_w * scale,
-                card_h * scale,
-                12.0 * scale,
+                (x + at) * scale,
+                (cards_y + CARD_H + 5.0) * scale,
+                thumb * scale,
+                2.0 * scale,
+                1.0 * scale,
             ) {
-                fill_path(pixmap, &p, bg.with_alpha((bg.a as f32 / 255.0) * alpha));
+                fill_path(
+                    pixmap,
+                    &p,
+                    Rgba::rgb(255, 255, 255).with_alpha(0.45 * alpha),
+                );
             }
+        }
+    }
 
-            // Card header: tiny colored type icon + tag
-            let (tag, tag_col) = match entry.kind {
-                ClipboardKind::Image => ("Imagen", theme.signal_green),
-                ClipboardKind::Files => ("Archivo", theme.reminders_orange),
-                ClipboardKind::Text => ("Texto", theme.signal_blue),
-            };
-            let badge_x = cx + 10.0;
-            let badge_y = cards_y + 10.0;
-            if let Some(bp) = rounded_rect_path(
-                badge_x * scale,
-                badge_y * scale,
+    #[allow(clippy::too_many_arguments)]
+    fn draw_clip_card(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        entry: &ClipboardEntry,
+        chosen: bool,
+        hits: &mut UiHits,
+        (cx, cy): (f32, f32),
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let pointer = state.pointer_pos;
+        let hovered = over(pointer, cx, cy, CARD_W, CARD_H);
+        let bg = if hovered || chosen {
+            theme.glass_card_hover
+        } else {
+            theme.glass_card
+        };
+        if let Some(p) = rounded_rect_path(
+            cx * scale,
+            cy * scale,
+            CARD_W * scale,
+            CARD_H * scale,
+            12.0 * scale,
+        ) {
+            fill_path(pixmap, &p, bg.with_alpha((bg.a as f32 / 255.0) * alpha));
+        }
+        if chosen {
+            draw_rounded_border(
+                pixmap,
+                cx * scale,
+                cy * scale,
+                CARD_W * scale,
+                CARD_H * scale,
+                12.0 * scale,
+                1.5 * scale,
+                Rgba::rgb(255, 255, 255).with_alpha(0.60 * alpha),
+            );
+        }
+
+        // Header: what it is, or the colour itself
+        let (tag, color, icon) = match (entry.kind, entry.flavor) {
+            (ClipboardKind::Image, _) => ("Imagen", theme.signal_green, CachedIconId::Image),
+            (ClipboardKind::Files, _) => ("Archivo", theme.reminders_orange, CachedIconId::File),
+            (_, Flavor::Link) => ("Enlace", theme.signal_blue, CachedIconId::Link),
+            (_, Flavor::Color(color)) => ("Color", color, CachedIconId::Dropper),
+            _ => ("Texto", theme.signal_blue, CachedIconId::TextLines),
+        };
+        let swatch = matches!(entry.flavor, Flavor::Color(_));
+        let (bx, by) = (cx + 10.0, cy + 10.0);
+        if let Some(p) = rounded_rect_path(
+            bx * scale,
+            by * scale,
+            16.0 * scale,
+            16.0 * scale,
+            5.0 * scale,
+        ) {
+            let strength = if swatch { 1.0 } else { 0.28 };
+            fill_path(pixmap, &p, color.with_alpha(strength * alpha));
+        }
+        if swatch {
+            // So that black and white show on any background.
+            draw_rounded_border(
+                pixmap,
+                bx * scale,
+                by * scale,
                 16.0 * scale,
                 16.0 * scale,
                 5.0 * scale,
-            ) {
-                fill_path(pixmap, &bp, tag_col.with_alpha(0.28 * alpha));
-            }
-            let kind_icon = match entry.kind {
-                ClipboardKind::Image => CachedIconId::Image,
-                ClipboardKind::Files => CachedIconId::File,
-                ClipboardKind::Text => CachedIconId::TextLines,
-            };
+                1.0 * scale,
+                Rgba::rgb(255, 255, 255).with_alpha(0.35 * alpha),
+            );
+        } else {
             self.draw_cached_icon(
                 pixmap,
-                kind_icon,
-                (badge_x + 8.0) * scale,
-                (badge_y + 8.0) * scale,
+                icon,
+                (bx + 8.0) * scale,
+                (by + 8.0) * scale,
                 10.0 * scale,
-                tag_col.with_alpha(alpha),
+                color.with_alpha(alpha),
             );
+        }
+        self.draw_text(
+            pixmap,
+            tag,
+            bx + 22.0,
+            by + 2.0,
+            10.5,
+            false,
+            theme.text_secondary.with_alpha(0.84 * alpha),
+            scale,
+        );
+        if entry.pinned && !hovered {
+            self.draw_cached_icon(
+                pixmap,
+                CachedIconId::Pinned,
+                (cx + CARD_W - 17.0) * scale,
+                (by + 8.0) * scale,
+                11.0 * scale,
+                theme.text_secondary.with_alpha(alpha),
+            );
+        }
+
+        // The buttons take the last line while the pointer is here.
+        let lines = if hovered { 2 } else { 3 };
+        let text = match entry.flavor {
+            Flavor::Link => entry.preview.split_once("://").map_or("", |(_, rest)| rest),
+            _ => &entry.preview,
+        };
+        for (i, line) in wrap_words(text, 16, lines).iter().enumerate() {
             self.draw_text(
                 pixmap,
-                tag,
-                badge_x + 22.0,
-                badge_y + 2.0,
-                10.5,
-                false,
-                theme.text_secondary.with_alpha(0.84 * alpha),
+                line,
+                cx + 10.0,
+                cy + 34.0 + (i as f32) * 16.5,
+                11.5,
+                i == 0 && entry.kind != ClipboardKind::Text,
+                theme.text_primary.with_alpha(0.95 * alpha),
                 scale,
             );
-
-            // Multi-line wrapped card body (up to 3 crisp lines, 16 chars/line)
-            for (line_idx, line) in wrap_lines(&entry.preview, 16, 3).iter().enumerate() {
-                self.draw_text(
-                    pixmap,
-                    line,
-                    cx + 10.0,
-                    cards_y + 34.0 + (line_idx as f32) * 16.5,
-                    11.5,
-                    line_idx == 0 && entry.kind != ClipboardKind::Text,
-                    theme.text_primary.with_alpha(0.95 * alpha),
-                    scale,
-                );
-            }
-
-            hits.targets.push(HitTarget {
-                x: cx,
-                y: cards_y,
-                width: card_w,
-                height: card_h,
-                action: HitAction::SelectClipboardItem(entry.index),
-            });
         }
+
+        // Before the card: the first target under the pointer wins.
+        if hovered {
+            let pin = entry.full.then_some(ClipOp::Pin);
+            let ops = pin
+                .into_iter()
+                .chain(entry.ops().iter().copied())
+                .chain([ClipOp::Delete]);
+            for (i, op) in ops.enumerate() {
+                let (ox, oy, size) = (cx + 8.0 + i as f32 * 27.0, cy + CARD_H - 31.0, 24.0);
+                let icon = match op {
+                    ClipOp::Pin if entry.pinned => CachedIconId::Pinned,
+                    ClipOp::Pin => CachedIconId::Pin,
+                    ClipOp::Delete => CachedIconId::Trash,
+                    ClipOp::Open if entry.kind == ClipboardKind::Files => CachedIconId::Folder,
+                    ClipOp::Open => CachedIconId::OpenOut,
+                    ClipOp::Qr => CachedIconId::Qr,
+                    ClipOp::Scan => CachedIconId::TextAa,
+                };
+                let hot = over(pointer, ox, oy, size, size);
+                draw_frosted_button(pixmap, ox, oy, size, size, hot, theme, alpha, scale);
+                self.draw_cached_icon(
+                    pixmap,
+                    icon,
+                    (ox + size * 0.5) * scale,
+                    (oy + size * 0.5) * scale,
+                    12.0 * scale,
+                    theme.text_primary.with_alpha(0.92 * alpha),
+                );
+                hits.targets.push(HitTarget {
+                    x: ox,
+                    y: oy,
+                    width: size,
+                    height: size,
+                    action: HitAction::Clip(entry.index, op),
+                });
+            }
+        }
+        hits.targets.push(HitTarget {
+            x: cx,
+            y: cy,
+            width: CARD_W,
+            height: CARD_H,
+            action: HitAction::SelectClipboardItem(entry.index),
+        });
     }
+
+    /// The code as large as fits, black on white, next to what it says.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_qr(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        qr: &QrCode,
+        hits: &mut UiHits,
+        (x, y, w, h): (f32, f32, f32, f32),
+        alpha: f32,
+        scale: f32,
+    ) {
+        // Whole pixels, with the light margin readers need.
+        let cells = qr.size + 8;
+        let cell = ((h * scale) as usize / cells).max(1) as f32;
+        let side = cell * cells as f32;
+        let (px, py) = ((x * scale).round(), (y * scale).round());
+        if let Some(p) = rounded_rect_path(px, py, side, side, 8.0 * scale) {
+            fill_path(pixmap, &p, Rgba::rgb(255, 255, 255).with_alpha(alpha));
+        }
+        let mut dark = tiny_skia::PathBuilder::new();
+        for (i, _) in qr.dark.iter().enumerate().filter(|(_, dark)| **dark) {
+            let (col, row) = ((i % qr.size + 4) as f32, (i / qr.size + 4) as f32);
+            if let Some(r) =
+                tiny_skia::Rect::from_xywh(px + col * cell, py + row * cell, cell, cell)
+            {
+                dark.push_rect(r);
+            }
+        }
+        if let Some(path) = dark.finish() {
+            fill_path(pixmap, &path, Rgba::rgb(0, 0, 0).with_alpha(alpha));
+        }
+
+        let tx = x + side / scale + 20.0;
+        let chars = ((x + w - tx) / 7.0) as usize;
+        self.draw_text(
+            pixmap,
+            "Escanéalo con el teléfono",
+            tx,
+            y + 8.0,
+            13.5,
+            true,
+            state.theme.text_primary.with_alpha(alpha),
+            scale,
+        );
+        for (i, line) in wrap_words(&qr.text, chars, 4).iter().enumerate() {
+            self.draw_text(
+                pixmap,
+                line,
+                tx,
+                y + 34.0 + i as f32 * 17.0,
+                11.8,
+                false,
+                state.theme.text_secondary.with_alpha(0.90 * alpha),
+                scale,
+            );
+        }
+        self.draw_text(
+            pixmap,
+            "Toca o pulsa Esc para volver",
+            tx,
+            y + h - 20.0,
+            10.8,
+            false,
+            state.theme.text_secondary.with_alpha(0.65 * alpha),
+            scale,
+        );
+        hits.targets.push(HitTarget {
+            x,
+            y,
+            width: w,
+            height: h,
+            action: HitAction::CloseQr,
+        });
+    }
+}
+
+fn over(pointer: Option<(f32, f32)>, x: f32, y: f32, w: f32, h: f32) -> bool {
+    pointer.is_some_and(|(px, py)| px >= x && px <= x + w && py >= y && py <= y + h)
 }

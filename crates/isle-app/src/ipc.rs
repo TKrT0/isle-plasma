@@ -185,7 +185,7 @@ pub fn parse_notify_args(args: &[String]) -> Result<NotifyRequest, String> {
 
 /// Tabs accepted by `isle open`.
 pub const OPEN_USAGE: &str =
-    "Uso: isle open control|notifications|timer|reminders|shelf|calendar|usage";
+    "Uso: isle open control|notifications|timer|reminders|clipboard|calendar|usage";
 
 pub fn parse_open_args(args: &[String]) -> Result<NotifyRequest, String> {
     let [tab] = args else {
@@ -210,7 +210,7 @@ pub fn tab_by_name(name: &str) -> Option<isle_core::ExpandedTab> {
         "notifications" => Notifications,
         "timer" => Overview,
         "reminders" => Tasks,
-        "shelf" => Clipboard,
+        "clipboard" | "shelf" => Clipboard,
         "calendar" => Calendar,
         "usage" => Usage,
         _ => return None,

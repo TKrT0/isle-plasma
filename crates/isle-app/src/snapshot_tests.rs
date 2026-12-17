@@ -185,21 +185,7 @@ fn expanded(tab: ExpandedTab) -> Pixmap {
             );
         }
         ExpandedTab::Clipboard => {
-            st.apply(
-                IslandCommand::UpdateClipboard(vec![
-                    ClipboardEntry {
-                        index: 0,
-                        kind: ClipboardKind::Text,
-                        preview: "cargo test --workspace".into(),
-                    },
-                    ClipboardEntry {
-                        index: 1,
-                        kind: ClipboardKind::Image,
-                        preview: "Captura 1920×1080".into(),
-                    },
-                ]),
-                t0,
-            );
+            st.apply(IslandCommand::UpdateClipboard(clips()), t0);
         }
         ExpandedTab::Usage => {
             st.apply(
@@ -386,6 +372,32 @@ fn snapshot_notifications_dnd_hover_scrolled() {
         t0,
     );
     assert_snapshot("expanded-notifications-dnd", &render(&mut st, t0, 1.0));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_clipboard_search_and_qr() {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::OpenTab(ExpandedTab::Clipboard), t0);
+    st.apply(IslandCommand::UpdateClipboard(clips()), t0);
+    st.apply(IslandCommand::TextInput("co".into()), t0);
+    st.apply(IslandCommand::Move(1), t0);
+    let _ = render(&mut st, t0, 1.0);
+    let pill = st.current_pill();
+    let over = IslandCommand::PointerMove(pill.x + 60.0, pill.y + 120.0);
+    st.apply(IslandCommand::Escape, t0);
+    st.apply(IslandCommand::TextInput("kde".into()), t0);
+    st.apply(over, t0);
+    assert_snapshot("clipboard-search", &render(&mut st, t0, 1.0));
+
+    // Not a real code: only its size and place matter here.
+    let qr = isle_core::QrCode {
+        size: 29,
+        dark: (0..29 * 29).map(|i| (i * 7 + i / 29 * 3) % 5 < 2).collect(),
+        text: "https://kde.org/plasma-desktop".into(),
+    };
+    st.apply(IslandCommand::ShowQr(qr), t0);
+    assert_snapshot("clipboard-qr", &render(&mut st, t0, 1.0));
 }
 
 fn render_status(view: &StatusView, theme: &ResolvedTheme, scale: f32) -> Pixmap {
@@ -911,4 +923,28 @@ fn snapshot_reminder_input() {
     st.apply(IslandCommand::QuickAdd, t0);
     st.apply(IslandCommand::TextInput("regar cada 2 horas".into()), t0);
     assert_snapshot("reminder_input", &render(&mut st, t0, 1.25));
+}
+
+fn clips() -> Vec<ClipboardEntry> {
+    let items = [
+        (ClipboardKind::Text, "https://kde.org/plasma-desktop"),
+        (ClipboardKind::Text, "cargo test --workspace"),
+        (ClipboardKind::Image, "Captura 1920×1080"),
+        (ClipboardKind::Text, "#22AAFF"),
+        (ClipboardKind::Files, "informe.pdf"),
+        (ClipboardKind::Text, "Código postal"),
+    ];
+    let entry = |(i, (kind, text)): (usize, (ClipboardKind, &str))| ClipboardEntry {
+        index: i as i32,
+        kind,
+        preview: text.into(),
+        search: isle_core::clip::fold(text).into(),
+        flavor: match kind {
+            ClipboardKind::Text => isle_core::clip::flavor(text),
+            _ => Default::default(),
+        },
+        pinned: i == 1,
+        full: true,
+    };
+    items.into_iter().enumerate().map(entry).collect()
 }

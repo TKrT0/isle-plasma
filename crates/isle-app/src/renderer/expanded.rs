@@ -160,7 +160,7 @@ impl Renderer {
                 ExpandedTab::Clipboard => {
                     self.draw_cached_icon(
                         pixmap,
-                        CachedIconId::Shelf,
+                        CachedIconId::Clipboard,
                         icon_cx * scale,
                         icon_cy * scale,
                         14.5 * scale,
