@@ -75,6 +75,9 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 - Codex: probar los permisos con Codex real al instalarlo (pasos en el [README](./README.md)) y recordar la ventana de su sesión, como con Claude Code; hoy se busca por el proceso.
 - Ir a la pestaña exacta de la terminal, no solo a la ventana.
 - Mostrar los cambios, y no solo el archivo, cuando un agente pide permiso para editar.
+- Reuniones y teléfono: probar con el teléfono real **enviar**, **hacer sonar** y una **llamada real** (solo se probó con llamada simulada). Responder mensajes necesita «Recibir notificaciones» activado en KDE Connect, en el teléfono y en el PC.
+- Portapapeles: el OCR en español necesita `tesseract-data-spa` instalado.
+- Dolphin: `Ctrl+V` no pegaba mientras había un atajo duplicado en Ajustes → Atajos (es configuración del usuario, no de isle; vigilar que isle no registre atajos que choquen).
 
 ### Siguiente tanda (elegida, en este orden)
 1. ✅ **Portapapeles:** buscador y fijados, acciones según lo copiado (enlace, color, QR) y texto o QR desde una zona de la pantalla.
@@ -83,4 +86,17 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 4. ✅ **Reuniones y teléfono:** modo reunión con cámara o micrófono en uso; enviar archivos, enlaces y texto al teléfono, hacerlo sonar, responder sus mensajes, llamada entrante, portapapeles compartido y control de diapositivas (KDE Connect).
 5. ✅ **Tarjeta de llamada:** nombre real (Meet, Zoom, Teams… por el título), tiempo en minutos con el despertar del reloj, pestaña Llamada (silenciar, ir a ella, salida de audio) y aviso de pantalla compartida con «Dejar de compartir». Sin despertares nuevos. Ideas siguientes: ondas de voz y «Estás en silencio» (medir antes), quién habla (extensión del navegador).
 
-Sin decidir: responder a las preguntas de Claude desde la isla y panel de sesiones de agentes.
+### Ideas para las siguientes tandas (sin decidir, de más a menos útil)
+Cada una con su coste en reposo; todas deben cumplir el principio 0.
+1. **Panel de sesiones de agentes:** lista de las sesiones de Claude Code, Codex y Antigravity con su estado (trabajando, esperando permiso, terminada) y clic para ir a su terminal. Los hooks ya mandan esos eventos: coste 0.
+2. **Responder preguntas de Claude desde la isla** (las de opciones, no solo permisos), con el mismo mecanismo que Permitir/Denegar.
+3. **Ver los cambios al pedir permiso para editar** (pendiente arriba): el hook trae el texto viejo y el nuevo; mostrar un diff corto con scroll.
+4. **«Estás en silencio» al hablar con el micro apagado** en una llamada. Necesita medir nivel de audio solo durante la llamada; medir el coste antes.
+5. **Límite de carga de la batería** (activar/desactivar el tope del 80 % desde Control) con `ChargeThresholdEnabled` de UPower, si el portátil lo admite; complementa el aviso al 80 %.
+6. **Modo concentración:** al iniciar un Pomodoro, activar No molestar y quitarlo al terminar (opción en `[modules]` o en la pestaña Timer). Sin coste.
+7. **Avisos de CI:** `isle watch-ci` (o un ejemplo en la guía con `gh run watch && isle notify …`) para saber cuándo termina un pipeline sin mirar.
+8. **Ajustes dentro de la isla:** una página para activar módulos y cambiar el tema sin editar `config.toml` (el hot-reload ya existe; solo falta la interfaz).
+9. **Interfaz en inglés** (textos en un único sitio y elegir por `LANG`), para publicar el proyecto fuera de habla hispana.
+10. **Paquete en AUR** a partir del `PKGBUILD` existente, sin `target-cpu=native`.
+
+Ya pensadas antes y aún sin decidir: ondas de voz y quién habla en la llamada (extensión del navegador).

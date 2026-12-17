@@ -149,7 +149,8 @@ ISLE_UPDATE_SNAPSHOTS=1 cargo test -p isle-app snapshot -- --ignored   # regraba
 | [`docs/GUIA.md`](./docs/GUIA.md) | **Guía de uso** completa: gestos, atajos, comandos y configuración. |
 | [`ARCHITECTURE.md`](./ARCHITECTURE.md) | Arquitectura 100% Rust, capas Wayland/UI, sistema visual y estructura del workspace. |
 | [`KDE_INTEGRATION.md`](./KDE_INTEGRATION.md) | Integración con KDE Plasma 6 (PipeWire, PowerDevil, `BecomeMonitor`, Klipper, blur KWin). |
-| [`ROADMAP.md`](./ROADMAP.md) | Fases 0–4 completadas y decisiones base. |
+| [`AGENTS.md`](./AGENTS.md) | **Para agentes de IA** que continúen el proyecto: reglas, flujo de trabajo y dónde está cada plan. |
+| [`ROADMAP.md`](./ROADMAP.md) | Estado del proyecto: decisiones, fases hechas, pendientes e ideas siguientes. |
 | [`PLAN_FASE8.md`](./PLAN_FASE8.md) | Plan detallado de la Fase 8: sustituir el panel de Plasma (status pill, pestaña Control, bandeja, escritorios) y `scripts/panel.sh` para restaurarlo. |
 | [`PLAN_V2.md`](./PLAN_V2.md) | Plan maestro v2 (Fases 5–8: Mic/Agy, Grabación, Notificaciones v2, Panel de Control y Mini-Pill de Actividades/Escritorios). |
 
