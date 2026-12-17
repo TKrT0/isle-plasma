@@ -287,7 +287,8 @@ impl PinStore {
                 mime TEXT NOT NULL,
                 data BLOB NOT NULL,
                 pinned_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS tray (url TEXT PRIMARY KEY);",
         )?;
         Ok(Self { conn })
     }
@@ -303,6 +304,26 @@ impl PinStore {
     pub fn remove(&self, hash: u64) -> rusqlite::Result<()> {
         self.conn
             .execute("DELETE FROM pins WHERE hash = ?1", [hash as i64])?;
+        Ok(())
+    }
+
+    /// Files left in the tray, newest first.
+    pub fn tray(&self) -> rusqlite::Result<Vec<String>> {
+        self.conn
+            .prepare("SELECT url FROM tray ORDER BY rowid DESC")?
+            .query_map([], |r| r.get(0))?
+            .collect()
+    }
+
+    pub fn set_in_tray(&self, url: &str, kept: bool) -> rusqlite::Result<()> {
+        self.conn.execute(
+            if kept {
+                "INSERT OR REPLACE INTO tray (url) VALUES (?1)"
+            } else {
+                "DELETE FROM tray WHERE url = ?1"
+            },
+            [url],
+        )?;
         Ok(())
     }
 
@@ -709,6 +730,13 @@ mod tests {
         assert!(pins.iter().any(|p| p.hash == u64::MAX && p.data == b"hola"));
         store.remove(u64::MAX).unwrap();
         assert_eq!(store.list().unwrap().len(), 1);
+
+        for url in ["file:///a", "file:///b", "file:///a"] {
+            store.set_in_tray(url, true).unwrap();
+        }
+        assert_eq!(store.tray().unwrap(), ["file:///a", "file:///b"]);
+        store.set_in_tray("file:///a", false).unwrap();
+        assert_eq!(store.tray().unwrap(), ["file:///b"]);
     }
 
     #[test]

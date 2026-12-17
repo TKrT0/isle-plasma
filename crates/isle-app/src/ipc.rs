@@ -185,13 +185,13 @@ pub fn parse_notify_args(args: &[String]) -> Result<NotifyRequest, String> {
 
 /// Tabs accepted by `isle open`.
 pub const OPEN_USAGE: &str =
-    "Uso: isle open control|notifications|timer|reminders|clipboard|calendar|usage";
+    "Uso: isle open control|notifications|timer|reminders|clipboard|files|calendar|usage";
 
 pub fn parse_open_args(args: &[String]) -> Result<NotifyRequest, String> {
     let [tab] = args else {
         return Err(OPEN_USAGE.to_string());
     };
-    if tab_by_name(tab).is_none() {
+    if tab != "files" && tab_by_name(tab).is_none() {
         return Err(OPEN_USAGE.to_string());
     }
     Ok(NotifyRequest {

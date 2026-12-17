@@ -400,6 +400,36 @@ fn snapshot_clipboard_search_and_qr() {
     assert_snapshot("clipboard-qr", &render(&mut st, t0, 1.0));
 }
 
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_files_and_drop_zone() {
+    let (mut st, t0) = frozen_state();
+    let file = |name: &str, detail: &str, tray| isle_core::FileCard {
+        url: format!("file:///x/{name}"),
+        name: name.into(),
+        detail: detail.into(),
+        tray,
+        image: isle_core::TrayIcon::None,
+    };
+    st.apply(IslandCommand::OpenFiles, t0);
+    let files = vec![
+        file("informe final.pdf", "Bandeja", true),
+        file("fotos", "Bandeja", true),
+        file("Captura_20261216_182233.png", "Captura · ayer 18:22", false),
+        file("isle-plasma.tar.gz", "Descarga · 12 dic 9:41", false),
+        file("otro.zip", "Descarga · 9:41", false),
+    ];
+    st.apply(IslandCommand::UpdateFiles(files), t0);
+    let _ = render(&mut st, t0, 1.0);
+    let pill = st.current_pill();
+    let over = IslandCommand::PointerMove(pill.x + 60.0, pill.y + 120.0);
+    st.apply(over, t0);
+    assert_snapshot("files", &render(&mut st, t0, 1.0));
+
+    st.apply(IslandCommand::DropHover(true), t0);
+    assert_snapshot("files-drop", &render(&mut st, t0, 1.0));
+}
+
 fn render_status(view: &StatusView, theme: &ResolvedTheme, scale: f32) -> Pixmap {
     let bw = (STATUS_CANVAS_WIDTH as f32 * scale).round() as u32;
     let bh = (STATUS_CANVAS_HEIGHT as f32 * scale).round() as u32;

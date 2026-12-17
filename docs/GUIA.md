@@ -12,7 +12,11 @@ Todo lo que hace la isla y cómo se usa. En la terminal: `isle help` (o `isle he
 | Anotar un recordatorio | `Meta+N`, escribir, `Enter` |
 | Buscar algo que copié | `Meta+Mayús+V`, escribir, `Enter` |
 | Copiar texto o un QR de la pantalla | `Meta+Mayús+T` y marcar la zona |
+| Ver archivos recientes o guardados | `Meta+A` |
+| Llevar archivos de un sitio a otro | Arrastrarlos a la hora y sacarlos después con `Meta+A` |
 | Ir a la app de un aviso | Clic en el aviso |
+
+El portapapeles también puede abrirse con `Meta+V`: quítaselo antes a Plasma y añádelo a isle.
 
 Los atajos se cambian en Ajustes del sistema → Atajos → **isle**.
 
@@ -111,6 +115,21 @@ sudo pacman -S tesseract tesseract-data-spa tesseract-data-eng zbar qrencode
 
 ## Archivos
 
+`Meta+A`, o la sección **Archivos** del portapapeles. Primero sale la bandeja y luego tus 12 últimas descargas, capturas e imágenes.
+
+**La bandeja** sirve para llevar archivos sin tener dos ventanas a la vista:
+
+1. Arrastra uno o varios hasta la hora. La isla se abre; suéltalos dentro.
+2. Ve a donde los quieras, pulsa `Meta+A` y arrastra la tarjeta hasta allí. **Llevar los N** los arrastra todos juntos (con un clic, los copia).
+3. El explorador pregunta si mover o copiar. Al soltarlos salen de la bandeja.
+
+La bandeja solo recuerda dónde están: no copia ni mueve nada por su cuenta, y sigue ahí al reiniciar.
+
+- **Clic** en una tarjeta abre el archivo. **Arrastrarla** lo lleva a otra app; vale también para los recientes.
+- Con el cursor encima: guardar en la bandeja (o × para sacarlo), copiar y mostrar en su carpeta.
+- Escribe para buscar por nombre. La papelera de arriba vacía la bandeja, sin borrar los archivos.
+
+
 - **Copias** de Dolphin y skwir: se ve el progreso en la píldora y avisa al terminar las de más de 5 s. Con Dolphin además se pueden pausar y cancelar; skwir solo publica el porcentaje.
 - **Descargas** de Chrome y Firefox: aviso al terminar, con **Abrir** y **Carpeta**.
 
@@ -147,7 +166,7 @@ Si un comando tarda 30 s o más y no estás mirando su terminal, avisa al termin
 | Comando | Qué hace |
 | :--- | :--- |
 | `isle help` | Esta guía |
-| `isle open PESTAÑA` | Abre o cierra `control`, `notifications`, `timer`, `reminders`, `clipboard`, `calendar` o `usage` |
+| `isle open PESTAÑA` | Abre o cierra `control`, `notifications`, `timer`, `reminders`, `clipboard`, `files`, `calendar` o `usage` |
 | `isle add "TEXTO"` | Nuevo recordatorio |
 | `isle scan` | Copiar texto o QR de una zona |
 | `isle notify "TÍTULO" "MENSAJE"` | Mandar un aviso (`--app NOMBRE` opcional) |

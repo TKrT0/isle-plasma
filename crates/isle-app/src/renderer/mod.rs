@@ -84,6 +84,7 @@ enum CachedIconId {
     Qr,
     Link,
     Scan,
+    Tray,
     OpenOut,
     Folder,
     TextAa,
@@ -142,6 +143,7 @@ impl CachedIconId {
             Self::Qr => icon!("qr-code"),
             Self::Link => icon!("link"),
             Self::Scan => icon!("scan"),
+            Self::Tray => icon!("tray-arrow-down"),
             Self::OpenOut => icon!("arrow-square-out"),
             Self::Folder => icon!("folder-open"),
             Self::TextAa => icon!("text-aa"),
@@ -282,6 +284,10 @@ impl Renderer {
 
     /// Renders the current island frame into `dst_argb8888` (Wayland premultiplied BGRA little-endian)
     /// and returns `(PillRect, Option<PixelRect>)` for input/blur region sync and minimal buffer damage.
+    pub fn icon_pixmap(&mut self, icon: &isle_core::TrayIcon, px: u32) -> Option<&Pixmap> {
+        self.tray_icons.get(icon, px)
+    }
+
     pub fn render(
         &mut self,
         state: &mut IslandState,

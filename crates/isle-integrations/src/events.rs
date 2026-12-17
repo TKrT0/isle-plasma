@@ -97,6 +97,9 @@ pub enum SystemEvent {
     Shortcut(crate::shortcut::Shortcut),
     /// Text read from a picture; `code` if it was in a QR or bar code.
     Qr(isle_core::QrCode),
+    FilesListed(Vec<isle_core::FileCard>),
+    /// What was dropped on the island (`text/uri-list`); empty if it could not be read.
+    Dropped(Vec<u8>),
     Scanned {
         text: String,
         code: bool,

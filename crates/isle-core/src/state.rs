@@ -1,3 +1,4 @@
+use crate::TrayIcon;
 use crate::clip::{Flavor, QrCode, fold};
 use crate::config::{Config, IdleMode, WindowMode};
 use crate::control::{
@@ -79,6 +80,8 @@ impl ExpandedTab {
 pub enum ClipboardFilter {
     All,
     Pinned,
+    /// Files: the tray and the latest downloads and captures.
+    Shelf,
     Text,
     Image,
     Files,
@@ -168,6 +171,28 @@ pub struct ClipboardEntry {
     pub pinned: bool,
     /// isle holds its content, not just a preview (Klipper's older items).
     pub full: bool,
+}
+
+/// A file in the files view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCard {
+    pub url: String,
+    pub name: String,
+    pub detail: String,
+    /// Left in the tray by the user, to be taken somewhere else later.
+    pub tray: bool,
+    pub image: TrayIcon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCardOp {
+    Open,
+    Copy,
+    Folder,
+    /// Into the tray.
+    Keep,
+    /// Out of the tray; the file itself is untouched.
+    Release,
 }
 
 /// What can be done with a clipboard item besides copying it.
@@ -372,6 +397,8 @@ pub enum PendingNotifAction {
     Reply { server_id: u32, text: String },
 }
 
+/// How far a pressed file must move to be dragged (px).
+const DRAG_START: f32 = 8.0;
 /// Clipboard cards shown at once.
 pub const CLIP_CARDS: usize = 4;
 /// Reminders shown at once, above the field to write a new one.
@@ -810,6 +837,11 @@ pub enum IslandCommand {
     Scroll(f32),
     UpdateClipboard(Vec<ClipboardEntry>),
     ShowQr(QrCode),
+    UpdateFiles(Vec<FileCard>),
+    /// Opens the files view, or closes it if it is open.
+    OpenFiles,
+    /// Files are being dragged over the island, or no longer.
+    DropHover(bool),
     /// Arrow keys: previous or next item.
     Move(i32),
     SetTasks(Vec<TaskItem>),
@@ -843,6 +875,11 @@ pub enum HitAction {
     Clip(i32, ClipOp),
     ScanScreen,
     CloseQr,
+    /// Index into `files`. `Open` also starts dragging it.
+    File(usize, FileCardOp),
+    /// Drags everything in the tray at once, or copies it.
+    TrayAll,
+    ClearTray,
     SetClipboardFilter(ClipboardFilter),
     ClearClipboard,
     ClearNotifications,
@@ -978,6 +1015,14 @@ pub struct IslandState {
     pub clip_cursor: Option<usize>,
     pub clip_qr: Option<QrCode>,
     pub pending_clips: Vec<(i32, ClipOp)>,
+    pub files: Vec<FileCard>,
+    pub drop_hover: bool,
+    /// Files pressed and where: a drag if the pointer moves, else a click.
+    file_press: Option<(HitAction, f32, f32)>,
+    pub pending_file_ops: Vec<(Vec<String>, FileCardOp)>,
+    /// Files to start dragging out.
+    pub pending_drag: Option<Vec<String>>,
+    pub pending_files_list: bool,
     pub recent_notifications: Vec<NotificationRecord>,
     pub unread_notifications: usize,
     /// Do Not Disturb: notifications are kept but never pop an alert.
@@ -1116,6 +1161,12 @@ impl IslandState {
             clip_cursor: None,
             clip_qr: None,
             pending_clips: Vec::new(),
+            files: Vec::new(),
+            drop_hover: false,
+            file_press: None,
+            pending_file_ops: Vec::new(),
+            pending_drag: None,
+            pending_files_list: false,
             recent_notifications: Vec::new(),
             unread_notifications: 0,
             dnd: false,
@@ -1961,12 +2012,57 @@ impl IslandState {
             .filter(|e| match self.clipboard_filter {
                 ClipboardFilter::All => true,
                 ClipboardFilter::Pinned => e.pinned,
+                ClipboardFilter::Shelf => false,
                 ClipboardFilter::Text => e.kind == ClipboardKind::Text,
                 ClipboardFilter::Image => e.kind == ClipboardKind::Image,
                 ClipboardFilter::Files => e.kind == ClipboardKind::Files,
             })
             .filter(|e| query.split_whitespace().all(|word| e.search.contains(word)))
             .collect()
+    }
+
+    /// Files that match the search, with their index in `files`.
+    pub fn visible_files(&self) -> Vec<(usize, &FileCard)> {
+        let query = fold(self.clip_query.trim());
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                let name = fold(&f.name);
+                query.split_whitespace().all(|word| name.contains(word))
+            })
+            .collect()
+    }
+
+    /// Cards in the clipboard tab, whichever view it shows.
+    fn card_count(&self) -> usize {
+        match self.clipboard_filter {
+            ClipboardFilter::Shelf => self.visible_files().len(),
+            _ => self.visible_clips().len(),
+        }
+    }
+
+    /// Files a press on `action` would take along.
+    fn files_of(&self, action: HitAction) -> Vec<String> {
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| match action {
+                HitAction::File(at, _) => at == *i,
+                _ => f.tray,
+            })
+            .map(|(_, f)| f.url.clone())
+            .collect()
+    }
+
+    fn show_files(&mut self, now: Instant) {
+        self.apply(IslandCommand::SelectTab(ExpandedTab::Clipboard), now);
+        self.mode = IslandMode::Expanded;
+        self.clip_query.clear();
+        self.restart_clips();
+        self.clipboard_filter = ClipboardFilter::Shelf;
+        self.pending_files_list = true;
+        self.sync_mode_and_targets();
     }
 
     fn on_clips(&self) -> bool {
@@ -2092,6 +2188,17 @@ impl IslandState {
             }
             IslandCommand::PointerMove(x, y) => {
                 self.pointer_pos = Some((x, y));
+                if let Some((action, px, py)) = self.file_press {
+                    if (x - px).hypot(y - py) < DRAG_START {
+                        return false;
+                    }
+                    self.file_press = None;
+                    self.pending_drag = Some(self.files_of(action));
+                    // Out of the way of where it is going.
+                    self.mode = IslandMode::Idle;
+                    self.sync_mode_and_targets();
+                    return true;
+                }
                 if let Some((slider, track_x, track_w)) = self.slider_drag {
                     self.set_slider(slider, slider_percent(x, track_x, track_w));
                     return true;
@@ -2143,6 +2250,13 @@ impl IslandState {
                             self.slider_drag = Some((slider, target.x, target.width));
                             self.set_slider(slider, slider_percent(x, target.x, target.width));
                             return true;
+                        }
+                        if matches!(
+                            target.action,
+                            HitAction::File(_, FileCardOp::Open) | HitAction::TrayAll
+                        ) {
+                            self.file_press = Some((target.action, x, y));
+                            return false;
                         }
                         return self.handle_hit_action(target.action, now);
                     }
@@ -2312,6 +2426,12 @@ impl IslandState {
                 }
                 if self.on_clips() && self.clip_qr.is_none() {
                     let at = self.clip_cursor.unwrap_or(0);
+                    if self.clipboard_filter == ClipboardFilter::Shelf {
+                        let Some(i) = self.visible_files().get(at).map(|(i, _)| *i) else {
+                            return false;
+                        };
+                        return self.handle_hit_action(HitAction::File(i, FileCardOp::Open), now);
+                    }
                     let Some(id) = self.visible_clips().get(at).map(|e| e.index) else {
                         return false;
                     };
@@ -2432,7 +2552,12 @@ impl IslandState {
                 self.power_profile = status;
                 changed && self.mode == IslandMode::Expanded
             }
-            IslandCommand::LeftRelease => self.slider_drag.take().is_some(),
+            IslandCommand::LeftRelease => {
+                if let Some((action, ..)) = self.file_press.take() {
+                    return self.handle_hit_action(action, now);
+                }
+                self.slider_drag.take().is_some()
+            }
             IslandCommand::PomodoroToggle => {
                 self.pomodoro.running = !self.pomodoro.running;
                 self.last_second_tick = now;
@@ -2699,7 +2824,7 @@ impl IslandState {
                     return false;
                 }
                 if self.active_tab == ExpandedTab::Clipboard {
-                    let max = self.visible_clips().len().saturating_sub(CLIP_CARDS);
+                    let max = self.card_count().saturating_sub(CLIP_CARDS);
                     let before = self.clip_scroll.min(max);
                     self.clip_scroll = if dy > 0.0 {
                         (before + 1).min(max)
@@ -2731,12 +2856,41 @@ impl IslandState {
                 self.notif_scroll = next;
                 changed
             }
+            IslandCommand::UpdateFiles(files) => {
+                let changed = self.files != files;
+                self.files = files;
+                // Its index may now be another file.
+                self.file_press = None;
+                changed && self.on_clips()
+            }
+            IslandCommand::OpenFiles => {
+                if self.on_clips() && self.clipboard_filter == ClipboardFilter::Shelf {
+                    self.mode = IslandMode::Idle;
+                    self.sync_mode_and_targets();
+                } else {
+                    self.show_files(now);
+                }
+                true
+            }
+            IslandCommand::DropHover(over) => {
+                if self.drop_hover == over {
+                    return false;
+                }
+                self.drop_hover = over;
+                if over {
+                    self.show_files(now);
+                } else {
+                    self.mode = IslandMode::Idle;
+                    self.sync_mode_and_targets();
+                }
+                true
+            }
             IslandCommand::ShowQr(qr) => {
                 self.clip_qr = Some(qr);
                 self.on_clips()
             }
             IslandCommand::Move(step) => {
-                let count = self.visible_clips().len();
+                let count = self.card_count();
                 if !self.on_clips() || count == 0 {
                     return false;
                 }
@@ -2897,6 +3051,7 @@ impl IslandState {
             }
             HitAction::SetClipboardFilter(f) => {
                 self.clipboard_filter = f;
+                self.pending_files_list |= f == ClipboardFilter::Shelf;
                 self.restart_clips();
                 true
             }
@@ -3164,6 +3319,26 @@ impl IslandState {
                 self.pending_controls.push(ControlAction::ScanScreen);
                 self.mode = IslandMode::Idle;
                 self.sync_mode_and_targets();
+                true
+            }
+            HitAction::File(_, op) => {
+                self.pending_file_ops.push((self.files_of(action), op));
+                if !matches!(op, FileCardOp::Keep | FileCardOp::Release) {
+                    self.mode = IslandMode::Idle;
+                    self.sync_mode_and_targets();
+                }
+                true
+            }
+            HitAction::TrayAll => {
+                let all = self.files_of(action);
+                self.pending_file_ops.push((all, FileCardOp::Copy));
+                self.mode = IslandMode::Idle;
+                self.sync_mode_and_targets();
+                true
+            }
+            HitAction::ClearTray => {
+                let all = self.files_of(action);
+                self.pending_file_ops.push((all, FileCardOp::Release));
                 true
             }
             HitAction::CloseQr => self.clip_qr.take().is_some(),
@@ -4341,5 +4516,56 @@ mod tests {
             clip(1, "https://kde.org", false).ops(),
             [ClipOp::Open, ClipOp::Qr]
         );
+    }
+
+    #[test]
+    fn files_open_on_click_and_leave_when_dragged() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        let file = |name: &str, tray| FileCard {
+            url: format!("file:///{name}"),
+            name: name.into(),
+            detail: String::new(),
+            tray,
+            image: TrayIcon::None,
+        };
+        st.apply(IslandCommand::OpenFiles, t0);
+        assert!(st.pending_files_list);
+        let files = vec![file("a", true), file("b", true), file("Índice", false)];
+        st.apply(IslandCommand::UpdateFiles(files), t0);
+        let pill = st.current_pill();
+        let (x, y) = (pill.x + 20.0, pill.y + 20.0);
+        let target = |action| HitTarget {
+            x,
+            y,
+            width: 8.0,
+            height: 8.0,
+            action,
+        };
+
+        st.hit_targets = vec![target(HitAction::File(2, FileCardOp::Open))];
+        st.apply(IslandCommand::LeftClick(x + 1.0, y + 1.0), t0);
+        st.apply(IslandCommand::PointerMove(x + 3.0, y + 1.0), t0);
+        assert!(st.pending_drag.is_none() && st.pending_file_ops.is_empty());
+        st.apply(IslandCommand::LeftRelease, t0);
+        let opened = (vec!["file:///Índice".to_string()], FileCardOp::Open);
+        assert_eq!(st.pending_file_ops, [opened]);
+        assert!(st.mode != IslandMode::Expanded);
+
+        st.apply(IslandCommand::OpenFiles, t0);
+        st.hit_targets = vec![target(HitAction::TrayAll)];
+        st.apply(IslandCommand::LeftClick(x + 1.0, y + 1.0), t0);
+        st.apply(IslandCommand::PointerMove(x + 40.0, y + 90.0), t0);
+        let both = vec!["file:///a".to_string(), "file:///b".to_string()];
+        assert_eq!(st.pending_drag, Some(both));
+        st.apply(IslandCommand::LeftRelease, t0);
+        assert_eq!(st.pending_file_ops.len(), 1);
+
+        st.apply(IslandCommand::DropHover(true), t0);
+        assert!(st.mode == IslandMode::Expanded);
+        st.apply(IslandCommand::TextInput("indi".into()), t0);
+        assert_eq!(st.visible_files()[0].0, 2);
+        st.apply(IslandCommand::DropHover(false), t0);
+        assert!(st.mode != IslandMode::Expanded);
     }
 }

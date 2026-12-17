@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 /// Suffixes of unfinished downloads: Chrome and relatives, Firefox, Opera, Epiphany.
 const PARTIAL: [&str; 4] = [".crdownload", ".part", ".opdownload", ".wkdownload"];
 
-fn is_partial(name: &str) -> bool {
+pub(crate) fn is_partial(name: &str) -> bool {
     PARTIAL.iter().any(|s| name.ends_with(s))
 }
 

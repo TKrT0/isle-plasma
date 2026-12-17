@@ -6,6 +6,7 @@ use chrono::Timelike;
 use isle_core::storage::PinStore;
 use isle_integrations::shortcut::Shortcut;
 use isle_core::{
+    FileCardOp,
     ClipOp,
     CANVAS_HEIGHT, CANVAS_WIDTH, Config, ControlAction, Desktop, ExpandedTab, KdeActivity,
     TrayAction, TrayMenu, WorkspaceView, IdleMode, RectI32, StatusView, IslandCommand, IslandMode, IslandState,
@@ -19,6 +20,7 @@ use isle_integrations::{
 };
 use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel::{self, Event as ChannelEvent};
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
@@ -147,6 +149,10 @@ const ASKED_MEMORY: Duration = Duration::from_secs(130);
 /// A copy shorter than this ends without an alert.
 const LONG_JOB: Duration = Duration::from_secs(5);
 
+// A child, to reach the private parts of `IsleApp`.
+#[path = "drag.rs"]
+mod drag;
+
 pub struct IsleApp {
     /// When each running copy started, and when the last one ended.
     job_started: HashMap<u32, Instant>,
@@ -227,6 +233,9 @@ pub struct IsleApp {
     data_control_dev: Option<ExtDataControlDeviceV1>,
     clip_store: WaylandClipboardStore,
     pin_store: Option<PinStore>,
+    /// Urls of the files left in the tray.
+    tray_files: Vec<String>,
+    dnd: Option<drag::Dnd>,
     clip_tx: channel::Sender<CapturedClip>,
 
     pointer: Option<wl_pointer::WlPointer>,
@@ -406,6 +415,12 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         None => {}
     }
     state.clipboard_items = clip_store.ui_entries();
+    let tray_files = pin_store.as_ref().and_then(|s| s.tray().ok());
+    let tray_files = tray_files.unwrap_or_default();
+    let dnd = (state.config.modules.clipboard)
+        .then(|| DataDeviceManagerState::bind(&globals, &qh).ok())
+        .flatten()
+        .map(drag::Dnd::new);
     let notification_store = if state.config.modules.notifications {
         let store = NotificationStore::open_default();
         if let Some(s) = &store {
@@ -465,6 +480,8 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         data_control_dev: None,
         clip_store,
         pin_store,
+        tray_files,
+        dnd,
         clip_tx,
         pointer: None,
         keyboard: None,
@@ -551,6 +568,8 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
                                 if let Some(tab) = req.open.as_deref() {
                                     if tab == "scan" {
                                         app.run_control(ControlAction::ScanScreen);
+                                    } else if tab == "files" {
+                                        app.apply_command(IslandCommand::OpenFiles, &qh_ipc);
                                     } else if let Some(tab) = crate::ipc::tab_by_name(tab) {
                                         app.apply_command(IslandCommand::OpenTab(tab), &qh_ipc);
                                     }
@@ -959,7 +978,12 @@ impl IsleApp {
                     self.apply_command(IslandCommand::OpenTab(ExpandedTab::Clipboard), qh);
                 }
                 Shortcut::Scan => self.run_control(ControlAction::ScanScreen),
+                Shortcut::Files => self.apply_command(IslandCommand::OpenFiles, qh),
             },
+            SystemEvent::FilesListed(files) => {
+                self.apply_command(IslandCommand::UpdateFiles(files), qh);
+            }
+            SystemEvent::Dropped(list) => self.on_dropped(&list, qh),
             SystemEvent::Qr(qr) => self.apply_command(IslandCommand::ShowQr(qr), qh),
             SystemEvent::Scanned { text, code } => self.on_scanned(text, code, qh),
             SystemEvent::ColorPicked(hex) => {
@@ -1176,6 +1200,15 @@ impl IsleApp {
             if let Some(clip_id) = self.state.pending_clipboard_select.take() {
                 self.activate_clipboard_item(clip_id, qh);
             }
+            if let Some(urls) = self.state.pending_drag.take() {
+                self.drag_out(urls, qh);
+            }
+            for (urls, op) in std::mem::take(&mut self.state.pending_file_ops) {
+                self.run_file_op(urls, op, qh);
+            }
+            if std::mem::take(&mut self.state.pending_files_list) {
+                self.list_files();
+            }
             for (id, op) in std::mem::take(&mut self.state.pending_clips) {
                 self.run_clip_op(id, op);
             }
@@ -1251,6 +1284,8 @@ impl IsleApp {
                 // Opened from the status pill: hand its keyboard focus back too.
                 self.collapse_check_at = None;
                 self.release_status_focus();
+            } else if self.state.drop_hover {
+                // Open only for a drag from another app, which keeps the keyboard.
             } else if is_expanded
                 && !was_expanded
                 && !self.has_keyboard_focus
@@ -1506,6 +1541,66 @@ impl IsleApp {
             IslandCommand::TriggerTransient(event, Duration::from_millis(2400)),
             qh,
         );
+    }
+
+    fn list_files(&self) {
+        let (tray, sink) = (self.tray_files.clone(), self.event_sink.clone());
+        std::thread::spawn(move || isle_integrations::files::list(tray, &sink));
+    }
+
+    fn toast(&mut self, title: &str, subtitle: String, failed: bool, qh: &QueueHandle<Self>) {
+        let event = TransientEvent::Info {
+            title: title.to_string(),
+            failed,
+            subtitle,
+        };
+        let shown = Duration::from_millis(2400);
+        self.apply_command(IslandCommand::TriggerTransient(event, shown), qh);
+    }
+
+    /// Carries out a button of a file card, or of the whole tray.
+    fn run_file_op(&mut self, urls: Vec<String>, op: FileCardOp, qh: &QueueHandle<Self>) {
+        match op {
+            FileCardOp::Open => {
+                for url in &urls {
+                    spawn_detached(&["xdg-open", url]);
+                }
+            }
+            FileCardOp::Folder => urls.into_iter().take(1).for_each(show_in_folder),
+            FileCardOp::Copy => {
+                let copied = match urls.as_slice() {
+                    [url] => isle_core::file_url_path(url)
+                        .is_some_and(|path| self.copy_file_to_clipboard(url, &path, qh)),
+                    many => crate::clipboard_wl::file_clip(&many.join("\r\n"), None)
+                        .is_some_and(|clip| self.copy_clip(clip, qh)),
+                };
+                let what = match urls.as_slice() {
+                    [url] => drag::file_name(url),
+                    many => format!("{} archivos", many.len()),
+                };
+                let title = if copied {
+                    "Copiado"
+                } else {
+                    "No se pudo copiar"
+                };
+                self.toast(title, what, !copied, qh);
+            }
+            FileCardOp::Keep | FileCardOp::Release => {
+                let keep = op == FileCardOp::Keep;
+                self.tray_files.retain(|u| !urls.contains(u));
+                for url in urls {
+                    if let Some(Err(err)) =
+                        self.pin_store.as_ref().map(|s| s.set_in_tray(&url, keep))
+                    {
+                        warn!("SQLite tray update failed: {err}");
+                    }
+                    if keep {
+                        self.tray_files.insert(0, url);
+                    }
+                }
+                self.list_files();
+            }
+        }
     }
 
     /// Carries out a button of a clipboard card.
@@ -2985,6 +3080,9 @@ impl SeatHandler for IsleApp {
         capability: Capability,
     ) {
         self.ensure_data_control_device(&seat, qh);
+        if let Some(dnd) = &mut self.dnd {
+            dnd.attach(&seat, qh);
+        }
         if capability == Capability::Pointer
             && self.pointer.is_none()
             && let Ok(pointer) = self.seat_state.get_pointer(qh, &seat)

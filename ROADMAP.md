@@ -78,7 +78,7 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 
 ### Siguiente tanda (elegida, en este orden)
 1. ✅ **Portapapeles:** buscador y fijados, acciones según lo copiado (enlace, color, QR) y texto o QR desde una zona de la pantalla.
-2. **Archivos:** bandeja temporal para arrastrar y soltar, y últimos archivos (descargas y capturas).
+2. ✅ **Archivos:** bandeja temporal para arrastrar y soltar, y últimos archivos (descargas y capturas).
 3. **Sistema:** aviso de consumo de CPU o memoria con botón para cerrar, batería (tiempo restante y aviso al 80 %), batería de audífonos y mouse, disco casi lleno, menú de apagado discreto y atajos de teclado para toda la isla.
 4. **Reuniones y teléfono:** modo reunión con cámara o micrófono en uso; enviar archivos, enlaces y texto al teléfono, hacerlo sonar, responder sus mensajes, llamada entrante, portapapeles compartido y control de diapositivas (KDE Connect).
 

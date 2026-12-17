@@ -11,12 +11,13 @@ pub enum Shortcut {
     QuickAdd,
     Clipboard,
     Scan,
+    Files,
 }
 
 const META: i32 = 0x1000_0000;
 const SHIFT: i32 = 0x0200_0000;
 /// Action, the name shown for it, and its default keys (`Qt::Key` is the letter's code).
-const SHORTCUTS: [(Shortcut, &str, &str, i32); 3] = [
+const SHORTCUTS: [(Shortcut, &str, &str, i32); 4] = [
     (
         Shortcut::QuickAdd,
         "quick-add",
@@ -35,6 +36,7 @@ const SHORTCUTS: [(Shortcut, &str, &str, i32); 3] = [
         "Copiar texto o QR de la pantalla",
         META | SHIFT | 'T' as i32,
     ),
+    (Shortcut::Files, "files", "Archivos", META | 'A' as i32),
 ];
 const SERVICE: &str = "org.kde.kglobalaccel";
 const COMPONENT: &str = "isle";

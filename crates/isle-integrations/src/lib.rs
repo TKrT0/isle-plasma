@@ -6,6 +6,7 @@ pub mod control;
 pub mod devices;
 pub mod downloads;
 pub mod events;
+pub mod files;
 pub mod jobs;
 pub mod network;
 pub mod notify_server;
