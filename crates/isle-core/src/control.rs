@@ -15,7 +15,7 @@ pub enum ControlTile {
 impl ControlTile {
     /// The tiles on the left, two by two.
     pub const GRID: [Self; 4] = [Self::Wifi, Self::Bluetooth, Self::NightLight, Self::Power];
-    /// The round ones under the power button.
+    /// The round ones beside the power button.
     pub const ICONS: [Self; 2] = [Self::Dnd, Self::KeepAwake];
 
     /// KDE System Settings module opened by a right click on the tile.

@@ -15,7 +15,7 @@ Todo lo que hace la isla y cómo se usa. En la terminal: `isle help` (o `isle he
 | Ver archivos recientes o guardados | `Meta+A` |
 | Llevar archivos de un sitio a otro | Arrastrarlos a la hora y sacarlos después con `Meta+A` |
 | Ir a la app de un aviso | Clic en el aviso |
-| Bloquear, suspender, reiniciar o apagar | `Meta+S` → icono de apagado, junto a la batería |
+| Bloquear, suspender, reiniciar o apagar | `Meta+S` → icono de apagado, abajo a la derecha |
 
 El portapapeles también puede abrirse con `Meta+V`: quítaselo antes a Plasma y añádelo a isle.
 
@@ -63,11 +63,11 @@ Si una ventana tapa una píldora, esta se encoge hasta ser una línea en el bord
 
 ### Apagar, reiniciar, suspender, bloquear
 
-El icono de apagado está al final de la fila de la batería. Al tocarlo, la fila se convierte en cuatro botones:
+El icono de apagado está abajo a la derecha, junto a No molestar y No suspender. Al tocarlo, la fila se convierte en cuatro botones:
 
 - **Bloquear** y **Suspender:** un clic.
 - **Reiniciar** y **Apagar:** mantén pulsado un segundo, hasta que se cierre el anillo. Si sueltas antes no pasa nada. Las apps pueden preguntar por lo que no hayas guardado.
-- **Programar el apagado:** clic derecho en el icono. Cada clic cambia entre 30 min, 1 h, 2 h y nunca; la fila muestra la hora. Un minuto antes avisa, con **Cancelar**. Se olvida si reinicias isle.
+- **Programar el apagado:** clic derecho en el icono. Cada clic cambia entre 30 min, 1 h, 2 h y nunca; la fila de la batería muestra la hora. Un minuto antes avisa, con **Cancelar**. Se olvida si reinicias isle.
 
 ### Baterías
 

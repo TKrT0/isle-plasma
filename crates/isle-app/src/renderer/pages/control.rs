@@ -137,12 +137,13 @@ impl Renderer {
             self.draw_tile(pixmap, state, hits, t, (tx, ty), tile, alpha, scale);
         }
 
-        // ── Right column: sliders, battery and power, other devices ──
+        // ── Right column: sliders, battery, and other devices with the icons ──
         let rx = x + LEFT_W + 24.0;
         let rw = x + w - rx;
         let mut rows: Vec<f32> = Vec::new();
         let has_brightness = state.brightness_percent.is_some();
-        let n = 3 + has_brightness as usize;
+        let has_battery = state.battery.is_some() || state.power_off_at.is_some();
+        let n = 2 + has_brightness as usize + has_battery as usize;
         let row_h = (h / n as f32).min(44.0);
         let top = y + (h - row_h * n as f32) * 0.5 + row_h * 0.5;
         for i in 0..n {
@@ -248,16 +249,20 @@ impl Renderer {
                 scale,
             );
         }
-        let power_y = row.next().unwrap_or(y);
-        if state.power_menu {
-            self.draw_power_menu(pixmap, state, hits, rx, rw, power_y, alpha, scale);
-        } else {
-            self.draw_power_button(pixmap, state, hits, rx + rw - 14.0, power_y, alpha, scale);
+        let battery_y = has_battery.then(|| row.next()).flatten();
+        if let (None, Some(cy)) = (state.battery, battery_y) {
+            self.draw_text(
+                pixmap,
+                &power_off_label(state),
+                rx + 28.0,
+                cy - 6.6,
+                11.0,
+                false,
+                theme.text_secondary.with_alpha(0.85 * alpha),
+                scale,
+            );
         }
-        if let Some(battery) = state.battery
-            && !state.power_menu
-        {
-            let cy = power_y;
+        if let (Some(battery), Some(cy)) = (state.battery, battery_y) {
             let charging = battery.state == BatteryChargeState::Charging;
             let low = battery.percent <= 20 && !charging;
             let color = if low {
@@ -310,10 +315,15 @@ impl Renderer {
             );
         }
         if let Some(cy) = row.next() {
-            self.draw_gadgets(pixmap, state, rx, rw - 64.0, cy, alpha, scale);
+            if state.power_menu {
+                self.draw_power_menu(pixmap, state, hits, rx, rw, cy, alpha, scale);
+                return;
+            }
+            self.draw_gadgets(pixmap, state, rx, rw - 94.0, cy, alpha, scale);
             let right = rx + rw - 14.0;
+            self.draw_power_button(pixmap, state, hits, right, cy, alpha, scale);
             for (i, tile) in ControlTile::ICONS.into_iter().enumerate() {
-                let at = (right - 30.0 * (1 - i) as f32, cy);
+                let at = (right - 30.0 * (2 - i) as f32, cy);
                 let view = tile_view(state, tile);
                 let action = HitAction::ControlTile(tile);
                 let hovered = self.draw_round_button(
@@ -499,7 +509,7 @@ impl Renderer {
             if all.len() == 1 {
                 self.draw_text(
                     pixmap,
-                    &truncate(name, 18),
+                    &truncate(name, 15),
                     tx + 7.5 * pct.len() as f32 + 6.0,
                     cy - 6.6,
                     11.0,
@@ -511,7 +521,7 @@ impl Renderer {
         }
     }
 
-    /// The quiet icon at the end of the battery row.
+    /// The quiet icon in the corner.
     #[allow(clippy::too_many_arguments)]
     fn draw_power_button(
         &mut self,
@@ -523,7 +533,7 @@ impl Renderer {
         alpha: f32,
         scale: f32,
     ) {
-        let hovered = self.draw_round_button(
+        self.draw_round_button(
             pixmap,
             state,
             hits,
@@ -538,24 +548,9 @@ impl Renderer {
             alpha,
             scale,
         );
-        // Without a battery there is no other text in the row to say it.
-        if state.battery.is_none() && !state.power_menu && state.power_off_at.is_some() {
-            let label = power_off_label(state);
-            let color = state.theme.text_secondary;
-            self.draw_text(
-                pixmap,
-                &label,
-                cx - 120.0,
-                cy - 6.6,
-                11.0,
-                false,
-                color.with_alpha(if hovered { 1.0 } else { 0.85 } * alpha),
-                scale,
-            );
-        }
     }
 
-    /// Lock, suspend, restart and power off, in the place of the battery row.
+    /// Lock, suspend, restart and power off, in the place of the last row.
     #[allow(clippy::too_many_arguments)]
     fn draw_power_menu(
         &mut self,
