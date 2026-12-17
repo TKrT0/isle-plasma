@@ -473,6 +473,15 @@ fn query_mic_streams_with_intro(
                 .or_else(|| info.name.as_deref().map(ToString::to_string))
                 .unwrap_or_else(|| "Micrófono".to_string());
 
+            // Electron apps only say "WEBRTC VoiceEngine"; Chromium adds " input".
+            let app_name = match info
+                .proplist
+                .get_str(properties::APPLICATION_PROCESS_BINARY)
+            {
+                Some(binary) if app_name.starts_with("WEBRTC") => binary,
+                _ => app_name.trim_end_matches(" input").to_string(),
+            };
+
             let lower = app_name.to_ascii_lowercase();
             let is_meter = media_role == "abstract"
                 || app_id.contains("pavucontrol")

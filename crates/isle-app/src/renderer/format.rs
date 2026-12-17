@@ -81,3 +81,20 @@ pub(in crate::renderer) fn days_in_month(year: i32, month: u32) -> u32 {
     let curr = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
     (next - curr).num_days() as u32
 }
+
+/// "45 min", "2 h", "2 h 15 min".
+pub(in crate::renderer) fn duration_label(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// Time in a call.
+pub(in crate::renderer) fn elapsed_label(minutes: u32) -> String {
+    match minutes {
+        0 => "ahora".into(),
+        m => duration_label(m),
+    }
+}

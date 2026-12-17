@@ -315,8 +315,8 @@ impl Renderer {
         let muted = mic.is_some() && state.mic_muted;
         let dot = match mic {
             Some(_) if muted => theme.negative,
-            Some(_) => theme.reminders_orange,
-            None => theme.signal_green,
+            None if state.camera_live() => theme.signal_green,
+            _ => theme.reminders_orange,
         };
         draw_breathing_dot(
             pixmap,
@@ -339,14 +339,34 @@ impl Renderer {
         } else {
             theme.text_primary
         };
+        let time = state.call.as_ref().map(|c| elapsed_label(c.minutes()));
+        let time = time.unwrap_or_default();
+        let name = truncate(
+            state.call_name(),
+            18usize.saturating_sub(time.chars().count()),
+        );
+        let text_x = pill.x + 28.0;
+        let faint = theme.text_secondary.with_alpha(0.85 * alpha);
+        let name_w = self.text_width(&name, 11.5, true, scale);
+        let (size, y) = (11.5, cy - 6.8);
         self.draw_text(
             pixmap,
-            &truncate(mic.unwrap_or("Cámara en uso"), 15),
-            pill.x + 28.0,
-            cy - 6.8,
-            11.5,
+            &name,
+            text_x,
+            y,
+            size,
             true,
             color.with_alpha(alpha),
+            scale,
+        );
+        self.draw_text(
+            pixmap,
+            &time,
+            text_x + name_w + 8.0,
+            y,
+            size,
+            false,
+            faint,
             scale,
         );
 
@@ -400,6 +420,17 @@ impl Renderer {
                 cy * scale,
                 13.0 * scale,
                 theme.signal_green.with_alpha(0.95 * alpha),
+            );
+            right -= 18.0;
+        }
+        if state.screen_shared() {
+            self.draw_cached_icon(
+                pixmap,
+                CachedIconId::Screen,
+                (right - 7.0) * scale,
+                cy * scale,
+                13.0 * scale,
+                theme.reminders_orange.with_alpha(0.95 * alpha),
             );
         }
     }

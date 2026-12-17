@@ -27,9 +27,10 @@ impl Renderer {
         // back to an icon, and the highlight slides between them.
         let p = state.tab_progress();
         let full_w = |tab: ExpandedTab| 34.0 + (tab.label().chars().count() as f32) * 7.6 + 8.0;
-        let mut geo = [(0.0f32, 0.0f32, 0.0f32); ExpandedTab::ALL.len()];
+        let tabs = state.tabs();
+        let mut geo = vec![(0.0f32, 0.0f32, 0.0f32); tabs.len()];
         let mut tx = pill.x + pad_x;
-        for (i, tab) in ExpandedTab::ALL.into_iter().enumerate() {
+        for (i, tab) in tabs.iter().copied().enumerate() {
             let open = if tab == state.active_tab {
                 p
             } else if tab == state.prev_tab {
@@ -41,7 +42,7 @@ impl Renderer {
             geo[i] = (tx, tw, open);
             tx += tw + 3.0;
         }
-        let idx = |tab: ExpandedTab| ExpandedTab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
+        let idx = |tab: ExpandedTab| tabs.iter().position(|t| *t == tab).unwrap_or(0);
         let (ax, aw, _) = geo[idx(state.active_tab)];
         let (bx, bw, _) = geo[idx(state.prev_tab)];
         let (hx, hw) = (bx + (ax - bx) * p, bw + (aw - bw) * p);
@@ -73,7 +74,7 @@ impl Renderer {
             );
         }
 
-        for (i, tab) in ExpandedTab::ALL.into_iter().enumerate() {
+        for (i, tab) in tabs.iter().copied().enumerate() {
             let (tx, tw, open) = geo[i];
             let active = state.active_tab == tab;
             let short_lbl = tab.label();
@@ -108,6 +109,23 @@ impl Renderer {
             let icon_cy = tab_y + tab_h * 0.5;
 
             match tab {
+                ExpandedTab::Call => {
+                    let icon = if state.visible_mic_active().is_some() {
+                        CachedIconId::Mic
+                    } else if state.camera_live() {
+                        CachedIconId::Camera
+                    } else {
+                        CachedIconId::Screen
+                    };
+                    self.draw_cached_icon(
+                        pixmap,
+                        icon,
+                        icon_cx * scale,
+                        icon_cy * scale,
+                        14.5 * scale,
+                        icon_col,
+                    );
+                }
                 ExpandedTab::Control => {
                     self.draw_cached_icon(
                         pixmap,
@@ -419,6 +437,11 @@ impl Renderer {
         let page_h = pill.height - 46.0 - 20.0; // 150 px
 
         match state.active_tab {
+            ExpandedTab::Call => {
+                self.draw_call_page(
+                    pixmap, state, hits, page_x, page_y, page_w, page_h, alpha, scale,
+                );
+            }
             ExpandedTab::Control => {
                 self.draw_control_page(
                     pixmap, state, hits, page_x, page_y, page_w, page_h, alpha, scale,

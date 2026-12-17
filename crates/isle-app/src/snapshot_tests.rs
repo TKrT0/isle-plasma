@@ -187,6 +187,7 @@ fn expanded(tab: ExpandedTab) -> Pixmap {
         ExpandedTab::Clipboard => {
             st.apply(IslandCommand::UpdateClipboard(clips()), t0);
         }
+        ExpandedTab::Call => {}
         ExpandedTab::Usage => {
             st.apply(
                 IslandCommand::UpdateAgyUsage(AgyUsageState {
@@ -321,6 +322,53 @@ fn snapshot_mic_active() {
     assert_snapshot("mic-muted-camera", &render(&mut st, t0, 1.0));
     st.apply(IslandCommand::SetMicActive(None), t0);
     assert_snapshot("camera", &render(&mut st, t0, 1.0));
+
+    st.apply(
+        IslandCommand::SetMicActive(Some("Google Chrome".into())),
+        t0,
+    );
+    let place = isle_core::state::CallPlace {
+        service: Some("Meet".into()),
+        title: Some("Reunión semanal".into()),
+        window: Some(1),
+    };
+    st.apply(IslandCommand::SetCallPlace(place), t0);
+    st.call.as_mut().unwrap().since -= chrono::Duration::minutes(72);
+    assert_snapshot("call-pill", &render(&mut st, t0, 1.0));
+    let outputs = ["Altavoces", "WH-1000XM4"].map(|n| isle_core::AudioOutput {
+        name: n.into(),
+        description: n.into(),
+    });
+    let outputs = IslandCommand::UpdateAudioOutputs(outputs.to_vec(), "Altavoces".into());
+    st.apply(outputs, t0);
+    for id in 1..=2 {
+        let note = isle_core::NotificationRecord {
+            id,
+            ..Default::default()
+        };
+        st.apply(IslandCommand::PushNotification(note), t0);
+    }
+    st.apply(IslandCommand::ToggleExpand, t0);
+    assert_snapshot("call-muted", &render(&mut st, t0, 1.0));
+    let unmuted = IslandCommand::UpdateMicMute {
+        muted: false,
+        show_osd: false,
+    };
+    st.apply(unmuted, t0);
+    assert_snapshot("call", &render(&mut st, t0, 1.0));
+    let sharing = (
+        "k".into(),
+        "Compartiendo contenidos con Google Chrome".into(),
+    );
+    st.apply(IslandCommand::SetSharing(Some(sharing)), t0);
+    assert_snapshot("call-sharing", &render(&mut st, t0, 1.0));
+    st.apply(IslandCommand::ToggleExpand, t0);
+    assert_snapshot("call-sharing-pill", &render(&mut st, t0, 1.0));
+    st.apply(IslandCommand::SetCamera(None), t0);
+    st.apply(IslandCommand::SetMicActive(None), t0);
+    st.call.as_mut().unwrap().place = Default::default();
+    st.apply(IslandCommand::ToggleExpand, t0);
+    assert_snapshot("sharing", &render(&mut st, t0, 1.0));
 }
 
 #[test]
@@ -530,6 +578,7 @@ fn snapshot_status_tray_menu() {
         attention_icon: TrayIcon::None,
         has_menu: true,
         item_is_menu: false,
+        sharing: None,
     };
     let node = |id, label: &str, toggle, children: Vec<MenuNode>| MenuNode {
         id,

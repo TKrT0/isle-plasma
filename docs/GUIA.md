@@ -102,13 +102,24 @@ kwriteconfig6 --file freespacenotifierrc --group General --key minimumSpacePerce
 
 ## Reuniones
 
-Cuando una app usa el micrófono o la cámara, la píldora dice cuál es y la isla se calla:
+Cuando una app usa el micrófono o la cámara, la píldora dice cuál es y cuánto llevas («Meet 12 min»), y la isla se calla. Al abrirla sale primero la pestaña **Llamada**:
+
+| Botón | Qué hace |
+| :--- | :--- |
+| Silenciar | Apagar el micrófono, o volver a activarlo |
+| Dejar de compartir | Cortar la pantalla compartida (solo sale mientras la compartes) |
+| Ir a la llamada | Traer su ventana. Si cambiaste de pestaña en el navegador, la pestaña la eliges tú |
+| Altavoces, audífonos… | Pasar el sonido a la siguiente salida (si hay varias) |
+| N avisos | Ver los que están esperando |
+
+Reconoce Meet, Teams, Zoom, Jitsi, WhatsApp, Discord, Slack y Webex por el título de la ventana; si no, muestra el nombre de la app. De Meet y Jitsi también dice el nombre o código de la reunión. El tiempo cuenta desde que se abre el micrófono, y sigue si vuelves a la misma reunión de Meet o Jitsi antes de 30 min.
 
 - **Avisos:** se guardan sin salir. Al terminar verás cuántos llegaron («3 nuevas»). Los urgentes, los recordatorios y las llamadas del teléfono sí pasan.
 - **Micrófono:** el botón de la píldora lo silencia y lo reactiva. En rojo y tachado, nadie te oye. Silencia el micrófono del equipo, así que sigue en silencio al colgar hasta que lo reactives.
 - **Cámara:** sale en verde junto al micrófono.
+- **Pantalla compartida:** la isla avisa al empezar y al terminar, con un monitor naranja en la píldora mientras dure. Los avisos no salen, así que nadie los ve. No detecta que compartas solo una pestaña del navegador: eso no pasa por Plasma, y lo indica el propio navegador.
 - **Agentes de IA:** mientras dure, sus permisos se contestan en la terminal.
-- OBS abierto no cuenta como reunión hasta que grabas.
+- OBS abierto (aunque capture la pantalla) no cuenta como reunión hasta que grabas.
 - Para que los avisos salgan también en reuniones: `quiet_in_meetings = false` en `[notifications]`.
 
 ## Teléfono

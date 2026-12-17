@@ -44,6 +44,8 @@ pub struct TrayItem {
     pub has_menu: bool,
     /// The item only offers a menu: a left click opens it instead of `Activate`.
     pub item_is_menu: bool,
+    /// Plasma's sign that an app is seeing the screen, in its words.
+    pub sharing: Option<String>,
 }
 
 impl TrayItem {
@@ -168,6 +170,10 @@ impl TrayMenu {
 /// A user action on a tray item, carried out on the D-Bus thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
+    /// Press the only entry of its menu ("End" of a shared screen); with more, open it.
+    Stop {
+        key: String,
+    },
     Activate {
         key: String,
         x: i32,

@@ -19,6 +19,8 @@ const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const ITEM_IFACE: &str = "org.kde.StatusNotifierItem";
 const MENU_IFACE: &str = "com.canonical.dbusmenu";
+/// Every app that asks Plasma for the screen goes through it.
+const PORTAL_ID: &str = "xdg-desktop-portal-kde";
 /// Largest pixmap kept per icon (the pill draws them at 16 px × scale).
 const MAX_ICON_PX: i32 = 64;
 
@@ -335,21 +337,7 @@ impl Host {
             }
             TrayAction::OpenMenu { key, x, y } => self.open(&key, x, y).await,
             TrayAction::MenuClicked { key, id } => {
-                if let Some((service, menu)) = self.menu_target(&key) {
-                    let res = self
-                        .conn
-                        .call_method(
-                            Some(service.as_str()),
-                            menu.as_str(),
-                            Some(MENU_IFACE),
-                            "Event",
-                            &(id, "clicked", Value::I32(0), 0u32),
-                        )
-                        .await;
-                    if let Err(err) = res {
-                        warn!(%key, id, "tray menu click failed: {err}");
-                    }
-                }
+                self.click(&key, id).await;
                 self.open_menu = None;
             }
             TrayAction::MenuAboutToShow { key, id } => {
@@ -373,6 +361,11 @@ impl Host {
                 }
             }
             TrayAction::MenuClosed => self.open_menu = None,
+            TrayAction::Stop { key } => match self.layout(&key).await.as_ref().and_then(only_entry)
+            {
+                Some(id) => self.click(&key, id).await,
+                None => self.open(&key, 0, 0).await,
+            },
         }
     }
 
@@ -407,10 +400,27 @@ impl Host {
         }
     }
 
-    async fn send_menu(&mut self, key: &str) {
+    async fn click(&self, key: &str, id: i32) {
         let Some((service, menu)) = self.menu_target(key) else {
             return;
         };
+        let res = self
+            .conn
+            .call_method(
+                Some(service.as_str()),
+                menu.as_str(),
+                Some(MENU_IFACE),
+                "Event",
+                &(id, "clicked", Value::I32(0), 0u32),
+            )
+            .await;
+        if let Err(err) = res {
+            warn!(%key, id, "tray menu click failed: {err}");
+        }
+    }
+
+    async fn layout(&self, key: &str) -> Option<MenuNode> {
+        let (service, menu) = self.menu_target(key)?;
         let layout = self
             .conn
             .call_method(
@@ -421,7 +431,7 @@ impl Host {
                 &(0i32, -1i32, Vec::<String>::new()),
             )
             .await;
-        let root = match layout {
+        match layout {
             Ok(reply) => reply
                 .body()
                 .deserialize::<(u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>))>()
@@ -437,7 +447,14 @@ impl Host {
                 warn!(%key, "tray menu unavailable: {err}");
                 None
             }
-        };
+        }
+    }
+
+    async fn send_menu(&mut self, key: &str) {
+        if self.menu_target(key).is_none() {
+            return;
+        }
+        let root = self.layout(key).await;
         if root.is_none() {
             self.open_menu = None;
         }
@@ -468,6 +485,23 @@ fn split_item(registered: &str) -> (String, String) {
         Some(i) => (registered[..i].to_string(), registered[i..].to_string()),
         None => (registered.to_string(), "/StatusNotifierItem".to_string()),
     }
+}
+
+/// "Sharing contents to Firefox", or the plain title when the portal does not know the app
+/// and leaves the sentence unfinished ("Sharing contents to ").
+fn sharing_label(tip: Option<String>, title: &str) -> String {
+    tip.filter(|t| !t.is_empty() && !t.ends_with(char::is_whitespace))
+        .unwrap_or_else(|| title.to_string())
+}
+
+/// The entry to press when the menu offers just one thing.
+fn only_entry(root: &MenuNode) -> Option<i32> {
+    let mut entries = root
+        .children
+        .iter()
+        .filter(|c| c.enabled && c.visible && !c.separator);
+    let first = entries.next().filter(|c| !c.is_submenu())?;
+    entries.next().is_none().then_some(first.id)
 }
 
 async fn read_item(
@@ -510,6 +544,15 @@ async fn read_item(
     } else {
         TrayIcon::None
     };
+    let recording = matches!(&icon, TrayIcon::Named { name, .. } if name == "media-record");
+    // By id: the portal registers it from a bus connection other than its own.
+    let sharing = if recording && id == PORTAL_ID {
+        type ToolTip = (String, Vec<(i32, i32, Vec<u8>)>, String, String);
+        let tip = get_prop::<ToolTip>(conn, service, path, ITEM_IFACE, "ToolTip").await;
+        Some(sharing_label(tip.map(|t| t.3), &title))
+    } else {
+        None
+    };
     let menu_path =
         get_prop::<zbus::zvariant::OwnedObjectPath>(conn, service, path, ITEM_IFACE, "Menu")
             .await
@@ -528,6 +571,7 @@ async fn read_item(
             attention_icon,
             has_menu: menu_path.is_some(),
             item_is_menu,
+            sharing,
         },
         menu_path,
     ))
@@ -680,6 +724,40 @@ async fn get_prop<T: TryFrom<OwnedValue>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_who_sees_the_screen_when_known() {
+        let label = |tip: &str| sharing_label(Some(tip.into()), "Compartiendo la pantalla");
+        assert_eq!(
+            label("Compartiendo contenido con OBS Studio"),
+            "Compartiendo contenido con OBS Studio"
+        );
+        assert_eq!(
+            label("Compartiendo contenido con "),
+            "Compartiendo la pantalla"
+        );
+        assert_eq!(label(""), "Compartiendo la pantalla");
+    }
+
+    #[test]
+    fn presses_only_an_unambiguous_entry() {
+        let node = |id, separator, children| MenuNode {
+            id,
+            label: String::new(),
+            enabled: true,
+            visible: true,
+            separator,
+            toggle: MenuToggle::None,
+            children,
+        };
+        let end = || node(3, false, vec![]);
+        assert_eq!(only_entry(&node(0, false, vec![end()])), Some(3));
+        let lines = vec![node(1, true, vec![]), end()];
+        assert_eq!(only_entry(&node(0, false, lines)), Some(3));
+        let two = vec![end(), node(4, false, vec![])];
+        assert_eq!(only_entry(&node(0, false, two)), None);
+        assert_eq!(only_entry(&node(0, false, vec![])), None);
+    }
 
     #[test]
     fn splits_registered_item_names() {

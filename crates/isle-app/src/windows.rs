@@ -68,9 +68,108 @@ fn last_segment(id: &str) -> &str {
     id.rsplit('.').next().unwrap_or(id)
 }
 
+/// Whether the app that PulseAudio or the kernel calls `app` owns a window with `app_id`.
+pub fn same_app(app_id: &str, app: &str) -> bool {
+    let plain = |s: &str| -> String {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let (id, tail, app) = (plain(app_id), plain(last_segment(app_id)), plain(app));
+    // Browsers built on Chromium, and the web apps they install.
+    let chromium = ["chrom", "brave", "vivaldi", "edge"];
+    (app.len() >= 3 && id.contains(&app))
+        || (tail.len() >= 3 && app.contains(&tail))
+        || (app.contains("chrom") && chromium.iter().any(|b| id.contains(b)))
+}
+
+/// The call service named in a window title, and the meeting if the title has it.
+pub fn call_service(title: &str) -> Option<(&'static str, Option<String>)> {
+    // "Meet: abc" and "(2) Discord" read as "Meet - abc" and "Discord".
+    let title = title.replacen("Meet: ", "Meet - ", 1).replace(" — ", " - ");
+    let title = title.replace(" – ", " - ").replace(" | ", " - ");
+    let parts: Vec<&str> = title
+        .split(" - ")
+        .map(|p| match p.trim().split_once(") ") {
+            Some((n, rest)) if n.starts_with('(') => rest,
+            _ => p.trim(),
+        })
+        .collect();
+    let (at, service) = parts.iter().enumerate().find_map(|(i, part)| {
+        Some((
+            i,
+            match part.to_lowercase().as_str() {
+                "meet" | "google meet" => "Meet",
+                "microsoft teams" => "Teams",
+                "zoom" | "zoom meeting" | "reunión de zoom" | "zoom workplace" => "Zoom",
+                "jitsi meet" => "Jitsi",
+                "whatsapp" | "whatsapp web" => "WhatsApp",
+                "discord" => "Discord",
+                "slack" => "Slack",
+                "webex" | "cisco webex" => "Webex",
+                _ => return None,
+            },
+        ))
+    })?;
+    // Elsewhere the title is the open chat, not the call.
+    let meeting = match service {
+        "Meet" => parts[at + 1..]
+            .iter()
+            .find(|p| !p.eq_ignore_ascii_case("meet")),
+        "Jitsi" => parts[..at].first(),
+        _ => None,
+    };
+    const BROWSERS: [&str; 6] = [
+        "chrom",
+        "firefox",
+        "brave",
+        "vivaldi",
+        "edge",
+        "zen browser",
+    ];
+    let meeting = meeting
+        .filter(|p| !p.is_empty() && !BROWSERS.iter().any(|b| p.to_lowercase().contains(b)))
+        .map(|p| p.to_string());
+    Some((service, meeting))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_call_from_the_title() {
+        let meet = |m: &str| Some(("Meet", Some(m.to_string())));
+        for title in [
+            "Meet: abc-defg-hij - Google Chrome",
+            "Meet – abc-defg-hij — Mozilla Firefox",
+            "Google Meet - Meet: abc-defg-hij",
+        ] {
+            assert_eq!(call_service(title), meet("abc-defg-hij"), "{title}");
+        }
+        assert_eq!(call_service("Google Meet - Brave"), Some(("Meet", None)));
+        assert_eq!(call_service("Zoom Meeting"), Some(("Zoom", None)));
+        assert_eq!(
+            call_service("(2) Discord | #general | Casa"),
+            Some(("Discord", None))
+        );
+        assert_eq!(
+            call_service("Chat | Juan | Microsoft Teams - Google Chrome"),
+            Some(("Teams", None))
+        );
+        assert_eq!(call_service("Cómo usar Zoom - YouTube"), None);
+    }
+
+    #[test]
+    fn tells_which_windows_an_app_owns() {
+        assert!(same_app("google-chrome", "Google Chrome"));
+        assert!(same_app("org.mozilla.firefox", "Firefox"));
+        assert!(same_app("brave-browser", "Chromium"));
+        assert!(same_app("chrome-kjgfgldnnf-Default", "Google Chrome"));
+        assert!(!same_app("org.kde.konsole", "Firefox"));
+        assert!(!same_app("", "Firefox"));
+    }
 
     #[test]
     fn scores_exact_entry_then_tail_then_title() {

@@ -3,6 +3,7 @@
 use super::*;
 
 mod calendar;
+mod call;
 mod control;
 mod notifications;
 mod reminders;

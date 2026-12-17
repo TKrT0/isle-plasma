@@ -130,6 +130,13 @@ struct PendingInvoke {
     deadline: Instant,
 }
 
+fn raise(win: &OrgKdePlasmaWindow) {
+    win.set_state(
+        PLASMA_STATE_ACTIVE | PLASMA_STATE_MINIMIZED,
+        PLASMA_STATE_ACTIVE,
+    );
+}
+
 /// What agy's terminal notification says when it asks for a permission.
 const AGY_ASKS: &str = "Antigravity CLI needs tool confirmation";
 
@@ -802,6 +809,7 @@ impl IsleApp {
             }
             SystemEvent::CameraInUse(in_use) => {
                 self.apply_command(IslandCommand::SetCamera(in_use), qh);
+                self.find_call(qh);
                 self.redraw_status_if_changed(qh);
             }
             SystemEvent::BatteryTime(minutes) => {
@@ -856,7 +864,11 @@ impl IsleApp {
                 {
                     self.state.tray_menu = None;
                 }
+                let sharing = items
+                    .iter()
+                    .find_map(|i| Some((i.key.clone(), i.sharing.clone()?)));
                 self.state.tray_items = items;
+                self.apply_command(IslandCommand::SetSharing(sharing), qh);
                 self.redraw_status_if_changed(qh);
             }
             SystemEvent::TrayMenu { key, menu } => {
@@ -920,6 +932,7 @@ impl IsleApp {
             }
             SystemEvent::MicActive(app_name) => {
                 self.apply_command(IslandCommand::SetMicActive(app_name), qh);
+                self.find_call(qh);
             }
             SystemEvent::MicMute { muted, show_osd } => {
                 self.apply_command(IslandCommand::UpdateMicMute { muted, show_osd }, qh);
@@ -1220,6 +1233,14 @@ impl IsleApp {
                 if let Some(agy) = &self.agy_usage {
                     agy.request_refresh(force);
                 }
+            }
+            if let Some(key) = self.state.pending_stop_sharing.take() {
+                self.tray.send(TrayAction::Stop { key });
+            }
+            if let Some(key) = self.state.pending_call_window.take()
+                && let Some((win, _)) = self.tracked_windows.get(&key)
+            {
+                raise(win);
             }
             if let Some(record) = self.state.pending_focus.take() {
                 self.go_to_notification(&record, qh);
@@ -2126,6 +2147,37 @@ impl IsleApp {
         });
     }
 
+    /// Looks for the window of the current call; once its service is known, it stays, as
+    /// the title then changes with the tab.
+    fn find_call(&mut self, qh: &QueueHandle<Self>) {
+        let state = &self.state;
+        if state
+            .call
+            .as_ref()
+            .is_none_or(|c| c.place.service.is_some())
+        {
+            return;
+        }
+        let Some(app) = state.visible_mic_active().or(state.camera_app.as_deref()) else {
+            return;
+        };
+        let found = self
+            .tracked_windows
+            .iter()
+            .filter(|(_, (_, w))| crate::windows::same_app(&w.app_id, app))
+            .map(|(key, (_, w))| (crate::windows::call_service(&w.title), w.last_active, *key))
+            .max_by_key(|(call, active, key)| (call.is_some(), *active, *key));
+        if let Some((call, _, key)) = found {
+            let (service, title) = call.unzip();
+            let place = isle_core::state::CallPlace {
+                service: service.map(String::from),
+                title: title.flatten(),
+                window: Some(key),
+            };
+            self.apply_command(IslandCommand::SetCallPlace(place), qh);
+        }
+    }
+
     /// Raises (and unminimizes) the window that best matches a clicked notification.
     fn focus_notification_window(&mut self, record: &NotificationRecord) -> bool {
         let best = self
@@ -2149,10 +2201,7 @@ impl IsleApp {
             .max_by_key(|(rank, active, key, _)| (*rank, *active, *key));
         match best {
             Some((.., win)) => {
-                win.set_state(
-                    PLASMA_STATE_ACTIVE | PLASMA_STATE_MINIMIZED,
-                    PLASMA_STATE_ACTIVE,
-                );
+                raise(win);
                 true
             }
             None => {
@@ -3909,6 +3958,7 @@ impl Dispatch<OrgKdePlasmaWindow, u32> for IsleApp {
                 if let Some((_, tracked)) = state.tracked_windows.get_mut(window_key) {
                     tracked.title = title;
                 }
+                state.find_call(qh);
             }
             org_kde_plasma_window::Event::Unmapped => {
                 if let Some((win, _)) = state.tracked_windows.remove(window_key) {

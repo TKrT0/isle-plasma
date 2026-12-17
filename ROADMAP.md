@@ -81,5 +81,6 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 2. ✅ **Archivos:** bandeja temporal para arrastrar y soltar, y últimos archivos (descargas y capturas).
 3. ✅ **Sistema:** aviso de consumo de CPU o memoria con botón para cerrar, batería (tiempo restante y aviso al 80 %), batería de audífonos y mouse, disco casi lleno, menú de apagado discreto y atajos de teclado para toda la isla.
 4. ✅ **Reuniones y teléfono:** modo reunión con cámara o micrófono en uso; enviar archivos, enlaces y texto al teléfono, hacerlo sonar, responder sus mensajes, llamada entrante, portapapeles compartido y control de diapositivas (KDE Connect).
+5. ✅ **Tarjeta de llamada:** nombre real (Meet, Zoom, Teams… por el título), tiempo en minutos con el despertar del reloj, pestaña Llamada (silenciar, ir a ella, salida de audio) y aviso de pantalla compartida con «Dejar de compartir». Sin despertares nuevos. Ideas siguientes: ondas de voz y «Estás en silencio» (medir antes), quién habla (extensión del navegador).
 
 Sin decidir: responder a las preguntas de Claude desde la isla y panel de sesiones de agentes.

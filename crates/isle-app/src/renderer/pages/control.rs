@@ -767,12 +767,3 @@ impl Renderer {
         });
     }
 }
-
-/// "45 min", "2 h", "2 h 15 min".
-fn duration_label(minutes: u32) -> String {
-    match (minutes / 60, minutes % 60) {
-        (0, m) => format!("{m} min"),
-        (h, 0) => format!("{h} h"),
-        (h, m) => format!("{h} h {m} min"),
-    }
-}

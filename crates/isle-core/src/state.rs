@@ -51,6 +51,8 @@ pub enum ExpandedTab {
     Clipboard,
     Calendar,
     Usage,
+    /// Only during a call, before the others (see `IslandState::tabs`).
+    Call,
 }
 
 impl ExpandedTab {
@@ -73,6 +75,7 @@ impl ExpandedTab {
             Self::Clipboard => "Portapapeles",
             Self::Calendar => "Calendario",
             Self::Usage => "Uso IA",
+            Self::Call => "Llamada",
         }
     }
 }
@@ -270,6 +273,33 @@ pub struct NotificationRecord {
     /// What isle itself offers to do about it.
     pub offer: Option<Offer>,
 }
+
+/// An app using the microphone or the camera.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub since: chrono::DateTime<chrono::Local>,
+    pub place: CallPlace,
+}
+
+impl Call {
+    pub fn minutes(&self) -> u32 {
+        let passed = crate::clock::now() - self.since;
+        passed.num_minutes().clamp(0, 6000) as u32
+    }
+}
+
+/// Where a call is, as far as window titles tell.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallPlace {
+    /// `Meet`, `Zoom`…
+    pub service: Option<String>,
+    /// Name or code of the meeting.
+    pub title: Option<String>,
+    pub window: Option<u32>,
+}
+
+/// The same meeting again within this time goes on with its clock.
+const CALL_RESUME: Duration = Duration::from_secs(30 * 60);
 
 /// Button of one of isle's own notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -905,6 +935,8 @@ pub enum IslandCommand {
     SetMicActive(Option<String>),
     /// Program that has the camera open.
     SetCamera(Option<String>),
+    SetCallPlace(CallPlace),
+    SetSharing(Option<(String, String)>),
     UpdateMicMute {
         muted: bool,
         show_osd: bool,
@@ -976,6 +1008,8 @@ pub enum HitAction {
     Slider(Slider),
     ToggleMute,
     ToggleMicMute,
+    GoToCall,
+    StopSharing,
     RingPhone,
     NextAudioOutput,
     Job(u32, JobOp),
@@ -1056,6 +1090,9 @@ pub struct IslandState {
     pub keyboard_layout: usize,
     /// Program that has the camera open.
     pub camera_app: Option<String>,
+    /// The screen is being shared: tray item that says so, and its title.
+    pub sharing: Option<(String, String)>,
+    pub pending_stop_sharing: Option<String>,
     pub phone: Option<PhoneStatus>,
     /// Minutes to empty or to full (see `battery`), rounded to 5.
     pub battery_minutes: Option<u32>,
@@ -1124,6 +1161,11 @@ pub struct IslandState {
     queued_while_hidden: u32,
     /// Notifications kept quiet during the current meeting.
     queued_in_meeting: u32,
+    pub call: Option<Call>,
+    /// The last one and when it ended: some apps let go of the microphone when muted.
+    last_call: Option<(Call, Instant)>,
+    /// Window of the call to raise.
+    pub pending_call_window: Option<u32>,
     /// When the pill's microphone button was last pressed: the pill itself shows the change.
     mic_clicked: Option<Instant>,
     pub pending_clipboard_select: Option<i32>,
@@ -1222,7 +1264,12 @@ impl IslandState {
             keyboard_layouts: Vec::new(),
             keyboard_layout: 0,
             camera_app: None,
+            sharing: None,
+            pending_stop_sharing: None,
             queued_in_meeting: 0,
+            call: None,
+            last_call: None,
+            pending_call_window: None,
             mic_clicked: None,
             phone: None,
             battery_minutes: None,
@@ -1326,6 +1373,42 @@ impl IslandState {
         Some(app)
     }
 
+    /// The app in a call. OBS only records.
+    fn call_app(&self) -> Option<&str> {
+        self.visible_mic_active()
+            .filter(|app| !app.to_ascii_lowercase().contains("obs"))
+            .or(self.camera_app.as_deref().filter(|app| *app != "obs"))
+            .or((self.recording_active.is_none() && self.screen_shared()).then_some("screen"))
+    }
+
+    /// What to call the call: its service, or the app that holds the microphone.
+    pub fn call_name(&self) -> &str {
+        let service = self.call.as_ref().and_then(|c| c.place.service.as_deref());
+        service
+            .or(self.visible_mic_active())
+            .unwrap_or(if self.camera_live() {
+                "Cámara en uso"
+            } else {
+                "Pantalla"
+            })
+    }
+
+    pub fn queued_in_meeting(&self) -> u32 {
+        self.queued_in_meeting
+    }
+
+    pub fn tabs(&self) -> Vec<ExpandedTab> {
+        let call = self.call.as_ref().map(|_| ExpandedTab::Call);
+        call.into_iter().chain(ExpandedTab::ALL).collect()
+    }
+
+    /// Opening the island during a call shows it first.
+    fn start_on_call(&mut self) {
+        if self.call.is_some() {
+            self.active_tab = ExpandedTab::Call;
+        }
+    }
+
     /// The camera is on. Like its microphone, OBS's does not count until it records.
     pub fn camera_live(&self) -> bool {
         self.camera_app
@@ -1333,9 +1416,16 @@ impl IslandState {
             .is_some_and(|app| self.recording_active.is_some() || app != "obs")
     }
 
+    /// An app sees the screen. OBS again only counts while it records.
+    pub fn screen_shared(&self) -> bool {
+        self.sharing.as_ref().is_some_and(|(_, with)| {
+            self.recording_active.is_some() || !with.to_ascii_lowercase().contains("obs")
+        })
+    }
+
     /// Someone may be listening or watching.
     pub fn in_meeting(&self) -> bool {
-        self.visible_mic_active().is_some() || self.camera_live()
+        self.visible_mic_active().is_some() || self.camera_live() || self.screen_shared()
     }
 
     /// Only urgent alerts may show.
@@ -1346,6 +1436,21 @@ impl IslandState {
     /// After the microphone, the camera or the recording changed: once the meeting is
     /// over, tells what it kept quiet.
     fn after_meeting(&mut self, now: Instant) {
+        match (self.call_app().is_some(), self.call.take()) {
+            (true, None) => {
+                self.call = Some(Call {
+                    since: crate::clock::now(),
+                    place: CallPlace::default(),
+                });
+            }
+            (false, Some(call)) => {
+                self.last_call = Some((call, now));
+                if self.active_tab == ExpandedTab::Call {
+                    self.active_tab = ExpandedTab::Control;
+                }
+            }
+            (_, same) => self.call = same,
+        }
         if self.in_meeting() {
             return;
         }
@@ -1439,7 +1544,7 @@ impl IslandState {
             Some(Activity::MicActive {
                 app_name: app.to_string(),
             })
-        } else if self.camera_live() {
+        } else if self.camera_live() || self.screen_shared() {
             Some(Activity::Camera)
         } else if self.pomodoro.running {
             Some(Activity::Pomodoro)
@@ -1889,13 +1994,18 @@ impl IslandState {
                 } else {
                     0.0
                 };
+                let call_bump = if rec_bump + self.jobs.len() as f32 == 0.0 && self.call.is_some() {
+                    26.0 + if self.screen_shared() { 18.0 } else { 0.0 }
+                } else {
+                    0.0
+                };
                 let jobs_bump = if self.recording_active.is_none() && !self.jobs.is_empty() {
                     56.0
                 } else {
                     0.0
                 };
                 (
-                    204.0 + hover_bump + charging_bump + rec_bump + jobs_bump,
+                    204.0 + hover_bump + charging_bump + rec_bump + jobs_bump + call_bump,
                     28.0,
                     14.0,
                     1.0,
@@ -2538,6 +2648,7 @@ impl IslandState {
                         return self.handle_hit_action(go, now);
                     }
                     self.mode = IslandMode::Expanded;
+                    self.start_on_call();
                     self.unread_notifications = 0;
                     if self.active_tab == ExpandedTab::Usage && self.config.modules.usage {
                         self.pending_agy_refresh = Some(false);
@@ -2716,6 +2827,7 @@ impl IslandState {
                 self.mode = if self.mode == IslandMode::Expanded {
                     IslandMode::Idle
                 } else {
+                    self.start_on_call();
                     IslandMode::Expanded
                 };
                 self.sync_mode_and_targets();
@@ -2725,7 +2837,7 @@ impl IslandState {
                 if self.mode != IslandMode::Expanded {
                     return false;
                 }
-                let all = ExpandedTab::ALL;
+                let all = self.tabs();
                 let at = all.iter().position(|t| *t == self.active_tab).unwrap_or(0) as i32;
                 let next = (at + step).rem_euclid(all.len() as i32);
                 self.apply(IslandCommand::SelectTab(all[next as usize]), now)
@@ -2781,6 +2893,7 @@ impl IslandState {
                     self.task_input_focused = false;
                     if tab == ExpandedTab::Notifications {
                         self.unread_notifications = 0;
+                        self.queued_in_meeting = 0;
                     }
                     if tab == ExpandedTab::Usage && self.config.modules.usage {
                         self.pending_agy_refresh = Some(false);
@@ -3242,8 +3355,8 @@ impl IslandState {
             IslandCommand::SetMicActive(app) => {
                 if self.mic_active != app {
                     self.mic_active = app;
-                    self.sync_mode_and_targets();
                     self.after_meeting(now);
+                    self.sync_mode_and_targets();
                     true
                 } else {
                     false
@@ -3252,12 +3365,60 @@ impl IslandState {
             IslandCommand::SetCamera(app) => {
                 if self.camera_app != app {
                     self.camera_app = app;
-                    self.sync_mode_and_targets();
                     self.after_meeting(now);
+                    self.sync_mode_and_targets();
                     true
                 } else {
                     false
                 }
+            }
+            IslandCommand::SetSharing(sharing) => {
+                if self.sharing == sharing {
+                    return false;
+                }
+                let before = self.screen_shared();
+                self.sharing = sharing;
+                self.after_meeting(now);
+                let shared = self.screen_shared();
+                // The summary of what waited says enough.
+                let silent = self.transient.is_some() || self.mode == IslandMode::Expanded;
+                if shared != before && !silent && self.reply.is_none() {
+                    let title = if shared {
+                        "Compartes tu pantalla"
+                    } else {
+                        "Ya no compartes la pantalla"
+                    };
+                    let subtitle = match (shared, self.quiet()) {
+                        (true, true) => "Los avisos esperarán",
+                        (true, false) => "Los avisos se verán",
+                        _ => "Todo como antes",
+                    };
+                    self.transient = Some((
+                        TransientEvent::Info {
+                            title: title.to_string(),
+                            failed: false,
+                            subtitle: subtitle.to_string(),
+                        },
+                        now + Duration::from_millis(3000),
+                    ));
+                    self.transient_paused = None;
+                }
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::SetCallPlace(place) => {
+                let Some(call) = self.call.as_mut().filter(|c| c.place != place) else {
+                    return false;
+                };
+                if let Some((last, ended)) = &self.last_call
+                    && place.title.is_some()
+                    && (&last.place.service, &last.place.title) == (&place.service, &place.title)
+                    && now.duration_since(*ended) < CALL_RESUME
+                {
+                    call.since = last.since;
+                }
+                call.place = place;
+                true
             }
             IslandCommand::UpdateMicMute { muted, show_osd } => {
                 let changed = self.mic_muted != muted;
@@ -3285,8 +3446,8 @@ impl IslandState {
             IslandCommand::SetRecording(rec) => {
                 if self.recording_active != rec {
                     self.recording_active = rec;
-                    self.sync_mode_and_targets();
                     self.after_meeting(now);
+                    self.sync_mode_and_targets();
                     true
                 } else {
                     false
@@ -3304,8 +3465,8 @@ impl IslandState {
                 self.obs_connected = obs_connected;
                 self.gsr_available = gsr_available;
                 if rec_changed {
-                    self.sync_mode_and_targets();
                     self.after_meeting(now);
+                    self.sync_mode_and_targets();
                 }
                 rec_changed || (meta_changed && self.mode == IslandMode::Expanded)
             }
@@ -3590,6 +3751,16 @@ impl IslandState {
                 self.pending_controls.push(ControlAction::ToggleMicMute);
                 false
             }
+            HitAction::StopSharing => {
+                self.pending_stop_sharing = self.sharing.as_ref().map(|(key, _)| key.clone());
+                false
+            }
+            HitAction::GoToCall => {
+                self.pending_call_window = self.call.as_ref().and_then(|c| c.place.window);
+                self.mode = IslandMode::Idle;
+                self.sync_mode_and_targets();
+                true
+            }
             HitAction::RingPhone => {
                 if let Some(phone) = &self.phone {
                     self.pending_controls
@@ -3772,6 +3943,7 @@ impl IslandState {
                 >= Duration::from_millis(self.config.general.hover_expand_ms)
         {
             self.mode = IslandMode::Expanded;
+            self.start_on_call();
             self.sync_mode_and_targets();
             dirty = true;
         }
@@ -4114,6 +4286,70 @@ mod tests {
         st.apply(IslandCommand::SetMicActive(Some("Firefox".into())), t0);
         st.config.notifications.quiet_in_meetings = false;
         assert!(!st.quiet());
+    }
+
+    #[test]
+    fn a_call_has_its_tab_and_keeps_its_clock() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        let mic = |app: Option<&str>| IslandCommand::SetMicActive(app.map(String::from));
+        let place = || CallPlace {
+            service: Some("Meet".into()),
+            title: Some("abc".into()),
+            window: Some(4),
+        };
+        st.apply(mic(Some("Firefox")), t0);
+        assert_eq!(st.call_name(), "Firefox");
+        st.apply(IslandCommand::SetCallPlace(place()), t0);
+        st.apply(IslandCommand::ToggleExpand, t0);
+        assert!(st.active_tab == ExpandedTab::Call && st.call_name() == "Meet");
+        let began = st.call.as_ref().unwrap().since - chrono::Duration::minutes(5);
+        st.call.as_mut().unwrap().since = began;
+        st.apply(mic(None), t0);
+        assert!(st.call.is_none() && st.active_tab == ExpandedTab::Control);
+        assert_eq!(st.tabs(), ExpandedTab::ALL);
+        // Back in the same meeting, then in another one.
+        st.apply(mic(Some("Firefox")), t0);
+        st.apply(IslandCommand::SetCallPlace(place()), t0);
+        assert_eq!(st.call.as_ref().unwrap().minutes(), 5);
+        st.handle_hit_action(HitAction::GoToCall, t0);
+        assert_eq!(st.pending_call_window, Some(4));
+        st.apply(mic(None), t0);
+        st.apply(mic(Some("Firefox")), t0);
+        let other = CallPlace {
+            title: Some("xyz".into()),
+            ..place()
+        };
+        st.apply(IslandCommand::SetCallPlace(other), t0);
+        assert_eq!(st.call.as_ref().unwrap().minutes(), 0);
+        // Recording is not a call.
+        st.apply(mic(Some("OBS Studio")), t0);
+        assert!(st.call.is_none());
+    }
+
+    #[test]
+    fn sharing_the_screen_warns_and_keeps_alerts_off_it() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        let share = |with: &str| IslandCommand::SetSharing(Some(("k".into(), with.into())));
+        let says = |st: &IslandState, what: &str| matches!(&st.transient, Some((TransientEvent::Info { title, .. }, _)) if title == what);
+        st.apply(share("Compartiendo con OBS Studio"), t0);
+        assert!(!st.quiet() && st.call.is_none());
+        st.apply(IslandCommand::SetSharing(None), t0);
+        st.apply(share("Compartiendo con Firefox"), t0);
+        assert!(st.quiet() && st.call.is_some());
+        assert!(says(&st, "Compartes tu pantalla"));
+        st.apply(IslandCommand::PushNotification(note(1, "chat")), t0);
+        assert!(says(&st, "Compartes tu pantalla"));
+        st.handle_hit_action(HitAction::StopSharing, t0);
+        assert_eq!(st.pending_stop_sharing.as_deref(), Some("k"));
+        st.transient = None;
+        st.apply(IslandCommand::SetSharing(None), t0);
+        assert!(st.call.is_none());
+        assert!(matches!(
+            &st.transient,
+            Some((TransientEvent::Notification { summary, .. }, _)) if summary == "1 nueva"
+        ));
     }
 
     #[test]
