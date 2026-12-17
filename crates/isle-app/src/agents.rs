@@ -70,6 +70,7 @@ pub fn alert(agent: &str, input: &Value) -> Option<NotifyRequest> {
         body,
         app: Some(app.to_string()),
         open: None,
+        add: None,
         agent: Some(AgentCall {
             session: ["session_id", "conversationId"]
                 .iter()

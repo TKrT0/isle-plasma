@@ -27,6 +27,9 @@ pub struct NotifyRequest {
     /// Tab to open instead of notifying (`isle open`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
+    /// Reminder to save (`isle add`); empty to write it on the island.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentCall>,
 }
@@ -95,8 +98,11 @@ pub fn read_request(stream: &UnixStream) -> Option<NotifyRequest> {
         .read_line(&mut line)
         .ok()?;
     let req: NotifyRequest = serde_json::from_str(line.trim()).ok()?;
-    (req.open.is_some() || !req.title.trim().is_empty() || !req.body.trim().is_empty())
-        .then_some(req)
+    (req.open.is_some()
+        || req.add.is_some()
+        || !req.title.trim().is_empty()
+        || !req.body.trim().is_empty())
+    .then_some(req)
 }
 
 /// Asks isle and waits for the answer: `Some(true)` to allow, `Some(false)` to deny.

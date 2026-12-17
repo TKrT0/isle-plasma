@@ -249,6 +249,8 @@ pub struct IsleApp {
     agy_usage: Option<AgyUsageController>,
     recorder: RecorderController,
     task_store: Option<TaskStore>,
+    /// When the next reminder or put-off notification is due (Unix time).
+    next_due: Option<i64>,
     notification_store: Option<NotificationStore>,
     /// Ids for notifications that could not be persisted (no store): negative, never clash.
     next_volatile_notification_id: i64,
@@ -365,6 +367,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         RuntimeMonitorOptions {
             osd_enabled: config.modules.osd,
             notifications_enabled: config.modules.notifications,
+            shortcut_enabled: config.modules.tasks,
             downloads_enabled: config.modules.notifications && config.notifications.downloads,
             clipboard_enabled: config.modules.clipboard,
             klipper_seed_only: data_control_mgr.is_some(),
@@ -480,6 +483,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         agy_usage,
         recorder,
         task_store,
+        next_due: None,
         notification_store,
         next_volatile_notification_id: -1,
         scroll_accum: 0.0,
@@ -535,6 +539,17 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
                                     }
                                     continue;
                                 }
+                                if let Some(text) = req.add {
+                                    app.apply_command(
+                                        if text.trim().is_empty() {
+                                            IslandCommand::QuickAdd
+                                        } else {
+                                            IslandCommand::AddReminder(text)
+                                        },
+                                        &qh_ipc,
+                                    );
+                                    continue;
+                                }
                                 if req.agent.is_some() {
                                     app.on_agent(req, stream, &qh_ipc);
                                     continue;
@@ -559,6 +574,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
 
     // Exact-deadline adaptive maintenance timer: sleeps until the next minute when idle,
     // or tightens automatically for breathing pulse / transient expiry / Pomodoro 1Hz.
+    app.refresh_next_due();
     let initial_delay = app.desired_maintenance_delay(Instant::now());
     app.arm_maintenance_timer(initial_delay, &qh);
 
@@ -624,6 +640,10 @@ fn apply_layer_position(
 impl IsleApp {
     fn desired_maintenance_delay(&self, now: Instant) -> Duration {
         let mut delay = self.state.next_maintenance_delay(now);
+        if let Some(due) = self.next_due {
+            let left = due * 1000 - isle_core::clock::now().timestamp_millis();
+            delay = delay.min(Duration::from_millis(left.max(0) as u64 + 5));
+        }
         if let Some(at) = self.collapse_check_at {
             delay = delay.min(at.saturating_duration_since(now));
         }
@@ -702,8 +722,9 @@ impl IsleApp {
             && self.task_store.is_none()
             && let Some(store) = TaskStore::open_default()
         {
-            self.state.tasks = store.list();
+            self.state.set_tasks(store.list());
             self.task_store = Some(store);
+            self.refresh_next_due();
         }
         if new_cfg.modules.calendar && self.state.calendar_event_days.is_empty() {
             self.state.calendar_event_days = load_local_ics_event_days();
@@ -915,6 +936,7 @@ impl IsleApp {
                 self.apply_command(IslandCommand::SetKeepAwake(on), qh);
                 self.redraw_status_if_changed(qh);
             }
+            SystemEvent::QuickAdd => self.apply_command(IslandCommand::QuickAdd, qh),
             SystemEvent::ColorPicked(hex) => {
                 let copied = crate::clipboard_wl::text_clip(&hex)
                     .is_some_and(|clip| self.copy_clip(clip, qh));
@@ -986,7 +1008,95 @@ impl IsleApp {
         }
     }
 
+    fn refresh_next_due(&mut self) {
+        let tasks = self.task_store.as_ref().and_then(TaskStore::next_due);
+        let snoozed = self
+            .notification_store
+            .as_ref()
+            .and_then(NotificationStore::next_snooze);
+        self.next_due = tasks.into_iter().chain(snoozed).min();
+    }
+
+    /// Alerts the reminders and put-off notifications whose time has come.
+    fn ring_due(&mut self, qh: &QueueHandle<Self>) {
+        let clock = isle_core::clock::now();
+        let now = clock.timestamp();
+        if self.next_due.is_none_or(|due| due > now) {
+            return;
+        }
+        let tasks = self.task_store.as_ref().map(|s| s.take_due(now));
+        let snoozed = self
+            .notification_store
+            .as_ref()
+            .map(|s| s.take_snoozed(now));
+        self.refresh_next_due();
+        if self.next_due.is_some_and(|due| due <= now) {
+            // The store cannot move them on: do not spin.
+            warn!("could not update the reminders: {tasks:?} {snoozed:?}");
+            self.next_due = Some(now + 60);
+        }
+        for task in tasks.and_then(Result::ok).unwrap_or_default() {
+            let late = task.due.is_some_and(|due| now - due > 120);
+            let when = task.when().unwrap_or_default();
+            self.state.forget_reminder(task.id, Instant::now());
+            let draft = NotificationRecord {
+                app: "Recordatorio".into(),
+                summary: task.title,
+                body: if late { format!("Era: {when}") } else { when },
+                urgent: true,
+                task: Some(task.id),
+                ..Default::default()
+            };
+            self.push_record(draft, false, qh);
+        }
+        for record in snoozed.and_then(Result::ok).unwrap_or_default() {
+            // Still in the history: with its buttons, if the app lives.
+            let live = self.state.recent_notifications.iter();
+            match live.clone().find(|n| n.id == record.id).cloned() {
+                Some(live) => {
+                    let back = NotificationRecord {
+                        urgent: true,
+                        time_label: clock.format("%H:%M").to_string(),
+                        ..live
+                    };
+                    self.apply_command(IslandCommand::PushNotification(back), qh);
+                }
+                None => {
+                    let back = NotificationRecord {
+                        urgent: true,
+                        ..record
+                    };
+                    self.push_record(back, false, qh);
+                }
+            }
+        }
+        if let Some(store) = &self.task_store {
+            self.state.set_tasks(store.list());
+        }
+        self.schedule_draw(qh);
+    }
+
+    fn snooze(&mut self, record: &NotificationRecord, time: isle_core::Snooze) {
+        let until = time.until(isle_core::clock::now().naive_local());
+        let due = isle_core::when::to_epoch(until);
+        let moved = record
+            .task
+            .zip(self.task_store.as_ref())
+            .is_some_and(|(task, store)| store.snooze(task, due).unwrap_or(false));
+        if !moved
+            && let Some(store) = &self.notification_store
+            && let Err(err) = store.snooze(record, due)
+        {
+            warn!("SQLite snooze failed: {err}");
+        }
+        if let Some(store) = self.task_store.as_ref().filter(|_| moved) {
+            self.state.set_tasks(store.list());
+        }
+        self.refresh_next_due();
+    }
+
     fn on_maintenance_tick(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        self.ring_due(qh);
         if self.coverage_pending
             && self
                 .coverage_at
@@ -1075,7 +1185,8 @@ impl IsleApp {
                 if let Some(store) = &self.task_store {
                     for m in mutations {
                         let res = match m {
-                            TaskMutation::Add(title) => store.add(&title).map(|_| ()),
+                            TaskMutation::Add(reminder) => store.add_reminder(&reminder),
+                            TaskMutation::Complete(id) => store.complete(id),
                             TaskMutation::Toggle(id) => store.toggle(id),
                             TaskMutation::Delete(id) => store.delete(id),
                             TaskMutation::ClearCompleted => store.clear_completed(),
@@ -1084,8 +1195,12 @@ impl IsleApp {
                             warn!("SQLite task mutation failed: {err}");
                         }
                     }
-                    self.state.tasks = store.list();
+                    self.state.set_tasks(store.list());
                 }
+                self.refresh_next_due();
+            }
+            for (record, time) in std::mem::take(&mut self.state.pending_snoozes) {
+                self.snooze(&record, time);
             }
             if !self.state.pending_notification_mutations.is_empty() {
                 let mutations: Vec<NotificationMutation> =

@@ -93,6 +93,8 @@ pub enum SystemEvent {
     KeepAwake(bool),
     /// The colour picked on the screen, as `#RRGGBB`.
     ColorPicked(String),
+    /// The global shortcut for a new reminder.
+    QuickAdd,
     ClipboardUpdated(Vec<ClipboardEntry>),
     AgyUsageUpdated(AgyUsageState),
     RecorderUpdated {

@@ -1,6 +1,7 @@
 //! Reminders tab (task list with inline input).
 
 use super::*;
+use isle_core::state::TASK_ROWS;
 
 impl Renderer {
     /// 1:1 replica of `reminders.webp`:
@@ -75,11 +76,11 @@ impl Renderer {
             scale,
         );
 
-        // Task rows (up to 4 rows + inline "New reminder" row at bottom, 26px each)
-        let row_h = 26.0;
+        // Task rows and the inline "New reminder" row at the bottom, always in view.
+        let row_h = 24.4;
         let mut ry = y + 32.0;
 
-        for task in state.tasks.iter().take(4) {
+        for task in state.tasks.iter().skip(state.task_scroll).take(TASK_ROWS) {
             let row_hover = pointer
                 .is_some_and(|(px, py)| px >= x && px <= x + w && py >= ry && py <= ry + row_h);
             let ring_cx = x + 9.0;
@@ -113,9 +114,33 @@ impl Renderer {
                 );
             }
 
+            let when = task.when().unwrap_or_default();
+            let when_w = if when.is_empty() {
+                0.0
+            } else {
+                self.text_width(&when, 10.8, false, scale)
+            };
+            let when_ink = if task.completed {
+                theme.text_secondary.with_alpha(0.5 * alpha)
+            } else if task.overdue() {
+                theme.negative.with_alpha(alpha)
+            } else {
+                theme.reminders_orange.with_alpha(0.9 * alpha)
+            };
             self.draw_text(
                 pixmap,
-                &truncate(&task.title, 54),
+                &when,
+                x + w - 26.0 - when_w,
+                ry + 5.0,
+                10.8,
+                false,
+                when_ink,
+                scale,
+            );
+            let title = self.fit(&task.title, w - 64.0 - when_w, 12.5, scale);
+            self.draw_text(
+                pixmap,
+                &title,
                 x + 26.0,
                 ry + 4.5,
                 12.5,
@@ -187,7 +212,7 @@ impl Renderer {
         }
 
         // Bottom inline "New reminder" row (faint ring + plain transparent field, exact reminders.webp!)
-        if ry + row_h <= y + 154.0 {
+        {
             let ring_cx = x + 9.0;
             let ring_cy = ry + row_h * 0.5 - 1.0;
             let ring_r = 7.5;
@@ -206,14 +231,38 @@ impl Renderer {
                 },
             );
 
+            // How the date was understood, while it is being written.
+            let when = state.task_input_when().unwrap_or_default();
+            let when_w = if when.is_empty() {
+                0.0
+            } else {
+                self.text_width(&when, 10.8, true, scale)
+            };
+            self.draw_text(
+                pixmap,
+                &when,
+                x + w - 4.0 - when_w,
+                ry + 5.0,
+                10.8,
+                true,
+                theme.reminders_orange.with_alpha(alpha),
+                scale,
+            );
             let field_txt = if state.task_input_focused {
-                if state.task_input.is_empty() {
-                    "|".to_string()
+                // The end of a long one is what is being written.
+                let mut shown = state.task_input.as_str();
+                while self.text_width(shown, 12.5, false, scale) > w - 48.0 - when_w {
+                    let mut chars = shown.chars();
+                    chars.next();
+                    shown = chars.as_str();
+                }
+                if shown.is_empty() {
+                    "|  llamar al banco 17:30".to_string()
                 } else {
-                    format!("{}|", truncate(&state.task_input, 50))
+                    format!("{shown}|")
                 }
             } else if !state.task_input.is_empty() {
-                truncate(&state.task_input, 50)
+                truncate(&state.task_input, 40)
             } else {
                 "Nuevo recordatorio".to_string()
             };
@@ -224,7 +273,7 @@ impl Renderer {
                 ry + 4.5,
                 12.5,
                 false,
-                if state.task_input.is_empty() && !state.task_input_focused {
+                if state.task_input.is_empty() {
                     Rgba::rgb(255, 255, 255).with_alpha(0.55 * alpha)
                 } else {
                     theme.text_primary.with_alpha(alpha)
@@ -238,6 +287,20 @@ impl Renderer {
                 height: row_h,
                 action: HitAction::FocusTaskInput,
             });
+        }
+    }
+
+    /// `text` cut to `width` logical px, with an ellipsis if it does not fit.
+    fn fit(&mut self, text: &str, width: f32, size: f32, scale: f32) -> String {
+        // No font draws text narrower than this on average.
+        let most = (width / (size * 0.4)).max(4.0) as usize;
+        let mut n = text.chars().count().min(most);
+        loop {
+            let shown = truncate(text, n);
+            if n <= 4 || self.text_width(&shown, size, false, scale) <= width {
+                return shown;
+            }
+            n -= 1;
         }
     }
 }

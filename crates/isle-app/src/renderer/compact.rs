@@ -711,6 +711,26 @@ impl Renderer {
                 11.0 * scale,
                 theme.text_primary.with_alpha(0.8 * alpha),
             );
+            // Put off; a reminder has its own buttons for it.
+            if state.alert_record().is_some_and(|r| r.task.is_none()) {
+                // Below the ×: a picture may take the room beside it.
+                let y = y + 19.0;
+                hits.targets.push(HitTarget {
+                    x,
+                    y,
+                    width: 18.0,
+                    height: 18.0,
+                    action: HitAction::SnoozeMenu(id),
+                });
+                self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::Timer,
+                    (x + 9.0) * scale,
+                    (y + 9.0) * scale,
+                    12.0 * scale,
+                    theme.text_primary.with_alpha(0.8 * alpha),
+                );
+            }
         }
         let buttons = state.transient_buttons();
         if !buttons.is_empty() && row_alpha > 0.01 {

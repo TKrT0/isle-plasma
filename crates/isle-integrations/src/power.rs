@@ -81,6 +81,7 @@ pub struct RuntimeMonitorOptions {
     pub osd_enabled: bool,
     pub notifications_enabled: bool,
     pub downloads_enabled: bool,
+    pub shortcut_enabled: bool,
     pub clipboard_enabled: bool,
     pub klipper_seed_only: bool,
     pub recorder: RecorderConfig,
@@ -185,6 +186,7 @@ pub fn spawn_runtime_monitors(
                 let sink_c = sink.clone();
                 let sink_n = sink.clone();
                 let sink_d = sink.clone();
+                let sink_k = sink.clone();
                 tokio::join!(
                     crate::network::watch_network(sink_n),
                     crate::control::watch_bluetooth(sink.clone()),
@@ -218,6 +220,11 @@ pub fn spawn_runtime_monitors(
                     async move {
                         if opts.downloads_enabled {
                             crate::downloads::watch_downloads(sink_d).await;
+                        }
+                    },
+                    async move {
+                        if opts.shortcut_enabled {
+                            crate::shortcut::watch_shortcut(sink_k).await;
                         }
                     },
                     async move {

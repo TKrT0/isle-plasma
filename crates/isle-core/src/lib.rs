@@ -8,6 +8,7 @@ pub mod state;
 pub mod storage;
 pub mod theme;
 pub mod tray;
+pub mod when;
 pub mod workspace;
 
 pub use config::{
@@ -26,11 +27,12 @@ pub use state::{
     ClipboardFilter, ClipboardKind, ExpandedTab, FileOp, IslandCommand, IslandMode, IslandState,
     NOTIFICATION_HISTORY, NOTIFICATION_PAGE_ROWS, NetworkKind, NetworkStatus, NotifButton,
     NotificationMutation, NotificationRecord, OPEN_LINES, PERMISSION_LINES, PendingNotifAction,
-    PermissionAnswer, PermissionAsk, RecorderAction, RecordingStatus, StatusView, TaskMutation,
-    TransientEvent, UsagePool, UsageWindow, file_url_path, is_picture, is_progress_update,
-    notification_buttons, path_file_url, wrap_words,
+    PermissionAnswer, PermissionAsk, RecorderAction, RecordingStatus, Snooze, StatusView,
+    TaskMutation, TransientEvent, UsagePool, UsageWindow, file_url_path, is_picture,
+    is_progress_update, notification_buttons, path_file_url, wrap_words,
 };
 pub use storage::{NotificationStore, TaskItem, TaskStore, load_local_ics_event_days};
 pub use theme::{ResolvedTheme, Rgba};
 pub use tray::{MenuNode, MenuToggle, TrayAction, TrayIcon, TrayItem, TrayMenu, TrayStatus};
+pub use when::{Reminder, Repeat};
 pub use workspace::{Desktop, KdeActivity, WorkspaceView};

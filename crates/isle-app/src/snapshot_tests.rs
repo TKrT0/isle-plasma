@@ -170,11 +170,15 @@ fn expanded(tab: ExpandedTab) -> Pixmap {
                         id: 1,
                         title: "Revisar PR".into(),
                         completed: false,
+                        due: Some(isle_core::clock::now().timestamp() + 3600),
+                        repeat: Some(isle_core::Repeat::Minutes(120)),
                     },
                     TaskItem {
                         id: 2,
                         title: "Probar Isle".into(),
                         completed: true,
+                        due: None,
+                        repeat: None,
                     },
                 ]),
                 t0,
@@ -898,4 +902,13 @@ fn snapshot_job() {
     };
     st.apply(IslandCommand::UpdateJob(job), t0);
     assert_snapshot("job", &render(&mut st, t0, 1.25));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_reminder_input() {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::QuickAdd, t0);
+    st.apply(IslandCommand::TextInput("regar cada 2 horas".into()), t0);
+    assert_snapshot("reminder_input", &render(&mut st, t0, 1.25));
 }

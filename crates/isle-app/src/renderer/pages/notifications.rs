@@ -1,10 +1,7 @@
 //! Notifications tab (recent notification cards).
 
 use super::*;
-use isle_core::{
-    NOTIFICATION_PAGE_ROWS, NotifButton, NotificationRecord, OPEN_LINES, TrayIcon,
-    notification_buttons,
-};
+use isle_core::{NOTIFICATION_PAGE_ROWS, NotifButton, NotificationRecord, OPEN_LINES, TrayIcon};
 
 /// Horizontal padding inside a notification button and gap between buttons.
 const NOTIF_BTN_PAD: f32 = 10.0;
@@ -221,7 +218,7 @@ impl Renderer {
                 scale,
             );
         }
-        let buttons = notification_buttons(n, |p| std::path::Path::new(p).exists());
+        let buttons = state.buttons_of(n);
         let widths = self.notif_button_widths(&buttons, scale);
         self.draw_notif_buttons(
             pixmap,
@@ -424,11 +421,7 @@ impl Renderer {
             let close_x = x + w - close_size - 8.0;
             let close_y = cy + 8.0;
             // Hovered card: its buttons replace the body line (registered before the card).
-            let buttons = if hov {
-                notification_buttons(n, |p| std::path::Path::new(p).exists())
-            } else {
-                Vec::new()
-            };
+            let buttons = if hov { state.buttons_of(n) } else { Vec::new() };
             let row = (!buttons.is_empty()).then(|| self.notif_button_widths(&buttons, scale));
             if hov {
                 hits.targets.push(HitTarget {
@@ -438,6 +431,15 @@ impl Renderer {
                     height: close_size,
                     action: HitAction::DismissNotification(n.id),
                 });
+                if n.task.is_none() {
+                    hits.targets.push(HitTarget {
+                        x: close_x - close_size,
+                        y: close_y,
+                        width: close_size,
+                        height: close_size,
+                        action: HitAction::SnoozeMenu(n.id),
+                    });
+                }
             }
             let mut button_hits = UiHits {
                 targets: Vec::new(),
@@ -568,6 +570,16 @@ impl Renderer {
                     12.0 * scale,
                     theme.text_primary.with_alpha(0.86 * alpha),
                 );
+                if n.task.is_none() {
+                    self.draw_cached_icon(
+                        pixmap,
+                        CachedIconId::Timer,
+                        (close_x - close_size * 0.5) * scale,
+                        (close_y + close_size * 0.5) * scale,
+                        13.0 * scale,
+                        theme.text_primary.with_alpha(0.86 * alpha),
+                    );
+                }
             } else {
                 self.draw_text(
                     pixmap,

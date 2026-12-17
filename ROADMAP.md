@@ -68,9 +68,18 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 
 - **Archivos, pantalla y terminal ✅:** copias de Dolphin con progreso, pausa y cancelar, y de skwir con progreso; descargas terminadas; captura y selector de color desde Control; editar y borrar capturas; No suspender; aviso de comandos largos en fish y zsh.
 
+- **Recordatorios ✅:** fecha y repetición en lenguaje normal (`isle-core/src/when.rs`), aviso a la hora exacta sin sondeo, posponer notificaciones, captura rápida (`Meta+N`, `isle add`).
+
 ### Pendientes menores
 - Uso de ChatGPT desde los logs de Codex cuando no hay red (el original lo hace; hoy se queda con el último dato).
 - Codex: probar los permisos con Codex real al instalarlo (pasos en el [README](./README.md)) y recordar la ventana de su sesión, como con Claude Code; hoy se busca por el proceso.
 - Ir a la pestaña exacta de la terminal, no solo a la ventana.
 - Mostrar los cambios, y no solo el archivo, cuando un agente pide permiso para editar.
-- Ideas propuestas, sin decidir: responder a las preguntas de Claude desde la isla y panel de sesiones de agentes; recordatorios con hora y repetidos; posponer avisos; captura rápida; modo enfoque; portapapeles con buscador y fijados.
+
+### Siguiente tanda (elegida, en este orden)
+1. **Portapapeles:** buscador y fijados, acciones según lo copiado (enlace, color, QR) y texto o QR desde una zona de la pantalla.
+2. **Archivos:** bandeja temporal para arrastrar y soltar, y últimos archivos (descargas y capturas).
+3. **Sistema:** aviso de consumo de CPU o memoria con botón para cerrar, batería (tiempo restante y aviso al 80 %), batería de audífonos y mouse, disco casi lleno, menú de apagado discreto y atajos de teclado para toda la isla.
+4. **Reuniones y teléfono:** modo reunión con cámara o micrófono en uso; enviar archivos, enlaces y texto al teléfono, hacerlo sonar, responder sus mensajes, llamada entrante, portapapeles compartido y control de diapositivas (KDE Connect).
+
+Sin decidir: responder a las preguntas de Claude desde la isla y panel de sesiones de agentes.

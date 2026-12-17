@@ -44,6 +44,10 @@ fn main() {
     let request = match args.first().map(String::as_str) {
         Some("notify") => Some(ipc::parse_notify_args(&args[1..])),
         Some("open") => Some(ipc::parse_open_args(&args[1..])),
+        Some("add") => Some(Ok(ipc::NotifyRequest {
+            add: Some(args[1..].join(" ")),
+            ..Default::default()
+        })),
         _ => None,
     };
     if let Some(request) = request {

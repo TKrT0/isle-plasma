@@ -1,6 +1,6 @@
 //! UI test driver through KWin fake input (logical px). Example:
 //! `cargo run -p isle-app --example fakein -- move 1340 18 click sleep 500 key 1`
-//! Steps: move X Y | click [left|right|middle] | press | release | key CODE | ctrl CODE | scroll DY | sleep MS
+//! Steps: move X Y | click [left|right|middle] | press | release | key CODE | ctrl CODE | meta CODE | scroll DY | sleep MS
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
     globals::{GlobalListContents, registry_queue_init},
@@ -68,6 +68,15 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(60));
                 fi.button(b, 0);
                 i += 1;
+            }
+            // With Meta held.
+            "meta" => {
+                let k = a[i + 1].parse().unwrap();
+                for (key, state) in [(125, 1), (k, 1), (k, 0), (125, 0)] {
+                    fi.keyboard_key(key, state);
+                    flush(&mut q);
+                }
+                i += 2;
             }
             // With Ctrl held.
             "ctrl" => {

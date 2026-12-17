@@ -1,5 +1,6 @@
 use crate::state::{NOTIFICATION_HISTORY, NotificationMutation, NotificationRecord};
-use rusqlite::{Connection, params};
+use crate::when::{self, Reminder, Repeat};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,46 @@ pub struct TaskItem {
     pub id: i64,
     pub title: String,
     pub completed: bool,
+    /// When it rings (or rang), in Unix time.
+    pub due: Option<i64>,
+    pub repeat: Option<Repeat>,
+}
+
+impl TaskItem {
+    /// `mañana 9:00`, `cada día 8:00`.
+    pub fn when(&self) -> Option<String> {
+        let now = crate::clock::now().naive_local();
+        self.due
+            .map(|due| when::when_label(when::from_epoch(due), self.repeat, now))
+    }
+
+    pub fn overdue(&self) -> bool {
+        !self.completed
+            && self
+                .due
+                .is_some_and(|d| d <= crate::clock::now().timestamp())
+    }
+}
+
+fn task_row(row: &rusqlite::Row) -> rusqlite::Result<TaskItem> {
+    Ok(TaskItem {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        completed: row.get(2)?,
+        due: row.get(3)?,
+        repeat: Repeat::decode(&row.get::<_, String>(4)?),
+    })
+}
+
+/// Adds a column to a table made by an older isle.
+fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> rusqlite::Result<()> {
+    let there = conn
+        .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+        .exists([table, column])?;
+    if there {
+        return Ok(());
+    }
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))
 }
 
 pub struct TaskStore {
@@ -63,25 +104,23 @@ impl TaskStore {
                 created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
             );",
         )?;
+        add_column(&conn, "tasks", "due", "INTEGER")?;
+        add_column(&conn, "tasks", "repeat", "TEXT NOT NULL DEFAULT ''")?;
+        // It already rang at `due`.
+        add_column(&conn, "tasks", "rang", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self { conn })
     }
 
     pub fn list(&self) -> Vec<TaskItem> {
         let Ok(mut stmt) = self.conn.prepare_cached(
-            "SELECT id, title, completed FROM tasks
-             ORDER BY completed ASC, id DESC
-             LIMIT 30",
+            "SELECT id, title, completed, due, repeat FROM tasks
+             ORDER BY completed, due IS NULL, due, id DESC
+             LIMIT 100",
         ) else {
             return Vec::new();
         };
 
-        let Ok(rows) = stmt.query_map([], |row| {
-            Ok(TaskItem {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                completed: row.get::<_, i64>(2)? != 0,
-            })
-        }) else {
+        let Ok(rows) = stmt.query_map([], task_row) else {
             return Vec::new();
         };
 
@@ -99,7 +138,84 @@ impl TaskStore {
             id,
             title: cleaned.to_string(),
             completed: false,
+            due: None,
+            repeat: None,
         })
+    }
+
+    /// Adds a reminder; without a date it is a plain task.
+    pub fn add_reminder(&self, reminder: &Reminder) -> rusqlite::Result<()> {
+        let task = self.add(&reminder.title)?;
+        let repeat = reminder.repeat.map(Repeat::encode).unwrap_or_default();
+        self.conn.execute(
+            "UPDATE tasks SET due = ?2, repeat = ?3 WHERE id = ?1",
+            params![task.id, reminder.due.map(when::to_epoch), repeat],
+        )?;
+        Ok(())
+    }
+
+    /// When the next reminder rings.
+    pub fn next_due(&self) -> Option<i64> {
+        self.conn
+            .query_row(
+                "SELECT MIN(due) FROM tasks WHERE completed = 0 AND rang = 0",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?
+    }
+
+    /// Reminders whose time has come, as they were due. Those that repeat move on to their
+    /// next time, however many were missed.
+    pub fn take_due(&self, now: i64) -> rusqlite::Result<Vec<TaskItem>> {
+        let due: Vec<TaskItem> = self
+            .conn
+            .prepare_cached(
+                "SELECT id, title, completed, due, repeat FROM tasks
+                 WHERE completed = 0 AND rang = 0 AND due <= ?1 ORDER BY due",
+            )?
+            .query_map([now], task_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        for task in &due {
+            match task.repeat {
+                Some(_) => self.move_on(task, now)?,
+                None => {
+                    self.conn
+                        .execute("UPDATE tasks SET rang = 1 WHERE id = ?1", [task.id])?;
+                }
+            }
+        }
+        Ok(due)
+    }
+
+    fn move_on(&self, task: &TaskItem, now: i64) -> rusqlite::Result<()> {
+        let (Some(repeat), Some(due)) = (task.repeat, task.due) else {
+            return Ok(());
+        };
+        let next = repeat.next(when::from_epoch(due), when::from_epoch(now));
+        self.conn.execute(
+            "UPDATE tasks SET due = ?2 WHERE id = ?1",
+            params![task.id, when::to_epoch(next)],
+        )?;
+        Ok(())
+    }
+
+    /// Rings again at `due`. False for one that repeats: its series stays as it is.
+    pub fn snooze(&self, id: i64, due: i64) -> rusqlite::Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE tasks SET due = ?2, rang = 0, completed = 0 WHERE id = ?1 AND repeat = ''",
+            params![id, due],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Done, from its alert; one that repeats just waits for the next time.
+    pub fn complete(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET completed = 1 WHERE id = ?1 AND repeat = ''",
+            [id],
+        )?;
+        Ok(())
     }
 
     pub fn toggle(&self, id: i64) -> rusqlite::Result<()> {
@@ -107,7 +223,18 @@ impl TaskStore {
             "UPDATE tasks SET completed = CASE WHEN completed = 0 THEN 1 ELSE 0 END WHERE id = ?1",
         )?;
         stmt.execute(params![id])?;
-        Ok(())
+        // Switched back on, one that repeats does not ring for the times it was off.
+        let now = crate::clock::now().timestamp();
+        let back = self
+            .conn
+            .query_row(
+                "SELECT id, title, completed, due, repeat FROM tasks
+                 WHERE id = ?1 AND completed = 0 AND due <= ?2",
+                [id, now],
+                task_row,
+            )
+            .optional()?;
+        back.map_or(Ok(()), |task| self.move_on(&task, now))
     }
 
     pub fn delete(&self, id: i64) -> rusqlite::Result<()> {
@@ -171,16 +298,19 @@ impl NotificationStore {
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS snoozes (
+                due INTEGER NOT NULL,
+                notification INTEGER NOT NULL,
+                app TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                body TEXT NOT NULL,
+                desktop_entry TEXT,
+                urls TEXT NOT NULL,
+                task INTEGER
             );",
         )?;
-        let has_urls = conn
-            .prepare("SELECT 1 FROM pragma_table_info('notifications') WHERE name = 'urls'")?
-            .exists([])?;
-        if !has_urls {
-            conn.execute_batch(
-                "ALTER TABLE notifications ADD COLUMN urls TEXT NOT NULL DEFAULT ''",
-            )?;
-        }
+        add_column(&conn, "notifications", "urls", "TEXT NOT NULL DEFAULT ''")?;
         Ok(Self { conn })
     }
 
@@ -225,6 +355,59 @@ impl NotificationStore {
             urls: urls.to_vec(),
             ..Default::default()
         })
+    }
+
+    /// Keeps a copy to show again at `due`, even if its history row is gone by then.
+    pub fn snooze(&self, record: &NotificationRecord, due: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM snoozes WHERE notification = ?1", [record.id])?;
+        self.conn.execute(
+            "INSERT INTO snoozes (due, notification, app, summary, body, desktop_entry, urls, task)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                due,
+                record.id,
+                record.app,
+                record.summary,
+                record.body,
+                record.desktop_entry,
+                record.urls.join("\n"),
+                record.task
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn next_snooze(&self) -> Option<i64> {
+        self.conn
+            .query_row("SELECT MIN(due) FROM snoozes", [], |r| r.get(0))
+            .ok()?
+    }
+
+    /// Snoozed notifications whose time has come, with the id they had.
+    pub fn take_snoozed(&self, now: i64) -> rusqlite::Result<Vec<NotificationRecord>> {
+        let back = self
+            .conn
+            .prepare_cached(
+                "SELECT notification, app, summary, body, desktop_entry, urls, task
+                 FROM snoozes WHERE due <= ?1 ORDER BY due",
+            )?
+            .query_map([now], |row| {
+                Ok(NotificationRecord {
+                    id: row.get(0)?,
+                    app: row.get(1)?,
+                    summary: row.get(2)?,
+                    body: row.get(3)?,
+                    desktop_entry: row.get(4)?,
+                    urls: split_urls(&row.get::<_, String>(5)?),
+                    task: row.get(6)?,
+                    ..Default::default()
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        self.conn
+            .execute("DELETE FROM snoozes WHERE due <= ?1", [now])?;
+        Ok(back)
     }
 
     /// New text for a notification the app replaced.
@@ -412,6 +595,72 @@ mod tests {
 
         store.delete(t2.id).unwrap();
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn reminders_ring_once_and_repeats_move_on() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let t0 = when::to_epoch(when::from_epoch(1_797_000_000));
+        let add = |title: &str, repeat| {
+            let due = Some(when::from_epoch(t0));
+            let title = title.to_string();
+            store
+                .add_reminder(&Reminder { title, due, repeat })
+                .unwrap();
+        };
+        add("una vez", None);
+        add("cada hora", Some(Repeat::Minutes(60)));
+        store.add("sin fecha").unwrap();
+        assert_eq!(store.next_due(), Some(t0));
+        assert!(store.take_due(t0 - 1).unwrap().is_empty());
+
+        // Five hours late: each rings once.
+        let late = t0 + 5 * 3600 + 60;
+        let rang = store.take_due(late).unwrap();
+        assert_eq!(rang.len(), 2);
+        assert!(store.take_due(late).unwrap().is_empty());
+        assert_eq!(store.next_due(), Some(t0 + 6 * 3600));
+
+        let id = |title: &str| rang.iter().find(|t| t.title == title).unwrap().id;
+        assert!(store.snooze(id("una vez"), late + 600).unwrap());
+        assert!(!store.snooze(id("cada hora"), late + 600).unwrap());
+        assert_eq!(store.next_due(), Some(late + 600));
+
+        store.complete(id("una vez")).unwrap();
+        store.complete(id("cada hora")).unwrap();
+        assert_eq!(store.next_due(), Some(t0 + 6 * 3600));
+    }
+
+    #[test]
+    fn migrates_tasks_without_dates() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+             completed INTEGER NOT NULL DEFAULT 0,
+             created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));
+             INSERT INTO tasks (title) VALUES ('vieja');",
+        )
+        .unwrap();
+        let store = TaskStore::init(conn).unwrap();
+        assert_eq!(store.list()[0].title, "vieja");
+        assert_eq!((store.list()[0].due, store.next_due()), (None, None));
+    }
+
+    #[test]
+    fn snoozed_notifications_come_back_once() {
+        let s = NotificationStore::open_in_memory().unwrap();
+        let mut r = s.insert("Chat", "Ana", "hola", None, &[]).unwrap();
+        r.task = Some(7);
+        s.snooze(&r, 100).unwrap();
+        s.snooze(&r, 200).unwrap();
+        s.apply(&NotificationMutation::Clear).unwrap();
+        assert_eq!(s.next_snooze(), Some(200));
+        assert!(s.take_snoozed(150).unwrap().is_empty());
+        let back = s.take_snoozed(200).unwrap();
+        assert_eq!((back.len(), back[0].id, back[0].task), (1, r.id, Some(7)));
+        assert_eq!(back[0].body, "hola");
+        assert!(s.take_snoozed(999).unwrap().is_empty());
+        assert_eq!(s.next_snooze(), None);
     }
 
     #[test]

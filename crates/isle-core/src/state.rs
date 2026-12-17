@@ -9,6 +9,7 @@ use crate::motion::Spring1D;
 use crate::storage::TaskItem;
 use crate::theme::ResolvedTheme;
 use crate::tray::{TrayItem, TrayMenu, TrayStatus};
+use crate::when::{Reminder, when_label};
 use crate::workspace::WorkspaceView;
 use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
@@ -195,6 +196,8 @@ pub struct NotificationRecord {
     pub sender_pid: Option<u32>,
     /// Its exact window, when isle knows it (agents).
     pub sender_window: Option<u32>,
+    /// The reminder that rang.
+    pub task: Option<i64>,
 }
 
 /// An AI agent waiting for a permission, shown until someone decides.
@@ -280,6 +283,42 @@ pub enum FileOp {
     Trash,
 }
 
+/// For how long a notification is put off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snooze {
+    TenMinutes,
+    Hour,
+    /// At 9:00.
+    Tomorrow,
+}
+
+impl Snooze {
+    const ALL: [(&str, Self); 3] = [
+        ("10 min", Self::TenMinutes),
+        ("1 h", Self::Hour),
+        ("Mañana", Self::Tomorrow),
+    ];
+
+    pub fn until(self, now: chrono::NaiveDateTime) -> chrono::NaiveDateTime {
+        match self {
+            Self::TenMinutes => now + chrono::Duration::minutes(10),
+            Self::Hour => now + chrono::Duration::hours(1),
+            Self::Tomorrow => (now.date() + chrono::Days::new(1))
+                .and_hms_opt(9, 0, 0)
+                .unwrap_or(now),
+        }
+    }
+}
+
+fn snooze_buttons(id: i64) -> impl Iterator<Item = NotifButton> {
+    Snooze::ALL
+        .into_iter()
+        .map(move |(label, time)| NotifButton {
+            label: label.to_string(),
+            action: HitAction::Snooze(id, time),
+        })
+}
+
 /// One button of a notification (on the alert or its history card).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NotifButton {
@@ -295,6 +334,10 @@ pub enum PendingNotifAction {
     Link(String),
     Reply { server_id: u32, text: String },
 }
+
+/// Reminders shown at once, above the field to write a new one.
+pub const TASK_ROWS: usize = 4;
+const MAX_TASK_CHARS: usize = 160;
 
 /// At most this many buttons on one notification.
 const MAX_NOTIF_BUTTONS: usize = 4;
@@ -422,6 +465,15 @@ pub fn notification_buttons(
     record: &NotificationRecord,
     file_exists: impl Fn(&str) -> bool,
 ) -> Vec<NotifButton> {
+    if record.task.is_some() {
+        let done = NotifButton {
+            label: "Hecho".to_string(),
+            action: HitAction::ReminderDone(record.id),
+        };
+        return std::iter::once(done)
+            .chain(snooze_buttons(record.id))
+            .collect();
+    }
     let mut files = Vec::new();
     if let Some(path) = single_file(record).and_then(file_url_path)
         && file_exists(&path)
@@ -643,7 +695,9 @@ pub enum NotificationMutation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskMutation {
-    Add(String),
+    Add(Reminder),
+    /// Done, from its alert.
+    Complete(i64),
     Toggle(i64),
     Delete(i64),
     ClearCompleted,
@@ -664,6 +718,9 @@ pub enum IslandCommand {
     SelectTab(ExpandedTab),
     /// Expands the island on `tab`, or collapses it when it already shows that tab.
     OpenTab(ExpandedTab),
+    /// Opens the reminders ready to write one (or closes them, if they are).
+    QuickAdd,
+    AddReminder(String),
     UpdateNetwork(NetworkStatus),
     UpdateBluetooth(Option<BluetoothStatus>),
     UpdateAudioOutputs(Vec<AudioOutput>, String),
@@ -750,6 +807,10 @@ pub enum HitAction {
     NotificationAction(i64, usize),
     NotificationFile(i64, FileOp),
     NotificationLink(i64),
+    /// Shows for how long the notification can be put off.
+    SnoozeMenu(i64),
+    Snooze(i64, Snooze),
+    ReminderDone(i64),
     /// Opens the reply field on the notification's alert.
     NotificationReply(i64),
     SendReply,
@@ -905,6 +966,12 @@ pub struct IslandState {
     pub tasks: Vec<TaskItem>,
     pub task_input: String,
     pub task_input_focused: bool,
+    pub task_scroll: usize,
+    /// Opened just to write one reminder: Enter saves it and closes.
+    quick_add: bool,
+    /// Notification whose buttons are the times it can be put off.
+    snoozing: Option<i64>,
+    pub pending_snoozes: Vec<(NotificationRecord, Snooze)>,
     pub pending_task_mutations: Vec<TaskMutation>,
     pub calendar_year: i32,
     pub calendar_month: u32,
@@ -1019,6 +1086,10 @@ impl IslandState {
             tasks: Vec::new(),
             task_input: String::new(),
             task_input_focused: false,
+            task_scroll: 0,
+            quick_add: false,
+            snoozing: None,
+            pending_snoozes: Vec::new(),
             pending_task_mutations: Vec::new(),
             calendar_year: today.year(),
             calendar_month: today.month(),
@@ -1765,8 +1836,83 @@ impl IslandState {
             return Vec::new();
         }
         self.transient_record()
-            .map(|r| notification_buttons(r, |p| std::path::Path::new(p).exists()))
+            .map(|r| self.buttons_of(r))
             .unwrap_or_default()
+    }
+
+    /// Buttons of a notification: its own, or the times to put it off once asked.
+    pub fn buttons_of(&self, record: &NotificationRecord) -> Vec<NotifButton> {
+        if self.snoozing == Some(record.id) {
+            return snooze_buttons(record.id).collect();
+        }
+        notification_buttons(record, |p| std::path::Path::new(p).exists())
+    }
+
+    /// Takes down the alert of a reminder that was just handled in the list.
+    fn drop_reminder_alert(&mut self, task: i64) {
+        let rang = self.recent_notifications.iter();
+        let ids: Vec<i64> = rang
+            .filter(|n| n.task == Some(task))
+            .map(|n| n.id)
+            .collect();
+        for id in ids {
+            self.drop_alert(id);
+        }
+    }
+
+    /// Saves what was written; false if it was empty.
+    fn add_reminder(&mut self, text: &str, toast: bool, now: Instant) -> bool {
+        let at = crate::clock::now().naive_local();
+        let reminder = Reminder::parse(text.trim(), at);
+        if reminder.title.is_empty() {
+            return false;
+        }
+        if toast {
+            let when = reminder
+                .due
+                .map(|due| when_label(due, reminder.repeat, at))
+                .unwrap_or_else(|| "Guardado".to_string());
+            self.transient = Some((
+                TransientEvent::Info {
+                    title: when,
+                    failed: false,
+                    subtitle: reminder.title.clone(),
+                },
+                now + Duration::from_millis(2400),
+            ));
+            self.transient_paused = None;
+            self.mode = IslandMode::Transient;
+            self.sync_mode_and_targets();
+        }
+        self.pending_task_mutations
+            .push(TaskMutation::Add(reminder));
+        true
+    }
+
+    /// A reminder rings again: its earlier alert and history card go.
+    pub fn forget_reminder(&mut self, task: i64, now: Instant) {
+        let rang = self.recent_notifications.iter();
+        let ids: Vec<i64> = rang
+            .filter(|n| n.task == Some(task))
+            .map(|n| n.id)
+            .collect();
+        for id in ids {
+            self.handle_hit_action(HitAction::DismissNotification(id), now);
+        }
+    }
+
+    pub fn set_tasks(&mut self, tasks: Vec<TaskItem>) {
+        self.task_scroll = self.task_scroll.min(tasks.len().saturating_sub(TASK_ROWS));
+        self.tasks = tasks;
+    }
+
+    /// When the reminder being written would ring.
+    pub fn task_input_when(&self) -> Option<String> {
+        let now = crate::clock::now().naive_local();
+        let reminder = Reminder::parse(&self.task_input, now);
+        reminder
+            .due
+            .map(|due| when_label(due, reminder.repeat, now))
     }
 
     /// Freezes a notification alert's countdown while hovered and resumes it, with at
@@ -1803,6 +1949,7 @@ impl IslandState {
     fn sync_mode_and_targets(&mut self) {
         self.raise_waiting();
         if self.mode != IslandMode::Expanded {
+            self.quick_add = false;
             self.notif_open = None;
         }
         self.sync_notification_pause();
@@ -1887,6 +2034,7 @@ impl IslandState {
                 self.hovered = false;
                 self.island_dodge.set_hovered(false, now);
                 self.hover_since = None;
+                self.snoozing = None;
                 if changed {
                     self.sync_mode_and_targets();
                 }
@@ -1987,10 +2135,11 @@ impl IslandState {
                     self.sync_mode_and_targets();
                     return true;
                 }
-                if self.task_input_focused {
+                if self.task_input_focused && !self.quick_add {
                     self.task_input_focused = false;
                     return true;
                 }
+                self.task_input_focused = false;
                 if self.mode == IslandMode::Expanded {
                     self.mode = IslandMode::Idle;
                     self.sync_mode_and_targets();
@@ -2010,7 +2159,7 @@ impl IslandState {
                     && self.task_input_focused
                 {
                     let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
-                    if !filtered.is_empty() && self.task_input.chars().count() < 60 {
+                    if !filtered.is_empty() && self.task_input.chars().count() < MAX_TASK_CHARS {
                         self.task_input.push_str(&filtered);
                         return true;
                     }
@@ -2051,12 +2200,15 @@ impl IslandState {
                     && self.active_tab == ExpandedTab::Tasks
                     && self.task_input_focused
                 {
-                    let title = self.task_input.trim().to_string();
-                    if !title.is_empty() {
-                        self.task_input.clear();
-                        self.pending_task_mutations.push(TaskMutation::Add(title));
+                    let text = std::mem::take(&mut self.task_input);
+                    if self.quick_add {
+                        self.task_input_focused = false;
+                        self.mode = IslandMode::Idle;
+                        self.sync_mode_and_targets();
+                        self.add_reminder(&text, true, now);
                         return true;
                     }
+                    return self.add_reminder(&text, false, now);
                 }
                 false
             }
@@ -2071,6 +2223,7 @@ impl IslandState {
                 true
             }
             IslandCommand::SelectTab(tab) => {
+                self.quick_add = false;
                 let was_open = self.notif_open.take().is_some();
                 if self.active_tab != tab {
                     self.prev_tab = self.active_tab;
@@ -2089,8 +2242,30 @@ impl IslandState {
                     was_open
                 }
             }
+            IslandCommand::QuickAdd => {
+                let open = self.mode == IslandMode::Expanded && self.task_input_focused;
+                if open && self.active_tab == ExpandedTab::Tasks {
+                    self.task_input_focused = false;
+                    self.mode = IslandMode::Idle;
+                } else {
+                    self.apply(IslandCommand::SelectTab(ExpandedTab::Tasks), now);
+                    self.mode = IslandMode::Expanded;
+                    self.task_input_focused = true;
+                    self.quick_add = true;
+                }
+                self.sync_mode_and_targets();
+                true
+            }
+            IslandCommand::AddReminder(text) => {
+                // Open on something else: saved without covering it.
+                let toast = self.mode != IslandMode::Expanded
+                    && self.reply.is_none()
+                    && !self.permission_visible();
+                self.add_reminder(&text, toast, now)
+            }
             IslandCommand::OpenTab(tab) => {
                 self.task_input_focused = false;
+                self.quick_add = false;
                 if self.mode == IslandMode::Expanded && self.active_tab == tab {
                     self.mode = IslandMode::Idle;
                 } else {
@@ -2399,10 +2574,20 @@ impl IslandState {
                 changed
             }
             IslandCommand::Scroll(dy) => {
-                if self.mode != IslandMode::Expanded
-                    || self.active_tab != ExpandedTab::Notifications
-                    || dy == 0.0
-                {
+                if self.mode != IslandMode::Expanded || dy == 0.0 {
+                    return false;
+                }
+                if self.active_tab == ExpandedTab::Tasks {
+                    let before = self.task_scroll;
+                    let max = self.tasks.len().saturating_sub(TASK_ROWS);
+                    self.task_scroll = if dy > 0.0 {
+                        (before + 1).min(max)
+                    } else {
+                        before.min(max).saturating_sub(1)
+                    };
+                    return self.task_scroll != before;
+                }
+                if self.active_tab != ExpandedTab::Notifications {
                     return false;
                 }
                 let max = self.notif_scroll_max();
@@ -2424,7 +2609,7 @@ impl IslandState {
                 }
             }
             IslandCommand::SetTasks(tasks) => {
-                self.tasks = tasks;
+                self.set_tasks(tasks);
                 self.mode == IslandMode::Expanded && self.active_tab == ExpandedTab::Tasks
             }
             IslandCommand::CalendarStepMonth(delta) => {
@@ -2633,10 +2818,51 @@ impl IslandState {
                 self.drop_permission(id);
                 true
             }
+            HitAction::SnoozeMenu(id) => {
+                self.snoozing = (self.snoozing != Some(id)).then_some(id);
+                self.sync_mode_and_targets();
+                true
+            }
+            HitAction::Snooze(id, time) => {
+                let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
+                    return false;
+                };
+                self.pending_snoozes.push((record.clone(), time));
+                self.snoozing = None;
+                let at = crate::clock::now().naive_local();
+                let toast = TransientEvent::Info {
+                    title: "Pospuesta".to_string(),
+                    failed: false,
+                    subtitle: format!("Vuelve: {}", crate::when::moment_label(time.until(at), at)),
+                };
+                if self.mode == IslandMode::Expanded {
+                    self.drop_alert(id);
+                } else {
+                    self.close_after_notification_action(id);
+                    self.transient = Some((toast, now + Duration::from_millis(1800)));
+                    self.mode = IslandMode::Transient;
+                    self.sync_mode_and_targets();
+                }
+                true
+            }
+            HitAction::ReminderDone(id) => {
+                let record = self.recent_notifications.iter().find(|n| n.id == id);
+                let Some(task) = record.and_then(|r| r.task) else {
+                    return false;
+                };
+                self.pending_task_mutations
+                    .push(TaskMutation::Complete(task));
+                self.handle_hit_action(HitAction::DismissNotification(id), now)
+            }
             HitAction::FocusNotification(id) => {
                 let Some(record) = self.recent_notifications.iter().find(|n| n.id == id) else {
                     return false;
                 };
+                if record.task.is_some() {
+                    self.drop_alert(id);
+                    self.mode = IslandMode::Idle;
+                    return self.apply(IslandCommand::OpenTab(ExpandedTab::Tasks), now);
+                }
                 // A download: show where it is.
                 if record.desktop_entry.is_none()
                     && record.server_id.is_none()
@@ -2791,11 +3017,13 @@ impl IslandState {
             }
             HitAction::ToggleTask(id) => {
                 self.task_input_focused = false;
+                self.drop_reminder_alert(id);
                 self.pending_task_mutations.push(TaskMutation::Toggle(id));
                 true
             }
             HitAction::DeleteTask(id) => {
                 self.task_input_focused = false;
+                self.drop_reminder_alert(id);
                 self.pending_task_mutations.push(TaskMutation::Delete(id));
                 true
             }
@@ -3825,5 +4053,68 @@ mod tests {
         assert_eq!(labels(&r), ["Copiar", "Editar", "Carpeta", "Borrar"]);
         r.urls = vec!["file:///x/c.zip".into()];
         assert_eq!(labels(&r), ["Copiar", "Abrir", "Carpeta"]);
+    }
+
+    #[test]
+    fn quick_add_saves_closes_and_says_when() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        assert!(st.apply(IslandCommand::QuickAdd, t0));
+        assert!(st.task_input_focused && st.active_tab == ExpandedTab::Tasks);
+        st.apply(IslandCommand::TextInput("agua cada 2 horas".into()), t0);
+        assert!(st.task_input_when().is_some());
+        st.apply(IslandCommand::SubmitInput, t0);
+        assert!(matches!(
+            &st.pending_task_mutations[..],
+            [TaskMutation::Add(r)] if r.title == "agua" && r.repeat.is_some()
+        ));
+        assert!(st.mode == IslandMode::Transient && !st.task_input_focused);
+        // Again closes it, and one Esc is enough.
+        for close in [IslandCommand::QuickAdd, IslandCommand::Escape] {
+            st.apply(IslandCommand::QuickAdd, t0);
+            assert!(st.mode == IslandMode::Expanded);
+            st.apply(close, t0);
+            assert!(st.mode != IslandMode::Expanded && !st.task_input_focused);
+        }
+    }
+
+    #[test]
+    fn a_reminder_stays_until_handled() {
+        let mut st = test_state();
+        st.dnd = true;
+        let t0 = Instant::now();
+        let rang = NotificationRecord {
+            task: Some(9),
+            ..urgent(1)
+        };
+        st.apply(IslandCommand::PushNotification(rang.clone()), t0);
+        assert_eq!(alert_id(&st), Some(1));
+        let labels: Vec<String> = st.buttons_of(&rang).into_iter().map(|b| b.label).collect();
+        assert_eq!(labels, ["Hecho", "10 min", "1 h", "Mañana"]);
+        st.handle_hit_action(HitAction::Snooze(1, Snooze::Hour), t0);
+        assert_eq!(st.pending_snoozes.len(), 1);
+        assert_ne!(alert_id(&st), Some(1));
+
+        st.apply(
+            IslandCommand::PushNotification(NotificationRecord { id: 2, ..rang }),
+            t0,
+        );
+        st.handle_hit_action(HitAction::ReminderDone(2), t0);
+        assert_eq!(st.pending_task_mutations, [TaskMutation::Complete(9)]);
+        assert_ne!(alert_id(&st), Some(2));
+    }
+
+    #[test]
+    fn any_notification_can_be_put_off() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        st.apply(IslandCommand::PushNotification(note(1, "Chat")), t0);
+        let (x, y) = pill_center(&st);
+        st.apply(IslandCommand::PointerEnter(x, y), t0);
+        assert!(st.transient_buttons().is_empty());
+        st.handle_hit_action(HitAction::SnoozeMenu(1), t0);
+        assert_eq!(st.transient_buttons().len(), 3);
+        st.apply(IslandCommand::PointerLeave, t0);
+        assert!(st.snoozing.is_none());
     }
 }
