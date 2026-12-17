@@ -237,6 +237,8 @@ pub struct NotificationsConfig {
     pub downloads: bool,
     /// Tell when an app in the background uses too much CPU or memory.
     pub heavy_apps: bool,
+    /// Keep alerts quiet while an app uses the microphone or the camera.
+    pub quiet_in_meetings: bool,
 }
 
 impl Default for NotificationsConfig {
@@ -246,6 +248,7 @@ impl Default for NotificationsConfig {
             attention_exclude: Vec::new(),
             downloads: true,
             heavy_apps: true,
+            quiet_in_meetings: true,
         }
     }
 }
@@ -383,6 +386,7 @@ window_attention = true    # Avisar cuando una ventana pide atención (apps sin 
 attention_exclude = []     # app_id a ignorar, p. ej. ["org.kde.konsole"]
 downloads = true           # Avisar al terminar una descarga del navegador (se aplica al reiniciar isle)
 heavy_apps = true          # Avisar cuando una app en segundo plano usa demasiada CPU o memoria
+quiet_in_meetings = true   # Callar los avisos mientras una app usa el micrófono o la cámara
 
 [status_pill]
 enabled = true             # Píldora de estado arriba a la derecha (red, volumen, batería)

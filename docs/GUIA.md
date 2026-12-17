@@ -15,6 +15,9 @@ Todo lo que hace la isla y cómo se usa. En la terminal: `isle help` (o `isle he
 | Ver archivos recientes o guardados | `Meta+A` |
 | Llevar archivos de un sitio a otro | Arrastrarlos a la hora y sacarlos después con `Meta+A` |
 | Ir a la app de un aviso | Clic en el aviso |
+| Silenciar el micrófono en una llamada | Clic en el micrófono de la píldora |
+| Mandar algo al teléfono | Cursor sobre su tarjeta (portapapeles o archivos) → icono de teléfono |
+| Encontrar el teléfono | Control → clic en el icono del teléfono |
 | Bloquear, suspender, reiniciar o apagar | `Meta+S` → icono de apagado, abajo a la derecha |
 
 El portapapeles también puede abrirse con `Meta+V`: quítaselo antes a Plasma y añádelo a isle.
@@ -97,6 +100,37 @@ kwriteconfig6 --file freespacenotifierrc --group General --key minimumSpacePerce
 - Se guardan los últimos 50.
 - Si una app no manda avisos pero su ventana pide atención, también sale aquí.
 
+## Reuniones
+
+Cuando una app usa el micrófono o la cámara, la píldora dice cuál es y la isla se calla:
+
+- **Avisos:** se guardan sin salir. Al terminar verás cuántos llegaron («3 nuevas»). Los urgentes, los recordatorios y las llamadas del teléfono sí pasan.
+- **Micrófono:** el botón de la píldora lo silencia y lo reactiva. En rojo y tachado, nadie te oye. Silencia el micrófono del equipo, así que sigue en silencio al colgar hasta que lo reactives.
+- **Cámara:** sale en verde junto al micrófono.
+- **Agentes de IA:** mientras dure, sus permisos se contestan en la terminal.
+- OBS abierto no cuenta como reunión hasta que grabas.
+- Para que los avisos salgan también en reuniones: `quiet_in_meetings = false` en `[notifications]`.
+
+## Teléfono
+
+Funciona con **KDE Connect**: instálalo en el equipo y en el teléfono, y vincúlalos con los dos en la misma red. Si el teléfono no está conectado, sus botones no aparecen.
+
+| Quiero… | Hago… |
+| :--- | :--- |
+| Mandarle un texto | Copiarlo, `Meta+Mayús+V` y, en la tarjeta, el icono de teléfono. Queda en su portapapeles |
+| Mandarle un enlace | Igual. Se abre allí |
+| Mandarle una imagen o archivos | Igual, o desde `Meta+A` |
+| Hacerlo sonar | Control → clic en el icono del teléfono. Suena aunque esté en silencio |
+| Silenciar una llamada | **Silenciar llamada**, en el aviso que sale con el nombre o número. El aviso se va cuando deja de sonar |
+| Contestar un mensaje | Cursor sobre el aviso → **Responder**, escribir y `Enter` |
+| Pasar diapositivas | En el teléfono: KDE Connect → **Control de presentaciones** |
+| Pegar en el teléfono lo que copio aquí | Nada: KDE Connect lo comparte solo |
+| Pegar aquí lo que copio en el teléfono | En el teléfono: KDE Connect → **Enviar portapapeles** (Android no deja hacerlo solo) |
+
+**Permisos en el teléfono:** en KDE Connect, entra en el equipo y acepta los que pida: teléfono y contactos para las llamadas, y acceso a notificaciones para los mensajes.
+
+**Si no llegan los mensajes:** en Ajustes del sistema → KDE Connect → tu teléfono, activa **Recibir notificaciones**. Llegarán las de todas las apps; en el teléfono, en los ajustes de ese complemento, eliges cuáles.
+
 ## Recordatorios
 
 Escribe como hablas; a la derecha se ve qué entendió antes de guardar.
@@ -139,6 +173,7 @@ Con el cursor sobre una tarjeta salen sus botones:
 | Carpeta | Archivos | Mostrarlo en su carpeta |
 | QR | Textos de hasta 280 letras y enlaces | Mostrar un código para leerlo con el teléfono |
 | Aa | Imágenes | Copiar el texto, o el código QR, que haya en ella |
+| Teléfono | Todo, con el teléfono conectado | Enviárselo |
 | Papelera | Todo | Quitar esa tarjeta |
 
 - Un color copiado (`#22AAFF`, `rgb(34, 170, 255)`) se ve en la propia tarjeta.
@@ -165,7 +200,7 @@ sudo pacman -S tesseract tesseract-data-spa tesseract-data-eng zbar qrencode
 La bandeja solo recuerda dónde están: no copia ni mueve nada por su cuenta, y sigue ahí al reiniciar.
 
 - **Clic** en una tarjeta abre el archivo. **Arrastrarla** lo lleva a otra app; vale también para los recientes.
-- Con el cursor encima: guardar en la bandeja (o × para sacarlo), copiar y mostrar en su carpeta.
+- Con el cursor encima: guardar en la bandeja (o × para sacarlo), copiar, mostrar en su carpeta y enviar al teléfono.
 - Escribe para buscar por nombre. La papelera de arriba vacía la bandeja, sin borrar los archivos.
 
 
@@ -228,6 +263,7 @@ Para ponerle un atajo a cualquiera: Ajustes del sistema → Atajos → Añadir n
 | `[modules]` | Encender o apagar cada parte |
 | `[notifications] attention_exclude` | Apps cuyas ventanas no deben avisar |
 | `[notifications] heavy_apps` | Avisos de apps que gastan demasiado |
+| `[notifications] quiet_in_meetings` | Callar los avisos con el micrófono o la cámara en uso |
 | `[notifications] downloads` | Avisos de descargas (al reiniciar isle) |
 | `[status_pill] tray_hidden` | Iconos de apps que no quieres ver |
 | `[recorder] backend` | Con qué se graba |

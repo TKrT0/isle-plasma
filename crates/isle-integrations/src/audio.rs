@@ -27,6 +27,8 @@ pub enum AudioCommand {
     /// Makes this sink (by PulseAudio name) the default output.
     SetDefaultSink(String),
     ToggleMute,
+    /// Mutes or unmutes the microphones in use (the default one if none is).
+    ToggleMicMute,
 }
 
 #[derive(Clone)]
@@ -60,6 +62,10 @@ impl AudioController {
     pub fn toggle_mute(&self) {
         self.send_cmd(AudioCommand::ToggleMute);
     }
+
+    pub fn toggle_mic_mute(&self) {
+        self.send_cmd(AudioCommand::ToggleMicMute);
+    }
 }
 
 #[derive(Default)]
@@ -70,14 +76,49 @@ struct AudioSnapshot {
     default_source: String,
     initialized_volume: bool,
     last_volume: Option<(u8, bool)>,
-    initialized_mic_mute: bool,
     source_muted: bool,
-    all_streams_muted: bool,
     last_effective_mic_muted: Option<bool>,
     monitor_sources: HashSet<u32>,
     pending_monitor_sources: HashSet<u32>,
+    muted_sources: HashSet<u32>,
     last_mic_app: Option<String>,
-    pending_mic_streams: Vec<(String, bool)>,
+    mic_streams: Vec<MicStream>,
+    pending_mic_streams: Vec<MicStream>,
+}
+
+/// An app recording from a microphone.
+#[derive(Debug, Clone, PartialEq)]
+struct MicStream {
+    index: u32,
+    source: u32,
+    app: String,
+    /// Muted itself, whatever its source.
+    muted: bool,
+}
+
+impl AudioSnapshot {
+    /// What the apps in a call get, from the microphone each one really uses; without
+    /// any, the default microphone.
+    fn mic_muted(&self) -> bool {
+        if self.mic_streams.is_empty() {
+            return self.source_muted;
+        }
+        self.mic_streams.iter().all(|s| self.silent(s))
+    }
+
+    fn silent(&self, stream: &MicStream) -> bool {
+        stream.muted || self.muted_sources.contains(&stream.source)
+    }
+
+    /// The event to send if the microphone was just muted or unmuted.
+    fn mic_mute_change(&mut self) -> Option<SystemEvent> {
+        let muted = self.mic_muted();
+        let before = self.last_effective_mic_muted.replace(muted);
+        (before != Some(muted)).then_some(SystemEvent::MicMute {
+            muted,
+            show_osd: before.is_some(),
+        })
+    }
 }
 
 /// Starts an event-driven PipeWire-Pulse audio listener on a dedicated background thread.
@@ -353,8 +394,8 @@ fn query_server_and_devices(
             let state_src = Rc::clone(&state);
             let event_sink = sink.clone();
             let intro_streams_cb = Rc::clone(&intro_streams);
-            let default_found_muted = Rc::new(RefCell::new(None::<bool>));
-            let default_found_cb = Rc::clone(&default_found_muted);
+            let default_found_cb = RefCell::new(None::<bool>);
+            let muted_found = RefCell::new(HashSet::new());
 
             intro_sources.get_source_info_list(move |res| match res {
                 ListResult::Item(info) => {
@@ -366,8 +407,11 @@ fn query_server_and_devices(
                             .pending_monitor_sources
                             .insert(info.index);
                     }
+                    let muted = info.mute || info.volume.avg().0 == 0;
+                    if muted {
+                        muted_found.borrow_mut().insert(info.index);
+                    }
                     if name == default_src && !is_monitor {
-                        let muted = info.mute || info.volume.avg().0 == 0;
                         *default_found_cb.borrow_mut() = Some(muted);
                     }
                 }
@@ -377,25 +421,8 @@ fn query_server_and_devices(
                     if let Some(src_muted) = *default_found_cb.borrow() {
                         st.source_muted = src_muted;
                     }
-                    let effective_muted =
-                        st.source_muted || (st.last_mic_app.is_some() && st.all_streams_muted);
-                    let show_osd = st.initialized_mic_mute
-                        && st.last_effective_mic_muted != Some(effective_muted);
-                    let changed = st.last_effective_mic_muted != Some(effective_muted);
-                    st.initialized_mic_mute = true;
-                    st.last_effective_mic_muted = Some(effective_muted);
+                    st.muted_sources = std::mem::take(&mut *muted_found.borrow_mut());
                     drop(st);
-
-                    if changed {
-                        debug!(
-                            muted = effective_muted,
-                            show_osd, "pipewire microphone mute update"
-                        );
-                        event_sink(SystemEvent::MicMute {
-                            muted: effective_muted,
-                            show_osd,
-                        });
-                    }
 
                     // Re-scan active mic streams now that monitor_sources is fresh.
                     query_mic_streams_with_intro(
@@ -456,54 +483,36 @@ fn query_mic_streams_with_intro(
                 || lower.contains("cava");
 
             if !is_meter {
-                let stream_muted = info.mute || info.volume.avg().0 == 0;
-                state
-                    .borrow_mut()
-                    .pending_mic_streams
-                    .push((app_name, stream_muted));
+                state.borrow_mut().pending_mic_streams.push(MicStream {
+                    index: info.index,
+                    source: info.source,
+                    app: app_name,
+                    muted: info.mute || info.volume.avg().0 == 0,
+                });
             }
         }
         ListResult::End => {
             let mut st = state.borrow_mut();
+            st.mic_streams = std::mem::take(&mut st.pending_mic_streams);
             // Prefer showing an actively unmuted mic app first; if all streams are muted, keep first app
-            let active = st
-                .pending_mic_streams
-                .iter()
-                .find(|(_, muted)| !muted)
-                .or_else(|| st.pending_mic_streams.first())
-                .map(|(name, _)| name.clone());
-            let all_muted = !st.pending_mic_streams.is_empty()
-                && st.pending_mic_streams.iter().all(|(_, m)| *m);
-            st.all_streams_muted = all_muted;
-
+            let heard = st.mic_streams.iter().find(|s| !st.silent(s));
+            let active = heard
+                .or_else(|| st.mic_streams.first())
+                .map(|s| s.app.clone());
             let app_changed = st.last_mic_app != active;
             if app_changed {
                 st.last_mic_app = active.clone();
             }
-
-            let effective_muted =
-                st.source_muted || (st.last_mic_app.is_some() && st.all_streams_muted);
-            let mute_changed = st.last_effective_mic_muted != Some(effective_muted);
-            let show_mute_osd = st.initialized_mic_mute && mute_changed;
-            if mute_changed {
-                st.last_effective_mic_muted = Some(effective_muted);
-            }
+            let mute_change = st.mic_mute_change();
             drop(st);
 
             if app_changed {
                 debug!(?active, "active microphone state changed");
                 sink(SystemEvent::MicActive(active));
             }
-            if mute_changed {
-                debug!(
-                    muted = effective_muted,
-                    show_osd = show_mute_osd,
-                    "microphone stream mute state changed"
-                );
-                sink(SystemEvent::MicMute {
-                    muted: effective_muted,
-                    show_osd: show_mute_osd,
-                });
+            if let Some(event) = mute_change {
+                debug!(?event, "microphone mute state changed");
+                sink(event);
             }
         }
         ListResult::Error => {}
@@ -525,6 +534,20 @@ fn apply_audio_command(
             }
             let next_mute = !state.borrow().last_volume.map(|(_, m)| m).unwrap_or(false);
             intro.set_sink_mute_by_name(&sink_name, next_mute, None);
+        }
+        AudioCommand::ToggleMicMute => {
+            let st = state.borrow();
+            let mute = !st.mic_muted();
+            if st.mic_streams.is_empty() && !st.default_source.is_empty() {
+                intro.set_source_mute_by_name(&st.default_source, mute, None);
+            }
+            for stream in &st.mic_streams {
+                intro.set_source_mute_by_index(stream.source, mute, None);
+                // Never mute the stream itself: PipeWire would remember it for the next call.
+                if !mute && stream.muted {
+                    intro.set_source_output_mute(stream.index, false, None);
+                }
+            }
         }
         AudioCommand::AdjustVolume(delta) => {
             let sink_name = state.borrow().default_sink.clone();
@@ -582,5 +605,39 @@ fn apply_audio_command(
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mute_follows_the_microphone_in_use() {
+        let stream = |source, muted| MicStream {
+            index: 1,
+            source,
+            app: "Firefox".into(),
+            muted,
+        };
+        let osd = |change| match change {
+            Some(SystemEvent::MicMute { muted, show_osd }) => Some((muted, show_osd)),
+            _ => None,
+        };
+        // The default microphone is muted, but the call uses another one.
+        let mut st = AudioSnapshot {
+            source_muted: true,
+            muted_sources: HashSet::from([1]),
+            ..Default::default()
+        };
+        assert_eq!(osd(st.mic_mute_change()), Some((true, false)));
+        st.mic_streams = vec![stream(2, false)];
+        assert_eq!(osd(st.mic_mute_change()), Some((false, true)));
+        assert_eq!(osd(st.mic_mute_change()), None);
+        // One app still hears.
+        st.mic_streams = vec![stream(1, false), stream(2, false)];
+        assert!(!st.mic_muted());
+        st.mic_streams = vec![stream(1, false), stream(2, true)];
+        assert!(st.mic_muted());
     }
 }

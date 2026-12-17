@@ -20,7 +20,8 @@ pub use config::{
 };
 pub use control::{
     AudioOutput, BluetoothStatus, ControlAction, ControlTile, Gadget, GadgetKind, Job, JobOp,
-    NightLightStatus, PhoneStatus, PowerProfile, PowerProfileStatus, SessionOp, Slider, UsbDrive,
+    NightLightStatus, PhoneOp, PhoneStatus, PowerProfile, PowerProfileStatus, SessionOp, Slider,
+    UsbDrive,
 };
 pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};
 pub use motion::{CubicBezier, Spring1D};

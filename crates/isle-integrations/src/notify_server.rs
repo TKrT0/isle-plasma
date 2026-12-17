@@ -291,6 +291,9 @@ impl Server {
             hint_str(&hints, "x-kde-reply-placeholder-text")
                 .unwrap_or_else(|| "Escribe una respuesta…".to_string())
         });
+        // KDE Connect closes it when the phone stops ringing.
+        let call = hint_str(&hints, "x-kde-appname").as_deref() == Some("kdeconnect")
+            && hint_str(&hints, "x-kde-eventId").as_deref() == Some("callReceived");
         let record = NotificationRecord {
             app,
             summary,
@@ -299,7 +302,8 @@ impl Server {
             urls,
             actions,
             server_id: Some(id),
-            urgent: hints.get("urgency").and_then(|v| u8::try_from(v).ok()) == Some(2),
+            urgent: call || hints.get("urgency").and_then(|v| u8::try_from(v).ok()) == Some(2),
+            call,
             timeout: alert_timeout(expire_timeout),
             progress: hints.contains_key("value"),
             link,

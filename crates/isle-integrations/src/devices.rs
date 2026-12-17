@@ -4,7 +4,7 @@
 use crate::control::{get_prop, owner_rule, prop, subscribe};
 use crate::events::{EventSink, SystemEvent};
 use futures_util::{FutureExt, StreamExt};
-use isle_core::{Gadget, GadgetKind, NotificationRecord, PhoneStatus, UsbDrive};
+use isle_core::{Gadget, GadgetKind, NotificationRecord, PhoneOp, PhoneStatus, UsbDrive};
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
@@ -208,12 +208,46 @@ async fn read_phone(conn: Connection) -> Option<PhoneStatus> {
         .await
         .unwrap_or_else(|| "Móvil".into());
         return Some(PhoneStatus {
+            id,
             name,
             percent: charge.clamp(0, 100) as u8,
             charging,
         });
     }
     None
+}
+
+/// Carries out `op`; KDE Connect shows the progress of files itself.
+pub(crate) async fn phone_request(conn: &Connection, id: &str, op: &PhoneOp) -> zbus::Result<()> {
+    let call = async |plugin: &str, method: &str, text: Option<&str>| {
+        let path = format!("/modules/kdeconnect/devices/{id}/{plugin}");
+        let iface = format!("org.kde.kdeconnect.device.{plugin}");
+        let (dest, iface) = (Some(KDECONNECT), Some(iface.as_str()));
+        match text {
+            Some(text) => {
+                conn.call_method(dest, path.as_str(), iface, method, &(text,))
+                    .await
+            }
+            None => {
+                conn.call_method(dest, path.as_str(), iface, method, &())
+                    .await
+            }
+        }
+    };
+    match op {
+        PhoneOp::Ring => {
+            call("findmyphone", "ring", None).await?;
+        }
+        PhoneOp::Text(text) => {
+            call("share", "shareText", Some(text)).await?;
+        }
+        PhoneOp::Urls(urls) => {
+            for url in urls {
+                call("share", "shareUrl", Some(url)).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 // ── Headphones, mice… (UPower) ──
@@ -489,9 +523,9 @@ pub async fn watch_camera(sink: EventSink) {
     loop {
         let in_use = tokio::task::spawn_blocking(camera_in_use)
             .await
-            .unwrap_or(false);
-        if last != Some(in_use) {
-            sink(SystemEvent::CameraInUse(in_use));
+            .unwrap_or(None);
+        if last.as_ref() != Some(&in_use) {
+            sink(SystemEvent::CameraInUse(in_use.clone()));
             last = Some(in_use);
         }
         // Wait for an open/close on a camera; new nodes in /dev only add a watch.
@@ -514,11 +548,13 @@ pub async fn watch_camera(sink: EventSink) {
     }
 }
 
-fn camera_in_use() -> bool {
+/// Program with a camera open; OBS only if nobody else has one, as it keeps it all the time.
+fn camera_in_use() -> Option<String> {
     let me = std::process::id().to_string();
     let Ok(procs) = std::fs::read_dir("/proc") else {
-        return false;
+        return None;
     };
+    let mut found = None;
     for proc in procs.flatten() {
         let name = proc.file_name();
         let name = name.to_string_lossy();
@@ -532,11 +568,17 @@ fn camera_in_use() -> bool {
             if std::fs::read_link(fd.path())
                 .is_ok_and(|t| t.to_string_lossy().starts_with("/dev/video"))
             {
-                return true;
+                let comm = std::fs::read_to_string(proc.path().join("comm")).unwrap_or_default();
+                let comm = comm.trim().to_string();
+                if comm != "obs" {
+                    return Some(comm);
+                }
+                found = Some(comm);
+                break;
             }
         }
     }
-    false
+    found
 }
 
 #[cfg(test)]

@@ -250,88 +250,8 @@ impl Renderer {
             return;
         }
 
-        if let Some(app) = state.visible_mic_active().map(str::to_string) {
-            if state.mic_muted {
-                // Muted microphone: calm red indicator + crossed mic icon + dimmed app + Mute badge
-                draw_circle(
-                    pixmap,
-                    (pill.x + 16.0) * scale,
-                    cy * scale,
-                    3.2 * scale,
-                    theme.negative.with_alpha(0.92 * alpha),
-                );
-                self.draw_cached_icon(
-                    pixmap,
-                    CachedIconId::MicMuted,
-                    (pill.x + 30.0) * scale,
-                    cy * scale,
-                    12.5 * scale,
-                    theme.negative.with_alpha(0.96 * alpha),
-                );
-                self.draw_text(
-                    pixmap,
-                    &truncate(&app, 10),
-                    pill.x + 42.0,
-                    cy - 6.8,
-                    11.5,
-                    true,
-                    theme.text_secondary.with_alpha(0.86 * alpha),
-                    scale,
-                );
-                let pill_w = 42.0;
-                let pill_x = pill.x + pill.width - pill_w - 10.0 - charging_pad;
-                if let Some(badge) = rounded_rect_path(
-                    pill_x * scale,
-                    (cy - 8.5) * scale,
-                    pill_w * scale,
-                    17.0 * scale,
-                    8.5 * scale,
-                ) {
-                    fill_path(pixmap, &badge, theme.negative.with_alpha(0.22 * alpha));
-                }
-                self.draw_text(
-                    pixmap,
-                    "Mudo",
-                    pill_x + 7.5,
-                    cy - 6.2,
-                    10.2,
-                    true,
-                    theme.negative.with_alpha(0.98 * alpha),
-                    scale,
-                );
-            } else {
-                // Live microphone: softly breathing orange privacy dot + mic icon + app name
-                draw_breathing_dot(
-                    pixmap,
-                    pill.x + 16.0,
-                    cy,
-                    3.5,
-                    theme.reminders_orange,
-                    state.anim_time,
-                    2.0,
-                    alpha,
-                    scale,
-                    state.pulse_amp(),
-                );
-                self.draw_cached_icon(
-                    pixmap,
-                    CachedIconId::Mic,
-                    (pill.x + 30.0) * scale,
-                    cy * scale,
-                    12.5 * scale,
-                    theme.text_primary.with_alpha(0.92 * alpha),
-                );
-                self.draw_text(
-                    pixmap,
-                    &truncate(&app, 14),
-                    pill.x + 42.0,
-                    cy - 6.8,
-                    11.5,
-                    true,
-                    theme.text_primary.with_alpha(alpha),
-                    scale,
-                );
-            }
+        if state.in_meeting() {
+            self.draw_meeting(pixmap, state, hits, pill, charging_pad, alpha, scale);
             return;
         }
 
@@ -375,6 +295,113 @@ impl Renderer {
             theme.text_secondary.with_alpha(0.84 * alpha),
             scale,
         );
+    }
+
+    /// An app uses the microphone or the camera: which one, and a button to mute.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_meeting(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        pill: PillRect,
+        right_pad: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let cy = pill.y + pill.height * 0.5;
+        let mic = state.visible_mic_active();
+        let muted = mic.is_some() && state.mic_muted;
+        let dot = match mic {
+            Some(_) if muted => theme.negative,
+            Some(_) => theme.reminders_orange,
+            None => theme.signal_green,
+        };
+        draw_breathing_dot(
+            pixmap,
+            pill.x + 16.0,
+            cy,
+            3.5,
+            dot,
+            state.anim_time,
+            2.0,
+            alpha,
+            scale,
+            if mic.is_some() && !muted {
+                state.pulse_amp()
+            } else {
+                0.0
+            },
+        );
+        let color = if muted {
+            theme.text_secondary
+        } else {
+            theme.text_primary
+        };
+        self.draw_text(
+            pixmap,
+            &truncate(mic.unwrap_or("Cámara en uso"), 15),
+            pill.x + 28.0,
+            cy - 6.8,
+            11.5,
+            true,
+            color.with_alpha(alpha),
+            scale,
+        );
+
+        let d = 20.0;
+        let mut right = pill.x + pill.width - 8.0 - right_pad;
+        if mic.is_some() {
+            let x = right - d;
+            let target = HitTarget {
+                x: x - 2.0,
+                y: cy - d * 0.5 - 2.0,
+                width: d + 4.0,
+                height: d + 4.0,
+                action: HitAction::ToggleMicMute,
+            };
+            let hot = state
+                .pointer_pos
+                .is_some_and(|(px, py)| target.contains(px, py));
+            if muted {
+                let strength = if hot { 0.44 } else { 0.28 };
+                draw_circle(
+                    pixmap,
+                    (x + d * 0.5) * scale,
+                    cy * scale,
+                    d * 0.5 * scale,
+                    theme.negative.with_alpha(strength * alpha),
+                );
+            } else {
+                draw_frosted_button(pixmap, x, cy - d * 0.5, d, d, hot, theme, alpha, scale);
+            }
+            let (icon, color) = if muted {
+                (CachedIconId::MicMuted, theme.negative)
+            } else {
+                (CachedIconId::Mic, theme.text_primary)
+            };
+            self.draw_cached_icon(
+                pixmap,
+                icon,
+                (x + d * 0.5) * scale,
+                cy * scale,
+                12.0 * scale,
+                color.with_alpha(0.96 * alpha),
+            );
+            hits.targets.push(target);
+            right = x - 6.0;
+        }
+        if state.camera_live() {
+            self.draw_cached_icon(
+                pixmap,
+                CachedIconId::Camera,
+                (right - 7.0) * scale,
+                cy * scale,
+                13.0 * scale,
+                theme.signal_green.with_alpha(0.95 * alpha),
+            );
+        }
     }
 
     /// A file copy: ring, file, percent, and the buttons its app allows.

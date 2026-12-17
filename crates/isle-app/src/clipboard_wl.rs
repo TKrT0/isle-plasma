@@ -1,4 +1,4 @@
-use isle_core::{ClipboardEntry, ClipboardKind, Flavor};
+use isle_core::{ClipboardEntry, ClipboardKind, Flavor, PhoneOp};
 use isle_integrations::AsyncPipeIo;
 use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
@@ -74,6 +74,57 @@ impl CapturedClip {
 fn plain_text(payloads: &[(String, Arc<Vec<u8>>)]) -> Option<std::borrow::Cow<'_, str>> {
     let (_, bytes) = payloads.iter().find(|(m, _)| m.starts_with("text/plain"))?;
     Some(String::from_utf8_lossy(bytes))
+}
+
+/// How to send a clip to the phone: files and links as such, the rest as text. A picture
+/// becomes a file first.
+pub fn phone_op(clip: &StoredClip) -> Result<PhoneOp, String> {
+    let text = clip.text().unwrap_or_default();
+    match clip.kind {
+        ClipboardKind::Files => {
+            let list = clip.payloads.iter().find(|(m, _)| m == "text/uri-list");
+            let list = list.map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+            let urls: Vec<String> = list
+                .iter()
+                .flat_map(|l| l.lines().map(str::trim))
+                .filter(|l| l.starts_with("file://"))
+                .map(String::from)
+                .collect();
+            if urls.is_empty() {
+                return Err("No hay ningún archivo".into());
+            }
+            Ok(PhoneOp::Urls(urls))
+        }
+        ClipboardKind::Image => {
+            let picture = clip.payloads.iter().find(|(m, _)| m.starts_with("image/"));
+            let (mime, data) = picture.ok_or("La imagen ya no está")?;
+            let path = picture_file(mime, data).map_err(|err| err.to_string())?;
+            let url = isle_core::path_file_url(&path.to_string_lossy());
+            Ok(PhoneOp::Urls(vec![url]))
+        }
+        ClipboardKind::Text if clip.flavor == Flavor::Link => {
+            Ok(PhoneOp::Urls(vec![text.trim().to_string()]))
+        }
+        ClipboardKind::Text => Ok(PhoneOp::Text(text.into_owned())),
+    }
+}
+
+/// Writes it to the session's private folder, gone at logout; only the last one is kept.
+fn picture_file(mime: &str, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let run = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| std::io::Error::other("Sin XDG_RUNTIME_DIR"))?;
+    let dir = std::path::Path::new(&run).join("isle-phone");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir)?;
+    let ext = match mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        _ => "png",
+    };
+    let name = isle_core::clock::now().format("Imagen %Y-%m-%d %H.%M.%S");
+    let path = dir.join(format!("{name}.{ext}"));
+    std::fs::write(&path, data)?;
+    Ok(path)
 }
 
 pub struct WaylandClipboardStore {
@@ -553,6 +604,25 @@ mod tests {
         assert_eq!(
             format_image_preview("image/png", &fake_png),
             "Imagen PNG · 1920×1080"
+        );
+    }
+
+    #[test]
+    fn clips_go_to_the_phone_as_what_they_are() {
+        let sent = |clip| phone_op(&StoredClip::new(1, clip));
+        let link = "https://kde.org/a?b=1";
+        assert_eq!(
+            sent(text_clip(link).unwrap()),
+            Ok(PhoneOp::Urls(vec![link.into()]))
+        );
+        assert_eq!(
+            sent(text_clip("  dos\nlíneas ").unwrap()),
+            Ok(PhoneOp::Text("  dos\nlíneas ".into()))
+        );
+        let two = ["file:///a%20b.pdf", "file:///c"];
+        assert_eq!(
+            sent(file_clip(&two.join("\r\n"), None).unwrap()),
+            Ok(PhoneOp::Urls(two.map(String::from).to_vec()))
         );
     }
 

@@ -521,6 +521,7 @@ impl Renderer {
             let ops = pin
                 .into_iter()
                 .chain(entry.ops().iter().copied())
+                .chain((entry.full && state.phone.is_some()).then_some(ClipOp::Phone))
                 .chain([ClipOp::Delete]);
             let buttons = ops.map(|op| {
                 let icon = match op {
@@ -531,6 +532,7 @@ impl Renderer {
                     ClipOp::Open => CachedIconId::OpenOut,
                     ClipOp::Qr => CachedIconId::Qr,
                     ClipOp::Scan => CachedIconId::TextAa,
+                    ClipOp::Phone => CachedIconId::Phone,
                 };
                 (icon, HitAction::Clip(entry.index, op))
             });
@@ -558,8 +560,15 @@ impl Renderer {
         scale: f32,
     ) {
         let theme = &state.theme;
-        for (i, (icon, action)) in buttons.enumerate() {
-            let (x, y, size) = (cx + 8.0 + i as f32 * 27.0, cy + CARD_H - 31.0, 24.0);
+        let buttons: Vec<_> = buttons.collect();
+        // Five only fit closer together.
+        let (step, size) = if buttons.len() > 4 {
+            (24.0, 22.0)
+        } else {
+            (27.0, 24.0)
+        };
+        for (i, (icon, action)) in buttons.into_iter().enumerate() {
+            let (x, y) = (cx + 8.0 + i as f32 * step, cy + CARD_H - 31.0);
             let hot = over(state.pointer_pos, x, y, size, size);
             draw_frosted_button(pixmap, x, y, size, size, hot, theme, alpha, scale);
             self.draw_cached_icon(
@@ -648,8 +657,10 @@ impl Renderer {
                 (CachedIconId::Clipboard, FileCardOp::Copy),
                 (CachedIconId::Folder, FileCardOp::Folder),
             ];
+            let phone = state.phone.is_some();
             let buttons = buttons
                 .into_iter()
+                .chain(phone.then_some((CachedIconId::Phone, FileCardOp::Phone)))
                 .map(|(icon, op)| (icon, HitAction::File(index, op)));
             self.draw_card_buttons(pixmap, state, buttons, hits, (cx, cy), alpha, scale);
         }

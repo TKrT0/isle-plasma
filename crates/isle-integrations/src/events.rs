@@ -18,7 +18,8 @@ pub enum SystemEvent {
     /// Minutes to empty (discharging) or to full (charging).
     BatteryTime(Option<u32>),
     Usb(Vec<UsbDrive>),
-    CameraInUse(bool),
+    /// Program that has a camera open.
+    CameraInUse(Option<String>),
     /// KDE activities as (id, name) and the current activity id.
     Activities {
         list: Vec<(String, String)>,

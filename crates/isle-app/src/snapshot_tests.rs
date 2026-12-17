@@ -312,6 +312,15 @@ fn snapshot_mic_active() {
     let (mut st, t0) = frozen_state();
     st.apply(IslandCommand::SetMicActive(Some("Discord".into())), t0);
     assert_snapshot("mic", &render(&mut st, t0, 1.0));
+    st.apply(IslandCommand::SetCamera(Some("firefox".into())), t0);
+    let muted = IslandCommand::UpdateMicMute {
+        muted: true,
+        show_osd: false,
+    };
+    st.apply(muted, t0);
+    assert_snapshot("mic-muted-camera", &render(&mut st, t0, 1.0));
+    st.apply(IslandCommand::SetMicActive(None), t0);
+    assert_snapshot("camera", &render(&mut st, t0, 1.0));
 }
 
 #[test]
@@ -671,6 +680,50 @@ fn snapshot_expanded_header_busy() {
     // Longest tab label: the date gives way so nothing overlaps the tabs.
     st.apply(IslandCommand::SelectTab(ExpandedTab::Notifications), t0);
     assert_snapshot("expanded-header-busy-long-tab", &render(&mut st, t0, 1.0));
+}
+
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_phone() {
+    let (mut st, t0) = frozen_state();
+    let call = isle_core::NotificationRecord {
+        id: 1,
+        app: "KDE Connect".into(),
+        summary: "Galaxy S24 FE".into(),
+        body: "Llamada entrante desde Mamá".into(),
+        actions: vec![("1".into(), "Silenciar llamada".into())],
+        server_id: Some(3),
+        urgent: true,
+        call: true,
+        ..Default::default()
+    };
+    st.apply(IslandCommand::PushNotification(call), t0);
+    assert_snapshot("phone-call", &render(&mut st, t0, 1.0));
+
+    let (mut st, t0) = frozen_state();
+    st.phone = Some(isle_core::PhoneStatus {
+        id: "x".into(),
+        name: "Galaxy S24 FE".into(),
+        percent: 78,
+        charging: false,
+    });
+    st.apply(IslandCommand::OpenTab(ExpandedTab::Control), t0);
+    let _ = render(&mut st, t0, 1.0);
+    let mut ring = st.hit_targets.iter().copied();
+    let ring = ring
+        .find(|t| t.action == isle_core::state::HitAction::RingPhone)
+        .unwrap();
+    st.apply(IslandCommand::PointerMove(ring.x + 5.0, ring.y + 5.0), t0);
+    assert_snapshot("phone-ring", &render(&mut st, t0, 1.0));
+
+    st.apply(IslandCommand::OpenTab(ExpandedTab::Clipboard), t0);
+    st.apply(IslandCommand::UpdateClipboard(clips()), t0);
+    st.apply(IslandCommand::TextInput("kde".into()), t0);
+    let _ = render(&mut st, t0, 1.0);
+    let pill = st.current_pill();
+    let over = IslandCommand::PointerMove(pill.x + 60.0, pill.y + 120.0);
+    st.apply(over, t0);
+    assert_snapshot("phone-send", &render(&mut st, t0, 1.0));
 }
 
 #[test]

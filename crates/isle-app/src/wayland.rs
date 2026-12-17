@@ -801,7 +801,7 @@ impl IsleApp {
                 self.redraw_status_if_changed(qh);
             }
             SystemEvent::CameraInUse(in_use) => {
-                self.state.camera_in_use = in_use;
+                self.apply_command(IslandCommand::SetCamera(in_use), qh);
                 self.redraw_status_if_changed(qh);
             }
             SystemEvent::BatteryTime(minutes) => {
@@ -1489,6 +1489,7 @@ impl IsleApp {
             ControlAction::AdjustVolume(d) => self.audio.adjust_volume(d),
             ControlAction::SetAudioOutput(name) => self.audio.set_default_sink(name),
             ControlAction::ToggleMute => self.audio.toggle_mute(),
+            ControlAction::ToggleMicMute => self.audio.toggle_mic_mute(),
             ControlAction::OpenSettings(module) => {
                 // `setsid -f` detaches System Settings so it is never left as our zombie.
                 if let Err(err) = std::process::Command::new("setsid")
@@ -1562,6 +1563,7 @@ impl IsleApp {
                     spawn_detached(&["xdg-open", url]);
                 }
             }
+            FileCardOp::Phone => self.send_to_phone(isle_core::PhoneOp::Urls(urls)),
             FileCardOp::Folder => urls.into_iter().take(1).for_each(show_in_folder),
             FileCardOp::Copy => {
                 let copied = match urls.as_slice() {
@@ -1596,6 +1598,12 @@ impl IsleApp {
                 }
                 self.list_files();
             }
+        }
+    }
+
+    fn send_to_phone(&mut self, op: isle_core::PhoneOp) {
+        if let Some(phone) = self.state.phone.clone() {
+            self.run_control(ControlAction::Phone(phone, op));
         }
     }
 
@@ -1634,6 +1642,17 @@ impl IsleApp {
             ClipOp::Open => {
                 if isle_core::clip::flavor(&text) == isle_core::Flavor::Link {
                     spawn_detached(&["xdg-open", &text]);
+                }
+                Ok(())
+            }
+            ClipOp::Phone => {
+                match crate::clipboard_wl::phone_op(&clip) {
+                    Ok(op) => self.send_to_phone(op),
+                    Err(why) => sink(SystemEvent::InfoToast {
+                        title: "No se pudo enviar".into(),
+                        failed: true,
+                        subtitle: why,
+                    }),
                 }
                 Ok(())
             }
@@ -2247,7 +2266,7 @@ impl IsleApp {
             },
             _ => isle_core::TrayIcon::None,
         };
-        let silenced = self.state.dnd
+        let silenced = self.state.quiet()
             || (self.state.fullscreen_hidden && self.state.config.general.hide_on_fullscreen);
         if let Some(p) = call.permission {
             if silenced || !self.state.config.modules.notifications {

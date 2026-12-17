@@ -319,7 +319,7 @@ impl Renderer {
                 self.draw_power_menu(pixmap, state, hits, rx, rw, cy, alpha, scale);
                 return;
             }
-            self.draw_gadgets(pixmap, state, rx, rw - 94.0, cy, alpha, scale);
+            self.draw_gadgets(pixmap, state, hits, rx, rw - 94.0, cy, alpha, scale);
             let right = rx + rw - 14.0;
             self.draw_power_button(pixmap, state, hits, right, cy, alpha, scale);
             for (i, tile) in ControlTile::ICONS.into_iter().enumerate() {
@@ -452,11 +452,13 @@ impl Renderer {
     }
 
     /// Phone, headphones, mouse…: an icon and the charge left. One alone also says its name.
+    /// Clicking the phone makes it ring.
     #[allow(clippy::too_many_arguments)]
     fn draw_gadgets(
         &mut self,
         pixmap: &mut Pixmap,
         state: &IslandState,
+        hits: &mut UiHits,
         rx: f32,
         rw: f32,
         cy: f32,
@@ -486,6 +488,15 @@ impl Renderer {
             } else {
                 theme.text_primary
             };
+            if i == 0 && state.phone.is_some() {
+                let action = HitAction::RingPhone;
+                let at = (x + 9.0, cy);
+                if self
+                    .draw_round_button(pixmap, state, hits, icon, action, at, false, alpha, scale)
+                {
+                    self.draw_button_label(pixmap, state, "Hacer sonar", at, rx, rw, alpha, scale);
+                }
+            }
             self.draw_cached_icon(
                 pixmap,
                 icon,

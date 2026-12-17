@@ -7,7 +7,8 @@
 use crate::events::{EventSink, SystemEvent};
 use futures_util::StreamExt;
 use isle_core::{
-    BluetoothStatus, ControlAction, NightLightStatus, PowerProfile, PowerProfileStatus, SessionOp,
+    BluetoothStatus, ControlAction, NightLightStatus, PhoneOp, PowerProfile, PowerProfileStatus,
+    SessionOp,
 };
 use std::collections::HashMap;
 use tokio::sync::mpsc;
@@ -466,6 +467,27 @@ pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>, si
                 };
                 sink(SystemEvent::KeepAwake(awake.is_some()));
                 result
+            }
+            ControlAction::Phone(phone, op) => {
+                let done = match session_conn(&mut session).await {
+                    Some(conn) => crate::devices::phone_request(conn, &phone.id, &op).await,
+                    None => Err(zbus::Error::Failure("no session bus".into())),
+                };
+                let title = match (&done, &op) {
+                    (Ok(()), PhoneOp::Ring) => "Haciendo sonar",
+                    (Ok(()), _) => "Enviado al teléfono",
+                    (Err(_), PhoneOp::Ring) => "No se pudo hacer sonar",
+                    (Err(_), _) => "No se pudo enviar",
+                };
+                if let Err(err) = &done {
+                    warn!("KDE Connect refused: {err}");
+                }
+                sink(SystemEvent::InfoToast {
+                    title: title.into(),
+                    failed: done.is_err(),
+                    subtitle: phone.name,
+                });
+                Ok(())
             }
             ControlAction::Job(id, op) => crate::jobs::request(id, op).await,
             ControlAction::Session(SessionOp::Suspend) => {

@@ -104,6 +104,7 @@ enum CachedIconId {
     Keyboard,
     Gamepad,
     Phone,
+    Camera,
 }
 
 impl CachedIconId {
@@ -124,6 +125,7 @@ impl CachedIconId {
             Self::Keyboard => icon!("keyboard"),
             Self::Gamepad => icon!("game-controller"),
             Self::Phone => icon!("device-mobile"),
+            Self::Camera => icon!("video-camera"),
             Self::Sun => icon!("sun"),
             Self::Sliders => icon!("sliders-horizontal"),
             Self::Bluetooth => icon!("bluetooth"),

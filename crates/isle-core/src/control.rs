@@ -137,9 +137,22 @@ pub fn next_audio_output<'a>(outputs: &'a [AudioOutput], current: &str) -> Optio
 /// Phone paired through KDE Connect (battery shown in Control).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhoneStatus {
+    /// KDE Connect's id for it.
+    pub id: String,
     pub name: String,
     pub percent: u8,
     pub charging: bool,
+}
+
+/// What isle asks the phone for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhoneOp {
+    /// Make it ring, to find it.
+    Ring,
+    /// Files (`file://`) or a link, which opens there.
+    Urls(Vec<String>),
+    /// Into its clipboard.
+    Text(String),
 }
 
 /// Removable drive (USB stick, SD card) from UDisks2.
@@ -182,6 +195,9 @@ pub enum ControlAction {
     /// Make this audio output (PulseAudio sink name) the default.
     SetAudioOutput(String),
     ToggleMute,
+    /// Mute or unmute what the apps in a call hear.
+    ToggleMicMute,
+    Phone(PhoneStatus, PhoneOp),
     SetBrightness(u8),
     /// Switch to this KDE activity (by id).
     SetActivity(String),

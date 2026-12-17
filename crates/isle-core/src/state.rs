@@ -3,7 +3,7 @@ use crate::clip::{Flavor, QrCode, fold};
 use crate::config::{Config, IdleMode, WindowMode};
 use crate::control::{
     AudioOutput, BluetoothStatus, ControlAction, ControlTile, Gadget, Job, JobOp, NightLightStatus,
-    PhoneStatus, PowerProfileStatus, SessionOp, Slider, UsbDrive, next_audio_output,
+    PhoneOp, PhoneStatus, PowerProfileStatus, SessionOp, Slider, UsbDrive, next_audio_output,
     slider_percent,
 };
 use crate::dodge::Dodge;
@@ -194,6 +194,8 @@ pub enum FileCardOp {
     Keep,
     /// Out of the tray; the file itself is untouched.
     Release,
+    /// Send it to the phone.
+    Phone,
 }
 
 /// What can be done with a clipboard item besides copying it.
@@ -207,6 +209,8 @@ pub enum ClipOp {
     Qr,
     /// Copy the text in the picture.
     Scan,
+    /// Send it to the phone.
+    Phone,
 }
 
 impl ClipboardEntry {
@@ -244,6 +248,8 @@ pub struct NotificationRecord {
     // The rest is in memory only, as the app sent it.
     /// Critical urgency: alerts through Do Not Disturb and stays until handled.
     pub urgent: bool,
+    /// The phone is ringing: its buttons show without the pointer.
+    pub call: bool,
     /// How long the alert stays up, when the app asked for something specific.
     pub timeout: Option<Duration>,
     /// Carries a progress value: updates never alert again.
@@ -788,6 +794,7 @@ pub enum Activity {
     /// File copies: the first of `jobs`.
     Jobs,
     Pomodoro,
+    Camera,
     MicActive {
         app_name: String,
     },
@@ -896,6 +903,8 @@ pub enum IslandCommand {
     CalendarStepMonth(i32),
     CalendarResetToday,
     SetMicActive(Option<String>),
+    /// Program that has the camera open.
+    SetCamera(Option<String>),
     UpdateMicMute {
         muted: bool,
         show_osd: bool,
@@ -966,6 +975,8 @@ pub enum HitAction {
     ControlTile(ControlTile),
     Slider(Slider),
     ToggleMute,
+    ToggleMicMute,
+    RingPhone,
     NextAudioOutput,
     Job(u32, JobOp),
     /// Shows or hides the power buttons.
@@ -1043,7 +1054,8 @@ pub struct IslandState {
     /// Keyboard layouts (short names) and the current index.
     pub keyboard_layouts: Vec<String>,
     pub keyboard_layout: usize,
-    pub camera_in_use: bool,
+    /// Program that has the camera open.
+    pub camera_app: Option<String>,
     pub phone: Option<PhoneStatus>,
     /// Minutes to empty or to full (see `battery`), rounded to 5.
     pub battery_minutes: Option<u32>,
@@ -1110,6 +1122,10 @@ pub struct IslandState {
     burst_count: u32,
     burst_until: Option<Instant>,
     queued_while_hidden: u32,
+    /// Notifications kept quiet during the current meeting.
+    queued_in_meeting: u32,
+    /// When the pill's microphone button was last pressed: the pill itself shows the change.
+    mic_clicked: Option<Instant>,
     pub pending_clipboard_select: Option<i32>,
     pub pending_clipboard_clear: bool,
     pub clear_confirm_until: Option<Instant>,
@@ -1205,7 +1221,9 @@ impl IslandState {
             workspaces: WorkspaceView::default(),
             keyboard_layouts: Vec::new(),
             keyboard_layout: 0,
-            camera_in_use: false,
+            camera_app: None,
+            queued_in_meeting: 0,
+            mic_clicked: None,
             phone: None,
             battery_minutes: None,
             usb_drives: Vec::new(),
@@ -1308,11 +1326,69 @@ impl IslandState {
         Some(app)
     }
 
+    /// The camera is on. Like its microphone, OBS's does not count until it records.
+    pub fn camera_live(&self) -> bool {
+        self.camera_app
+            .as_deref()
+            .is_some_and(|app| self.recording_active.is_some() || app != "obs")
+    }
+
+    /// Someone may be listening or watching.
+    pub fn in_meeting(&self) -> bool {
+        self.visible_mic_active().is_some() || self.camera_live()
+    }
+
+    /// Only urgent alerts may show.
+    pub fn quiet(&self) -> bool {
+        self.dnd || (self.in_meeting() && self.config.notifications.quiet_in_meetings)
+    }
+
+    /// After the microphone, the camera or the recording changed: once the meeting is
+    /// over, tells what it kept quiet.
+    fn after_meeting(&mut self, now: Instant) {
+        if self.in_meeting() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.queued_in_meeting);
+        if self.fullscreen_hidden && self.config.general.hide_on_fullscreen {
+            self.queued_while_hidden += queued;
+        } else {
+            self.show_missed(queued, "Llegaron durante la reunión", now);
+        }
+    }
+
+    /// One alert for the notifications that were not shown.
+    fn show_missed(&mut self, count: u32, why: &str, now: Instant) {
+        if count == 0 || self.dnd || self.mode == IslandMode::Expanded {
+            return;
+        }
+        // Do not cover what is being written or decided.
+        if self.reply.is_some() || self.permission_visible() {
+            return;
+        }
+        self.transient = Some((
+            TransientEvent::Notification {
+                app: "Notificaciones".to_string(),
+                summary: if count == 1 {
+                    "1 nueva".to_string()
+                } else {
+                    format!("{count} nuevas")
+                },
+                body: why.to_string(),
+                record_id: None,
+            },
+            now + NOTIFICATION_PEEK,
+        ));
+        self.transient_paused = None;
+        self.mode = IslandMode::Transient;
+        self.sync_mode_and_targets();
+    }
+
     pub fn has_activity(&self) -> bool {
         self.recording_active.is_some()
             || self.pomodoro.running
             || !self.jobs.is_empty()
-            || self.visible_mic_active().is_some()
+            || self.in_meeting()
     }
 
     pub fn is_charging(&self) -> bool {
@@ -1363,6 +1439,8 @@ impl IslandState {
             Some(Activity::MicActive {
                 app_name: app.to_string(),
             })
+        } else if self.camera_live() {
+            Some(Activity::Camera)
         } else if self.pomodoro.running {
             Some(Activity::Pomodoro)
         } else {
@@ -1437,7 +1515,7 @@ impl IslandState {
             layout: (self.keyboard_layouts.len() > 1)
                 .then(|| self.keyboard_layouts.get(self.keyboard_layout).cloned())
                 .flatten(),
-            camera: self.camera_in_use,
+            camera: self.camera_app.is_some(),
             usb: self.usb_drives.len(),
             pointer: self.status_pointer,
             network: self.network.clone(),
@@ -1816,16 +1894,8 @@ impl IslandState {
                 } else {
                     0.0
                 };
-                let mic_mute_bump = if self.recording_active.is_none()
-                    && self.visible_mic_active().is_some()
-                    && self.mic_muted
-                {
-                    12.0
-                } else {
-                    0.0
-                };
                 (
-                    204.0 + hover_bump + charging_bump + rec_bump + jobs_bump + mic_mute_bump,
+                    204.0 + hover_bump + charging_bump + rec_bump + jobs_bump,
                     28.0,
                     14.0,
                     1.0,
@@ -2023,7 +2093,8 @@ impl IslandState {
             return true;
         }
         self.unread_notifications = (self.unread_notifications + 1).min(9);
-        if self.dnd && !urgent {
+        if self.quiet() && !urgent {
+            self.queued_in_meeting += u32::from(!self.dnd);
             return false;
         }
         if urgent {
@@ -2084,10 +2155,11 @@ impl IslandState {
 
     /// Buttons of the alert under the pointer (none when not hovered or folded).
     pub fn transient_buttons(&self) -> Vec<NotifButton> {
-        if !self.notification_hovered() || self.replying().is_some() {
+        if self.replying().is_some() {
             return Vec::new();
         }
         self.transient_record()
+            .filter(|r| r.call || self.notification_hovered())
             .map(|r| self.buttons_of(r))
             .unwrap_or_default()
     }
@@ -2937,13 +3009,14 @@ impl IslandState {
                 else {
                     return false;
                 };
-                let id = n.id;
+                let (id, call) = (n.id, n.call);
                 n.server_id = None;
                 n.actions.clear();
                 if self.reply.as_ref().is_some_and(|(r, _)| *r == id) {
                     self.reply = None;
                 }
-                if closed {
+                // Without KDE Connect nobody would say that the phone stopped ringing.
+                if closed || call {
                     self.drop_alert(id);
                 }
                 self.sync_mode_and_targets();
@@ -3170,6 +3243,17 @@ impl IslandState {
                 if self.mic_active != app {
                     self.mic_active = app;
                     self.sync_mode_and_targets();
+                    self.after_meeting(now);
+                    true
+                } else {
+                    false
+                }
+            }
+            IslandCommand::SetCamera(app) => {
+                if self.camera_app != app {
+                    self.camera_app = app;
+                    self.sync_mode_and_targets();
+                    self.after_meeting(now);
                     true
                 } else {
                     false
@@ -3178,7 +3262,10 @@ impl IslandState {
             IslandCommand::UpdateMicMute { muted, show_osd } => {
                 let changed = self.mic_muted != muted;
                 self.mic_muted = muted;
-                if show_osd && self.config.modules.osd {
+                let here = self
+                    .mic_clicked
+                    .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1));
+                if show_osd && !here && self.config.modules.osd {
                     self.transient = Some((
                         TransientEvent::MicMute { muted },
                         now + Duration::from_millis(1800),
@@ -3199,6 +3286,7 @@ impl IslandState {
                 if self.recording_active != rec {
                     self.recording_active = rec;
                     self.sync_mode_and_targets();
+                    self.after_meeting(now);
                     true
                 } else {
                     false
@@ -3217,6 +3305,7 @@ impl IslandState {
                 self.gsr_available = gsr_available;
                 if rec_changed {
                     self.sync_mode_and_targets();
+                    self.after_meeting(now);
                 }
                 rec_changed || (meta_changed && self.mode == IslandMode::Expanded)
             }
@@ -3237,24 +3326,11 @@ impl IslandState {
                     // Notifications that arrived over a fullscreen app show as one summary.
                     if !hidden {
                         let queued = std::mem::take(&mut self.queued_while_hidden);
-                        if queued > 0 && !self.dnd && self.mode != IslandMode::Expanded {
-                            self.transient = Some((
-                                TransientEvent::Notification {
-                                    app: "Notificaciones".to_string(),
-                                    summary: if queued == 1 {
-                                        "1 nueva".to_string()
-                                    } else {
-                                        format!("{queued} nuevas")
-                                    },
-                                    body: "Llegaron mientras estabas en pantalla completa"
-                                        .to_string(),
-                                    record_id: None,
-                                },
-                                now + NOTIFICATION_PEEK,
-                            ));
-                            self.transient_paused = None;
-                            self.mode = IslandMode::Transient;
-                        }
+                        self.show_missed(
+                            queued,
+                            "Llegaron mientras estabas en pantalla completa",
+                            now,
+                        );
                     }
                     self.sync_mode_and_targets();
                     true
@@ -3509,6 +3585,18 @@ impl IslandState {
                 self.pending_controls.push(ControlAction::ToggleMute);
                 false
             }
+            HitAction::ToggleMicMute => {
+                self.mic_clicked = Some(now);
+                self.pending_controls.push(ControlAction::ToggleMicMute);
+                false
+            }
+            HitAction::RingPhone => {
+                if let Some(phone) = &self.phone {
+                    self.pending_controls
+                        .push(ControlAction::Phone(phone.clone(), PhoneOp::Ring));
+                }
+                false
+            }
             HitAction::ToggleDnd => {
                 self.dnd = !self.dnd;
                 self.pending_notification_mutations
@@ -3560,7 +3648,7 @@ impl IslandState {
             }
             HitAction::Clip(id, op) => {
                 self.pending_clips.push((id, op));
-                if op == ClipOp::Open {
+                if matches!(op, ClipOp::Open | ClipOp::Phone) {
                     self.mode = IslandMode::Idle;
                     self.sync_mode_and_targets();
                 }
@@ -3985,6 +4073,47 @@ mod tests {
             desktop_entry: Some(format!("org.{app}")),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn meetings_keep_alerts_quiet_and_sum_them_up() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        st.apply(IslandCommand::SetMicActive(Some("Firefox".into())), t0);
+        st.apply(IslandCommand::SetCamera(Some("firefox".into())), t0);
+        st.apply(IslandCommand::PushNotification(note(1, "chat")), t0);
+        st.apply(IslandCommand::PushNotification(note(2, "chat")), t0);
+        assert!(st.transient.is_none());
+        // The camera alone still counts.
+        st.apply(IslandCommand::SetMicActive(None), t0);
+        assert!(st.in_meeting() && st.transient.is_none());
+        // A call shows, and its button needs no pointer.
+        let call = NotificationRecord {
+            call: true,
+            urgent: true,
+            server_id: Some(7),
+            actions: vec![("mute".into(), "Silenciar llamada".into())],
+            ..note(3, "KDE Connect")
+        };
+        st.apply(IslandCommand::PushNotification(call), t0);
+        assert_eq!(st.transient_buttons().len(), 1);
+        let gone = IslandCommand::NotificationGone {
+            server_id: 7,
+            closed: false,
+        };
+        st.apply(gone, t0);
+        assert!(st.transient.is_none(), "it stopped ringing");
+        st.apply(IslandCommand::SetCamera(None), t0);
+        assert!(matches!(
+            &st.transient,
+            Some((TransientEvent::Notification { summary, .. }, _)) if summary == "2 nuevas"
+        ));
+        // OBS keeps the camera open all the time.
+        st.apply(IslandCommand::SetCamera(Some("obs".into())), t0);
+        assert!(!st.quiet());
+        st.apply(IslandCommand::SetMicActive(Some("Firefox".into())), t0);
+        st.config.notifications.quiet_in_meetings = false;
+        assert!(!st.quiet());
     }
 
     #[test]
