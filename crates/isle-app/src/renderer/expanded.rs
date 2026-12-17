@@ -455,5 +455,21 @@ impl Renderer {
                 );
             }
         }
+
+        // Where the arrow keys are.
+        let focus = |(x, y)| hits.targets.iter().find(|t| t.contains(x, y));
+        if let Some(t) = state.key_nav.and_then(focus) {
+            let r = (t.height.min(t.width) * 0.5).min(12.0);
+            if let Some(path) = rounded_rect_path(
+                (t.x - 1.0) * scale,
+                (t.y - 1.0) * scale,
+                (t.width + 2.0) * scale,
+                (t.height + 2.0) * scale,
+                r * scale,
+            ) {
+                let white = Rgba::rgb(255, 255, 255);
+                icons::stroke_safe(pixmap, &path, white.with_alpha(0.75 * alpha), 1.5 * scale);
+            }
+        }
     }
 }

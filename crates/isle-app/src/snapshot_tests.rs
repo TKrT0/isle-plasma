@@ -673,6 +673,50 @@ fn snapshot_expanded_header_busy() {
     assert_snapshot("expanded-header-busy-long-tab", &render(&mut st, t0, 1.0));
 }
 
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_power_menu() {
+    let (mut st, t0) = frozen_state();
+    st.apply(IslandCommand::ToggleExpand, t0);
+    st.apply(IslandCommand::SelectTab(ExpandedTab::Control), t0);
+    st.gadgets = vec![
+        isle_core::Gadget {
+            name: "WH-1000XM4".into(),
+            kind: isle_core::GadgetKind::Headphones,
+            percent: 64,
+        },
+        isle_core::Gadget {
+            name: "MX Master".into(),
+            kind: isle_core::GadgetKind::Mouse,
+            percent: 12,
+        },
+    ];
+    st.power_off_at = Some(isle_core::clock::now() + chrono::Duration::minutes(30));
+    let _ = render(&mut st, t0, 1.0);
+    for _ in 0..4 {
+        st.apply(IslandCommand::Arrow(1, 0), t0);
+        let _ = render(&mut st, t0, 1.0);
+    }
+    assert_snapshot("control-gadgets", &render(&mut st, t0, 1.0));
+    st.power_menu = true;
+    let _ = render(&mut st, t0, 1.0);
+    let target = |st: &IslandState, op| {
+        let hit = st.hit_targets.iter();
+        let t = hit
+            .copied()
+            .find(|t| t.action == isle_core::state::HitAction::Session(op));
+        t.map(|t| (t.x + 13.0, t.y + 13.0)).unwrap()
+    };
+    let (x, y) = target(&st, isle_core::SessionOp::PowerOff);
+    st.apply(IslandCommand::PointerMove(x, y), t0);
+    // The render lets 3.84 s pass.
+    st.apply(
+        IslandCommand::LeftClick(x, y),
+        t0 + Duration::from_millis(3200),
+    );
+    assert_snapshot("control-power", &render(&mut st, t0, 1.0));
+}
+
 /// Writes frame-by-frame PNGs of the main transitions to `$ISLE_FILMSTRIP_DIR`, for tuning
 /// motion by eye: `ISLE_FILMSTRIP_DIR=/tmp/f cargo test -p isle-app filmstrip -- --ignored`.
 #[test]

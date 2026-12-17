@@ -90,9 +90,11 @@ pub enum SystemEvent {
     },
     /// A browser finished downloading this file.
     Downloaded(Box<NotificationRecord>),
+    /// Something isle itself has to say.
+    Notice(Box<NotificationRecord>),
+    /// Wireless devices with their own battery.
+    Gadgets(Vec<isle_core::Gadget>),
     KeepAwake(bool),
-    /// The colour picked on the screen, as `#RRGGBB`.
-    ColorPicked(String),
     /// One of `shortcut::Shortcut` was pressed.
     Shortcut(crate::shortcut::Shortcut),
     /// Text read from a picture; `code` if it was in a QR or bar code.

@@ -6,40 +6,28 @@
 pub enum ControlTile {
     Wifi,
     Bluetooth,
-    Dnd,
     NightLight,
     Power,
-    Mic,
+    Dnd,
     KeepAwake,
-    Screenshot,
-    ColorPicker,
 }
 
 impl ControlTile {
-    pub const ALL: [Self; 9] = [
-        Self::Wifi,
-        Self::Bluetooth,
-        Self::Dnd,
-        Self::NightLight,
-        Self::Power,
-        Self::Mic,
-        Self::KeepAwake,
-        Self::Screenshot,
-        Self::ColorPicker,
-    ];
+    /// The tiles on the left, two by two.
+    pub const GRID: [Self; 4] = [Self::Wifi, Self::Bluetooth, Self::NightLight, Self::Power];
+    /// The round ones under the power button.
+    pub const ICONS: [Self; 2] = [Self::Dnd, Self::KeepAwake];
 
     /// KDE System Settings module opened by a right click on the tile.
-    pub fn settings_module(self) -> Option<&'static str> {
-        Some(match self {
+    pub fn settings_module(self) -> &'static str {
+        match self {
             Self::Wifi => "kcm_networkmanagement",
             Self::Bluetooth => "kcm_bluetooth",
             Self::Dnd => "kcm_notifications",
             Self::NightLight => "kcm_nightlight",
             Self::Power => "kcm_powerdevilprofilesconfig",
-            Self::Mic => "kcm_pulseaudio",
             Self::KeepAwake => "kcm_powerdevilprofilesconfig",
-            Self::Screenshot | Self::ColorPicker => return None,
-        })
+        }
     }
 }
 
@@ -194,7 +182,6 @@ pub enum ControlAction {
     /// Make this audio output (PulseAudio sink name) the default.
     SetAudioOutput(String),
     ToggleMute,
-    ToggleMicMute,
     SetBrightness(u8),
     /// Switch to this KDE activity (by id).
     SetActivity(String),
@@ -206,13 +193,36 @@ pub enum ControlAction {
     OpenSettings(&'static str),
     /// Keep the screen on and the computer awake, until switched off or isle ends.
     KeepAwake(bool),
-    /// Let the user choose a region, save it and announce it.
-    Screenshot,
-    /// Let the user click a colour on the screen.
-    PickColor,
     /// Let the user choose a region and copy the text or QR code in it.
     ScanScreen,
     Job(u32, JobOp),
+    Session(SessionOp),
+}
+
+/// The power buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOp {
+    Lock,
+    Suspend,
+    Restart,
+    PowerOff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GadgetKind {
+    Headphones,
+    Mouse,
+    Keyboard,
+    Gamepad,
+    Other,
+}
+
+/// Wireless device with its own battery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gadget {
+    pub name: String,
+    pub kind: GadgetKind,
+    pub percent: u8,
 }
 
 /// Slider value (0-100) for a pointer at `x` over a track starting at `track_x`.

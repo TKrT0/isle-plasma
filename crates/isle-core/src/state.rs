@@ -2,8 +2,9 @@ use crate::TrayIcon;
 use crate::clip::{Flavor, QrCode, fold};
 use crate::config::{Config, IdleMode, WindowMode};
 use crate::control::{
-    AudioOutput, BluetoothStatus, ControlAction, ControlTile, Job, JobOp, NightLightStatus,
-    PhoneStatus, PowerProfileStatus, Slider, UsbDrive, next_audio_output, slider_percent,
+    AudioOutput, BluetoothStatus, ControlAction, ControlTile, Gadget, Job, JobOp, NightLightStatus,
+    PhoneStatus, PowerProfileStatus, SessionOp, Slider, UsbDrive, next_audio_output,
+    slider_percent,
 };
 use crate::dodge::Dodge;
 use crate::geometry::PillRect;
@@ -260,6 +261,16 @@ pub struct NotificationRecord {
     pub sender_window: Option<u32>,
     /// The reminder that rang.
     pub task: Option<i64>,
+    /// What isle itself offers to do about it.
+    pub offer: Option<Offer>,
+}
+
+/// Button of one of isle's own notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Process id and its start time, as ids are reused.
+    CloseApp(u32, u64),
+    CancelPowerOff,
 }
 
 /// An AI agent waiting for a permission, shown until someone decides.
@@ -370,6 +381,26 @@ impl Snooze {
                 .unwrap_or(now),
         }
     }
+}
+
+/// How long a button that ends the session has to be held.
+const POWER_HOLD: Duration = Duration::from_secs(1);
+
+/// Each right click on the power button: 30 min, 1 h, 2 h, never.
+fn next_power_off(
+    at: Option<chrono::DateTime<chrono::Local>>,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<chrono::DateTime<chrono::Local>> {
+    let left = at.map_or(0, |at| (at - now).num_minutes());
+    let minutes = match left {
+        _ if at.is_none() => 30,
+        ..30 => 60,
+        30..60 => 120,
+        _ => return None,
+    };
+    // On the minute, when the clock wakes isle up anyway.
+    let secs = chrono::Duration::seconds(now.second().into());
+    Some(now + chrono::Duration::minutes(minutes) - secs)
 }
 
 fn snooze_buttons(id: i64) -> impl Iterator<Item = NotifButton> {
@@ -539,6 +570,16 @@ pub fn notification_buttons(
         return std::iter::once(done)
             .chain(snooze_buttons(record.id))
             .collect();
+    }
+    if let Some(offer) = record.offer {
+        let label = match offer {
+            Offer::CloseApp(..) => "Cerrar",
+            Offer::CancelPowerOff => "Cancelar",
+        };
+        return vec![NotifButton {
+            label: label.to_string(),
+            action: HitAction::Offer(record.id, offer),
+        }];
     }
     let mut files = Vec::new();
     if let Some(path) = single_file(record).and_then(file_url_path)
@@ -844,6 +885,13 @@ pub enum IslandCommand {
     DropHover(bool),
     /// Arrow keys: previous or next item.
     Move(i32),
+    /// Arrow keys (x, y): along the cards, or to the nearest button that way.
+    Arrow(i32, i32),
+    /// Next or previous tab.
+    StepTab(i32),
+    /// Deletes what the keyboard is on.
+    DeleteFocused,
+    UpdateGadgets(Vec<Gadget>),
     SetTasks(Vec<TaskItem>),
     CalendarStepMonth(i32),
     CalendarResetToday,
@@ -920,6 +968,11 @@ pub enum HitAction {
     ToggleMute,
     NextAudioOutput,
     Job(u32, JobOp),
+    /// Shows or hides the power buttons.
+    PowerMenu,
+    Session(SessionOp),
+    /// (record id, what to do).
+    Offer(i64, Offer),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1060,6 +1113,16 @@ pub struct IslandState {
     pub pending_clipboard_select: Option<i32>,
     pub pending_clipboard_clear: bool,
     pub clear_confirm_until: Option<Instant>,
+    /// The power buttons are showing.
+    pub power_menu: bool,
+    /// Restarting or shutting down needs the button held: which one and since when.
+    power_hold: Option<(SessionOp, Instant)>,
+    /// When the computer turns itself off.
+    pub power_off_at: Option<chrono::DateTime<chrono::Local>>,
+    pub pending_offer: Option<Offer>,
+    /// Where the arrow keys are. It acts as the pointer, so things light up as if hovered.
+    pub key_nav: Option<(f32, f32)>,
+    pub gadgets: Vec<Gadget>,
     pub tasks: Vec<TaskItem>,
     pub task_input: String,
     pub task_input_focused: bool,
@@ -1191,6 +1254,12 @@ impl IslandState {
             pending_clipboard_select: None,
             pending_clipboard_clear: false,
             clear_confirm_until: None,
+            power_menu: false,
+            power_hold: None,
+            power_off_at: None,
+            pending_offer: None,
+            key_nav: None,
+            gadgets: Vec::new(),
             tasks: Vec::new(),
             task_input: String::new(),
             task_input_focused: false,
@@ -1343,19 +1412,11 @@ impl IslandState {
                 .power_profile
                 .as_ref()
                 .map(|p| ControlAction::SetPowerProfile(p.next())),
-            ControlTile::Mic => Some(ControlAction::ToggleMicMute),
             ControlTile::KeepAwake => Some(ControlAction::KeepAwake(!self.keep_awake)),
-            ControlTile::Screenshot => Some(ControlAction::Screenshot),
-            ControlTile::ColorPicker => Some(ControlAction::PickColor),
         };
         if let Some(action) = action {
-            // These take you out of the island.
-            if matches!(
-                action,
-                ControlAction::OpenSettings(_)
-                    | ControlAction::Screenshot
-                    | ControlAction::PickColor
-            ) {
+            // It takes you out of the island.
+            if matches!(action, ControlAction::OpenSettings(_)) {
                 self.mode = IslandMode::Idle;
                 self.sync_mode_and_targets();
             }
@@ -1519,6 +1580,89 @@ impl IslandState {
             || !self.tab_anim.is_settled()
             || self.close_fade_since.is_some()
             || !self.panel_merge.is_settled()
+            || self.power_hold.is_some()
+    }
+
+    /// How far the held power button is, 0.0 → 1.0.
+    pub fn power_hold_progress(&self, op: SessionOp) -> f32 {
+        match self.power_hold {
+            Some((held, since)) if held == op => {
+                self.last_now.duration_since(since).as_secs_f32() / POWER_HOLD.as_secs_f32()
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Ends the session, or asks for what `op` is.
+    fn run_session_op(&mut self, op: SessionOp) {
+        self.power_off_at = None;
+        self.power_hold = None;
+        self.pending_controls.push(ControlAction::Session(op));
+        self.mode = IslandMode::Idle;
+        self.sync_mode_and_targets();
+    }
+
+    /// The button the arrow keys are on.
+    fn key_target(&self) -> Option<&HitTarget> {
+        let (x, y) = self.key_nav?;
+        self.hit_targets.iter().find(|t| t.contains(x, y))
+    }
+
+    fn leave_keys(&mut self) {
+        if self.key_nav.take().is_some() {
+            self.pointer_pos = None;
+        }
+    }
+
+    /// Moves to the nearest button in that direction. Works on what is drawn, so every
+    /// page gets it for free. Not the header: Tab is for that, and a stray Enter must
+    /// not start recording.
+    fn navigate(&mut self, dx: i32, dy: i32, now: Instant) -> bool {
+        let centers: Vec<(f32, f32)> = self
+            .hit_targets
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                !matches!(
+                    t.action,
+                    HitAction::SelectTab(_) | HitAction::Slider(_) | HitAction::RecordingToggle
+                )
+            })
+            .map(|(i, t)| (i, (t.x + t.width * 0.5, t.y + t.height * 0.5)))
+            // Covered in the middle by another button: a click there would be that one's.
+            .filter(|(i, (x, y))| {
+                self.hit_targets.iter().position(|t| t.contains(*x, *y)) == Some(*i)
+            })
+            .map(|(_, c)| c)
+            .collect();
+        let next = match self.key_nav {
+            None => centers
+                .iter()
+                .copied()
+                .min_by(|a, b| (a.0 + a.1 * 2.0).total_cmp(&(b.0 + b.1 * 2.0))),
+            Some((x, y)) => {
+                let (dx, dy) = (dx as f32, dy as f32);
+                let cost = |c: &(f32, f32)| {
+                    let (vx, vy) = (c.0 - x, c.1 - y);
+                    let along = vx * dx + vy * dy;
+                    let across = (vx * dy).abs() + (vy * dx).abs();
+                    (along > 2.0).then_some(along + across * 2.5)
+                };
+                centers
+                    .iter()
+                    .filter_map(|c| Some((cost(c)?, *c)))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, c)| c)
+            }
+        };
+        let Some(at) = next else {
+            return dy != 0 && self.apply(IslandCommand::Scroll(dy as f32), now);
+        };
+        self.task_input_focused = false;
+        self.clip_cursor = None;
+        self.key_nav = Some(at);
+        self.pointer_pos = Some(at);
+        true
     }
 
     /// Progress of the last tab switch, 0.0 → 1.0.
@@ -2134,6 +2278,9 @@ impl IslandState {
             self.clipboard_filter = ClipboardFilter::All;
             self.restart_clips();
             self.notif_open = None;
+            self.power_menu = false;
+            self.power_hold = None;
+            self.leave_keys();
         }
         self.sync_notification_pause();
         if self.mode != IslandMode::Expanded {
@@ -2187,7 +2334,15 @@ impl IslandState {
                 sig_changed
             }
             IslandCommand::PointerMove(x, y) => {
+                self.key_nav = None;
                 self.pointer_pos = Some((x, y));
+                if let Some((op, _)) = self.power_hold {
+                    let on = |t: &HitTarget| t.contains(x, y) && t.action == HitAction::Session(op);
+                    if !self.hit_targets.iter().any(on) {
+                        self.power_hold = None;
+                        return true;
+                    }
+                }
                 if let Some((action, px, py)) = self.file_press {
                     if (x - px).hypot(y - py) < DRAG_START {
                         return false;
@@ -2221,7 +2376,8 @@ impl IslandState {
                 sig_changed
             }
             IslandCommand::PointerLeave => {
-                self.pointer_pos = None;
+                self.pointer_pos = self.key_nav;
+                self.power_hold = None;
                 let had_sig = self.last_hover_sig != (None, None);
                 self.last_hover_sig = (None, None);
                 let changed = self.hovered;
@@ -2257,6 +2413,14 @@ impl IslandState {
                         ) {
                             self.file_press = Some((target.action, x, y));
                             return false;
+                        }
+                        if let HitAction::Session(op @ (SessionOp::Restart | SessionOp::PowerOff)) =
+                            target.action
+                        {
+                            if self.power_hold.is_none() {
+                                self.power_hold = Some((op, now));
+                            }
+                            return true;
                         }
                         return self.handle_hit_action(target.action, now);
                     }
@@ -2312,6 +2476,18 @@ impl IslandState {
                 false
             }
             IslandCommand::RightClick(x, y) => {
+                let power = |t: &HitTarget| {
+                    t.contains(x, y)
+                        && matches!(
+                            t.action,
+                            HitAction::PowerMenu | HitAction::Session(SessionOp::PowerOff)
+                        )
+                };
+                if self.mode == IslandMode::Expanded && self.hit_targets.iter().any(power) {
+                    self.power_off_at = next_power_off(self.power_off_at, crate::clock::now());
+                    self.power_menu = false;
+                    return true;
+                }
                 let tile = self
                     .hit_targets
                     .iter()
@@ -2321,7 +2497,7 @@ impl IslandState {
                         _ => None,
                     });
                 if self.mode == IslandMode::Expanded
-                    && let Some(module) = tile.and_then(ControlTile::settings_module)
+                    && let Some(module) = tile.map(ControlTile::settings_module)
                 {
                     self.pending_controls
                         .push(ControlAction::OpenSettings(module));
@@ -2341,6 +2517,9 @@ impl IslandState {
                     return true;
                 }
                 self.task_input_focused = false;
+                if std::mem::take(&mut self.power_menu) && self.mode == IslandMode::Expanded {
+                    return true;
+                }
                 if self.on_clips() && self.clip_qr.take().is_some() {
                     return true;
                 }
@@ -2364,6 +2543,7 @@ impl IslandState {
                     return true;
                 }
                 if self.on_clips() {
+                    self.leave_keys();
                     let room = 60usize.saturating_sub(self.clip_query.chars().count());
                     let typed: String = text
                         .chars()
@@ -2407,6 +2587,12 @@ impl IslandState {
                     return true;
                 }
                 false
+            }
+            IslandCommand::SubmitInput
+                if self.mode == IslandMode::Expanded && self.key_target().is_some() =>
+            {
+                let (x, y) = self.key_nav.unwrap_or_default();
+                self.apply(IslandCommand::LeftClick(x, y), now)
             }
             IslandCommand::SubmitInput => {
                 if let Some((id, text)) = &self.reply {
@@ -2463,7 +2649,56 @@ impl IslandState {
                 self.sync_mode_and_targets();
                 true
             }
+            IslandCommand::StepTab(step) => {
+                if self.mode != IslandMode::Expanded {
+                    return false;
+                }
+                let all = ExpandedTab::ALL;
+                let at = all.iter().position(|t| *t == self.active_tab).unwrap_or(0) as i32;
+                let next = (at + step).rem_euclid(all.len() as i32);
+                self.apply(IslandCommand::SelectTab(all[next as usize]), now)
+            }
+            IslandCommand::Arrow(dx, dy) => {
+                if self.mode != IslandMode::Expanded || self.quick_add {
+                    return false;
+                }
+                let cards = self.on_clips() && self.clip_qr.is_none() && self.key_nav.is_none();
+                if cards && dy == 0 && self.card_count() > 0 {
+                    return self.apply(IslandCommand::Move(dx), now);
+                }
+                self.navigate(dx, dy, now)
+            }
+            IslandCommand::DeleteFocused => {
+                let on_card = self
+                    .clip_cursor
+                    .filter(|_| self.on_clips() && self.clipboard_filter != ClipboardFilter::Shelf);
+                let card = on_card.and_then(|at| {
+                    Some(HitAction::SelectClipboardItem(
+                        self.visible_clips().get(at)?.index,
+                    ))
+                });
+                let Some(action) = self.key_target().map(|t| t.action).or(card) else {
+                    return false;
+                };
+                let action = match action {
+                    HitAction::FocusNotification(id) => HitAction::DismissNotification(id),
+                    HitAction::ToggleTask(id) => HitAction::DeleteTask(id),
+                    HitAction::SelectClipboardItem(id) => HitAction::Clip(id, ClipOp::Delete),
+                    HitAction::File(i, _) if self.files.get(i).is_some_and(|f| f.tray) => {
+                        HitAction::File(i, FileCardOp::Release)
+                    }
+                    _ => return false,
+                };
+                self.handle_hit_action(action, now)
+            }
+            IslandCommand::UpdateGadgets(gadgets) => {
+                let changed = self.gadgets != gadgets;
+                self.gadgets = gadgets;
+                changed && self.mode == IslandMode::Expanded
+            }
             IslandCommand::SelectTab(tab) => {
+                self.leave_keys();
+                self.power_menu = false;
                 self.quick_add = false;
                 let was_open = self.notif_open.take().is_some();
                 if self.active_tab != tab {
@@ -2556,7 +2791,7 @@ impl IslandState {
                 if let Some((action, ..)) = self.file_press.take() {
                     return self.handle_hit_action(action, now);
                 }
-                self.slider_drag.take().is_some()
+                self.slider_drag.take().is_some() | self.power_hold.take().is_some()
             }
             IslandCommand::PomodoroToggle => {
                 self.pomodoro.running = !self.pomodoro.running;
@@ -3238,6 +3473,22 @@ impl IslandState {
                 self.close_after_notification_action(id);
                 true
             }
+            HitAction::PowerMenu => {
+                self.power_menu = !self.power_menu;
+                true
+            }
+            HitAction::Session(op) => {
+                self.run_session_op(op);
+                true
+            }
+            HitAction::Offer(id, offer) => {
+                if offer == Offer::CancelPowerOff {
+                    self.power_off_at = None;
+                } else {
+                    self.pending_offer = Some(offer);
+                }
+                self.handle_hit_action(HitAction::DismissNotification(id), now)
+            }
             HitAction::ControlTile(tile) => {
                 self.control_tile_clicked(tile, now);
                 true
@@ -3398,6 +3649,13 @@ impl IslandState {
                 self.close_fade_since = None;
                 self.sync_mode_and_targets();
             }
+            dirty = true;
+        }
+
+        if let Some((op, since)) = self.power_hold
+            && now.duration_since(since) >= POWER_HOLD
+        {
+            self.run_session_op(op);
             dirty = true;
         }
 
@@ -4458,6 +4716,103 @@ mod tests {
         assert_eq!(st.transient_buttons().len(), 3);
         st.apply(IslandCommand::PointerLeave, t0);
         assert!(st.snoozing.is_none());
+    }
+
+    #[test]
+    fn power_buttons_need_holding() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        st.apply(IslandCommand::OpenTab(ExpandedTab::Control), t0);
+        let pill = st.current_pill();
+        let (x, y) = (pill.x + 20.0, pill.y + 20.0);
+        let button = |op| HitTarget {
+            x,
+            y,
+            width: 10.0,
+            height: 10.0,
+            action: HitAction::Session(op),
+        };
+        st.hit_targets = vec![button(SessionOp::PowerOff)];
+        // Let go too soon, or slipped off it.
+        for stop in [
+            IslandCommand::LeftRelease,
+            IslandCommand::PointerMove(x - 9.0, y),
+        ] {
+            st.apply(IslandCommand::LeftClick(x + 1.0, y + 1.0), t0);
+            st.tick(0.0, t0 + Duration::from_millis(500));
+            st.apply(stop, t0 + Duration::from_millis(600));
+            st.tick(0.0, t0 + Duration::from_secs(5));
+            assert!(st.pending_controls.is_empty());
+        }
+        st.apply(IslandCommand::LeftClick(x + 1.0, y + 1.0), t0);
+        st.tick(0.0, t0 + Duration::from_millis(1010));
+        assert_eq!(
+            st.pending_controls,
+            [ControlAction::Session(SessionOp::PowerOff)]
+        );
+        assert!(st.mode != IslandMode::Expanded);
+
+        st.pending_controls.clear();
+        st.apply(IslandCommand::OpenTab(ExpandedTab::Control), t0);
+        st.hit_targets = vec![button(SessionOp::Lock)];
+        st.apply(IslandCommand::LeftClick(x + 1.0, y + 1.0), t0);
+        assert_eq!(
+            st.pending_controls,
+            [ControlAction::Session(SessionOp::Lock)]
+        );
+    }
+
+    #[test]
+    fn right_click_schedules_turning_off() {
+        let now = crate::clock::now();
+        let mut at = None;
+        let mut minutes = Vec::new();
+        for _ in 0..4 {
+            at = next_power_off(at, now);
+            minutes.push(at.map(|at| (at - now).num_seconds() / 60 + i64::from(now.second() > 0)));
+        }
+        assert_eq!(minutes, [Some(30), Some(60), Some(120), None]);
+    }
+
+    #[test]
+    fn arrows_walk_the_buttons() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        st.apply(IslandCommand::OpenTab(ExpandedTab::Notifications), t0);
+        let pill = st.current_pill();
+        let at = |dx: f32, dy: f32, action| HitTarget {
+            x: pill.x + dx,
+            y: pill.y + dy,
+            width: 10.0,
+            height: 10.0,
+            action,
+        };
+        st.hit_targets = vec![
+            at(0.0, 0.0, HitAction::SelectTab(ExpandedTab::Usage)),
+            at(20.0, 20.0, HitAction::FocusNotification(1)),
+            at(60.0, 22.0, HitAction::ToggleDnd),
+            at(20.0, 40.0, HitAction::FocusNotification(2)),
+        ];
+        let on = |st: &IslandState| st.key_target().map(|t| t.action);
+        st.apply(IslandCommand::Arrow(0, 1), t0);
+        assert_eq!(on(&st), Some(HitAction::FocusNotification(1)));
+        st.apply(IslandCommand::Arrow(1, 0), t0);
+        assert_eq!(on(&st), Some(HitAction::ToggleDnd));
+        st.apply(IslandCommand::SubmitInput, t0);
+        assert!(st.dnd);
+        st.apply(IslandCommand::Arrow(-1, 0), t0);
+        st.apply(IslandCommand::Arrow(0, 1), t0);
+        assert_eq!(on(&st), Some(HitAction::FocusNotification(2)));
+        st.apply(IslandCommand::DeleteFocused, t0);
+        assert_eq!(
+            st.pending_notification_mutations.last(),
+            Some(&NotificationMutation::Delete(2))
+        );
+
+        st.apply(IslandCommand::StepTab(-1), t0);
+        assert!(st.active_tab == ExpandedTab::Control && st.key_target().is_none());
+        st.apply(IslandCommand::StepTab(-1), t0);
+        assert_eq!(st.active_tab, ExpandedTab::Usage);
     }
 
     fn clip(index: i32, text: &str, pinned: bool) -> ClipboardEntry {

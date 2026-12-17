@@ -6,7 +6,7 @@ Todo lo que hace la isla y cómo se usa. En la terminal: `isle help` (o `isle he
 
 | Quiero… | Hago… |
 | :--- | :--- |
-| Abrir la isla | Clic en la hora (píldora del centro) |
+| Abrir la isla | Clic en la hora (píldora del centro), o `Meta+S` |
 | Cerrarla | `Esc`, o clic en cualquier otro sitio |
 | Ajustes rápidos (Wi-Fi, volumen…) | Clic en la píldora de la derecha |
 | Anotar un recordatorio | `Meta+N`, escribir, `Enter` |
@@ -15,10 +15,26 @@ Todo lo que hace la isla y cómo se usa. En la terminal: `isle help` (o `isle he
 | Ver archivos recientes o guardados | `Meta+A` |
 | Llevar archivos de un sitio a otro | Arrastrarlos a la hora y sacarlos después con `Meta+A` |
 | Ir a la app de un aviso | Clic en el aviso |
+| Bloquear, suspender, reiniciar o apagar | `Meta+S` → icono de apagado, junto a la batería |
 
 El portapapeles también puede abrirse con `Meta+V`: quítaselo antes a Plasma y añádelo a isle.
 
 Los atajos se cambian en Ajustes del sistema → Atajos → **isle**.
+
+## Con el teclado
+
+`Meta+S` abre la isla y la cierra. Con ella abierta:
+
+| Tecla | Qué hace |
+| :--- | :--- |
+| `Tab`, `Mayús+Tab` | Pestaña siguiente o anterior |
+| `Ctrl+1` … `Ctrl+7` | Ir a esa pestaña |
+| Flechas | Pasar de un botón a otro (el elegido lleva un borde blanco) |
+| `Enter` | Pulsarlo. En reiniciar y apagar, mantenlo |
+| `Supr` | Quitar el aviso, recordatorio o tarjeta elegido |
+| `Esc` | Volver atrás o cerrar |
+
+En el portapapeles, `←` `→` eligen tarjeta y `↓` `↑` entran en los botones. En las listas, `↓` al final sigue bajando.
 
 ## Las píldoras
 
@@ -37,16 +53,39 @@ Si una ventana tapa una píldora, esta se encoge hasta ser una línea en el bord
 | Botón | Qué hace |
 | :--- | :--- |
 | Wi-Fi, Bluetooth | Encender o apagar |
-| No molestar | Los avisos se guardan sin interrumpir (los urgentes y los recordatorios sí pasan) |
 | Luz nocturna | Pausarla o reanudarla |
 | Energía | Cambiar de perfil |
-| Micrófono | Silenciarlo |
-| No suspender | La pantalla y el equipo siguen despiertos hasta que lo apagues |
-| Captura | Elegir una zona y guardarla |
-| Color | Tocar un punto de la pantalla y copiar su color (`#22AAFF`) |
+| No molestar (luna) | Los avisos se guardan sin interrumpir (los urgentes y los recordatorios sí pasan) |
+| No suspender (taza) | La pantalla y el equipo siguen despiertos hasta que lo apagues |
 
-- **Clic derecho** en un botón abre su página de Ajustes (en los que la tienen).
+- **Clic derecho** en un botón abre su página de Ajustes (el de apagado, en cambio, programa el apagado).
 - Volumen y brillo: arrastra la barra o usa la rueda encima. Clic en el altavoz para silenciar, y en el nombre de la salida («Altavoces ›») para cambiarla.
+
+### Apagar, reiniciar, suspender, bloquear
+
+El icono de apagado está al final de la fila de la batería. Al tocarlo, la fila se convierte en cuatro botones:
+
+- **Bloquear** y **Suspender:** un clic.
+- **Reiniciar** y **Apagar:** mantén pulsado un segundo, hasta que se cierre el anillo. Si sueltas antes no pasa nada. Las apps pueden preguntar por lo que no hayas guardado.
+- **Programar el apagado:** clic derecho en el icono. Cada clic cambia entre 30 min, 1 h, 2 h y nunca; la fila muestra la hora. Un minuto antes avisa, con **Cancelar**. Se olvida si reinicias isle.
+
+### Baterías
+
+- **Equipo:** porcentaje y tiempo que queda (o que falta para llenarse). Avisa al 20, 10 y 5 %.
+- **Al 80 % cargando** avisa de que ya puedes desenchufar. Si el portátil tiene puesto un límite de carga de 80 % o menos, para él solo y la fila dice «Límite de carga».
+- **Teléfono, audífonos, mouse, teclado y mandos:** su carga sale bajo la del equipo cuando están conectados. Los inalámbricos avisan al 15 %.
+
+### Apps que gastan demasiado
+
+- **Procesador:** avisa si una app que no estás mirando usa un núcleo entero durante unos 5 minutos. En una terminal señala el programa, no la terminal.
+- **Memoria:** avisa cuando queda menos del 8 % y dice qué app usa más.
+- **Cerrar** la cierra como si pulsaras su ×, así que puede preguntar si guardar. Si está colgada: `Meta+Ctrl+Esc` y clic en su ventana.
+
+**Disco casi lleno:** lo vigila KDE y su aviso sale en la isla, por defecto cuando queda menos del 5 %. Para que avise antes, por ejemplo al 10 %:
+
+```bash
+kwriteconfig6 --file freespacenotifierrc --group General --key minimumSpacePercentage 10
+```
 
 ## Notificaciones
 
@@ -188,6 +227,7 @@ Para ponerle un atajo a cualquiera: Ajustes del sistema → Atajos → Añadir n
 | `[theme] preset` | `"punchi"`, `"glass"`, `"obsidian"` o `"custom"` |
 | `[modules]` | Encender o apagar cada parte |
 | `[notifications] attention_exclude` | Apps cuyas ventanas no deben avisar |
+| `[notifications] heavy_apps` | Avisos de apps que gastan demasiado |
 | `[notifications] downloads` | Avisos de descargas (al reiniciar isle) |
 | `[status_pill] tray_hidden` | Iconos de apps que no quieres ver |
 | `[recorder] backend` | Con qué se graba |

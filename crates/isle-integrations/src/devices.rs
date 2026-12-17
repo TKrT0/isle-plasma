@@ -4,7 +4,7 @@
 use crate::control::{get_prop, owner_rule, prop, subscribe};
 use crate::events::{EventSink, SystemEvent};
 use futures_util::{FutureExt, StreamExt};
-use isle_core::{PhoneStatus, UsbDrive};
+use isle_core::{Gadget, GadgetKind, NotificationRecord, PhoneStatus, UsbDrive};
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
@@ -214,6 +214,111 @@ async fn read_phone(conn: Connection) -> Option<PhoneStatus> {
         });
     }
     None
+}
+
+// ── Headphones, mice… (UPower) ──
+
+const UPOWER: &str = "org.freedesktop.UPower";
+const UPOWER_DEVICE: &str = "org.freedesktop.UPower.Device";
+
+pub async fn watch_gadgets(sink: EventSink) {
+    let Ok(conn) = Connection::system().await else {
+        return;
+    };
+    let members = [
+        ("DeviceAdded", None),
+        ("DeviceRemoved", None),
+        ("PropertiesChanged", Some(UPOWER_DEVICE)),
+    ];
+    let told = std::sync::Mutex::new(Vec::new());
+    let notices = sink.clone();
+    let emit = move |gadgets: Vec<Gadget>| {
+        let mut told = told.lock().unwrap_or_else(|e| e.into_inner());
+        for g in newly_low(&gadgets, &mut told) {
+            notices(SystemEvent::Notice(Box::new(NotificationRecord {
+                app: "Batería".into(),
+                summary: format!("{}: queda {} %", g.name, g.percent),
+                body: "Cárgalo pronto.".into(),
+                ..Default::default()
+            })));
+        }
+        SystemEvent::Gadgets(gadgets)
+    };
+    watch_service(conn, UPOWER, &members, read_gadgets, emit, sink).await;
+}
+
+/// Those that just ran low. `told` keeps the ones already announced until they are charged.
+fn newly_low(gadgets: &[Gadget], told: &mut Vec<String>) -> Vec<Gadget> {
+    told.retain(|name| !gadgets.iter().any(|g| g.name == *name && g.percent > 25));
+    let low = gadgets.iter().filter(|g| g.percent <= 15);
+    let new: Vec<Gadget> = low.filter(|g| !told.contains(&g.name)).cloned().collect();
+    told.extend(new.iter().map(|g| g.name.clone()));
+    new
+}
+
+async fn read_gadgets(conn: Connection) -> Vec<Gadget> {
+    let reply = conn
+        .call_method(
+            Some(UPOWER),
+            "/org/freedesktop/UPower",
+            Some(UPOWER),
+            "EnumerateDevices",
+            &(),
+        )
+        .await;
+    let paths: Vec<OwnedObjectPath> = match reply {
+        Ok(r) => r.body().deserialize().unwrap_or_default(),
+        Err(_) => return Vec::new(),
+    };
+    let mut gadgets = Vec::new();
+    for path in paths {
+        let props = conn
+            .call_method(
+                Some(UPOWER),
+                &path,
+                Some("org.freedesktop.DBus.Properties"),
+                "GetAll",
+                &(UPOWER_DEVICE,),
+            )
+            .await;
+        if let Ok(reply) = props
+            && let Ok(props) = reply.body().deserialize::<HashMap<String, OwnedValue>>()
+        {
+            gadgets.extend(gadget(&props));
+        }
+    }
+    gadgets
+}
+
+/// `None` for what powers the computer, and for phones: KDE Connect tells about those.
+fn gadget(props: &HashMap<String, OwnedValue>) -> Option<Gadget> {
+    let kind = match prop::<u32>(props, "Type")? {
+        0..=4 | 7 | 8 => return None,
+        5 | 14 => GadgetKind::Mouse,
+        6 => GadgetKind::Keyboard,
+        12 => GadgetKind::Gamepad,
+        17 | 19 => GadgetKind::Headphones,
+        _ => GadgetKind::Other,
+    };
+    let percent = prop::<f64>(props, "Percentage")?;
+    if prop::<bool>(props, "PowerSupply")? || percent <= 0.0 {
+        return None;
+    }
+    let name = prop::<String>(props, "Model").filter(|m| !m.trim().is_empty());
+    Some(Gadget {
+        name: name.unwrap_or_else(|| {
+            match kind {
+                GadgetKind::Mouse => "Mouse",
+                GadgetKind::Keyboard => "Teclado",
+                GadgetKind::Gamepad => "Control",
+                GadgetKind::Headphones => "Audífonos",
+                GadgetKind::Other => "Dispositivo",
+            }
+            .into()
+        }),
+        kind,
+        percent: percent.round().clamp(0.0, 100.0) as u8,
+    })
 }
 
 // ── Removable drives (UDisks2) ──
@@ -441,6 +546,27 @@ mod tests {
 
     fn ov(v: Value<'_>) -> OwnedValue {
         v.try_to_owned().unwrap()
+    }
+
+    #[test]
+    fn gadgets_are_told_once_when_low() {
+        let device = |kind: u32, percent: f64| {
+            HashMap::from([
+                ("Type".to_string(), ov(Value::from(kind))),
+                ("PowerSupply".to_string(), ov(Value::from(false))),
+                ("Percentage".to_string(), ov(Value::from(percent))),
+                ("Model".to_string(), ov(Value::from("WH-1000"))),
+            ])
+        };
+        assert_eq!(gadget(&device(2, 50.0)), None);
+        assert_eq!(gadget(&device(17, 0.0)), None);
+        let at = |percent| gadget(&device(17, percent)).unwrap();
+        assert_eq!(at(64.6).percent, 65);
+        assert_eq!(at(50.0).kind, GadgetKind::Headphones);
+        let mut told = Vec::new();
+        let mut low = |percent| newly_low(&[at(percent)], &mut told).len();
+        let said = [40.0, 15.0, 10.0, 20.0, 14.0, 80.0, 12.0].map(&mut low);
+        assert_eq!(said, [0, 1, 0, 0, 0, 0, 1]);
     }
 
     #[test]

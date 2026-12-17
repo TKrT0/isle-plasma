@@ -76,7 +76,6 @@ enum CachedIconId {
     Image,
     File,
     TextLines,
-    Camera,
     Usb,
     Search,
     Pin,
@@ -97,6 +96,14 @@ enum CachedIconId {
     SpeakerOff,
     SpeakerLow,
     SpeakerHigh,
+    Lock,
+    Restart,
+    PowerOff,
+    Headphones,
+    Mouse,
+    Keyboard,
+    Gamepad,
+    Phone,
 }
 
 impl CachedIconId {
@@ -109,6 +116,14 @@ impl CachedIconId {
         }
         Some(match self {
             Self::AgyMark => return None,
+            Self::Lock => icon!("lock"),
+            Self::Restart => icon!("arrows-clockwise"),
+            Self::PowerOff => icon!("power"),
+            Self::Headphones => icon!("headphones"),
+            Self::Mouse => icon!("mouse"),
+            Self::Keyboard => icon!("keyboard"),
+            Self::Gamepad => icon!("game-controller"),
+            Self::Phone => icon!("device-mobile"),
             Self::Sun => icon!("sun"),
             Self::Sliders => icon!("sliders-horizontal"),
             Self::Bluetooth => icon!("bluetooth"),
@@ -135,7 +150,6 @@ impl CachedIconId {
             Self::Image => icon!("image"),
             Self::File => icon!("file"),
             Self::TextLines => icon!("text-align-left"),
-            Self::Camera => icon!("camera"),
             Self::Usb => icon!("usb"),
             Self::Search => icon!("magnifying-glass"),
             Self::Pin => icon!("push-pin"),

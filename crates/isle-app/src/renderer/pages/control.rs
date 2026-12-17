@@ -1,11 +1,11 @@
-//! Control tab: nine quick actions on the left, volume/brightness sliders and battery on
-//! the right. Click a tile to toggle, right click to open its System Settings page.
+//! Control tab: four quick toggles on the left, volume/brightness sliders, battery and
+//! power buttons on the right. Click a tile to toggle, right click to open its System Settings page.
 
 use super::*;
-use isle_core::{ControlTile, NetworkKind, Slider};
+use isle_core::{ControlTile, GadgetKind, NetworkKind, SessionOp, Slider};
 
-const TILE_W: f32 = 108.0;
-const TILE_H: f32 = 44.0;
+/// Left column: four tiles.
+const LEFT_W: f32 = 274.0;
 const TILE_GAP: f32 = 7.0;
 
 struct TileView {
@@ -94,22 +94,6 @@ fn tile_view(state: &IslandState, tile: ControlTile) -> TileView {
                 available: true,
             },
         },
-        ControlTile::Mic => TileView {
-            icon: if state.mic_muted {
-                CachedIconId::MicMuted
-            } else {
-                CachedIconId::Mic
-            },
-            title: "Micrófono",
-            subtitle: if state.mic_muted {
-                "Silenciado"
-            } else {
-                "Activo"
-            }
-            .into(),
-            on: !state.mic_muted,
-            available: true,
-        },
         ControlTile::KeepAwake => TileView {
             icon: CachedIconId::Cup,
             title: "No suspender",
@@ -122,21 +106,12 @@ fn tile_view(state: &IslandState, tile: ControlTile) -> TileView {
             on: state.keep_awake,
             available: true,
         },
-        ControlTile::Screenshot => TileView {
-            icon: CachedIconId::Camera,
-            title: "Captura",
-            subtitle: "Elegir zona".into(),
-            on: false,
-            available: true,
-        },
-        ControlTile::ColorPicker => TileView {
-            icon: CachedIconId::Dropper,
-            title: "Color",
-            subtitle: "Copiar HEX".into(),
-            on: false,
-            available: true,
-        },
     }
+}
+
+fn power_off_label(state: &IslandState) -> String {
+    let at = state.power_off_at.map(|at| at.format("%H:%M").to_string());
+    format!("Se apaga {}", at.unwrap_or_default())
 }
 
 impl Renderer {
@@ -155,123 +130,19 @@ impl Renderer {
     ) {
         let theme = &state.theme;
         let pointer = state.pointer_pos;
-        let grid_y = y + (h - (TILE_H * 3.0 + TILE_GAP * 2.0)) * 0.5;
-
-        for (i, tile) in ControlTile::ALL.into_iter().enumerate() {
-            let tx = x + (i % 3) as f32 * (TILE_W + TILE_GAP);
-            let ty = grid_y + (i / 3) as f32 * (TILE_H + TILE_GAP);
-            let view = tile_view(state, tile);
-            let hovered = view.available
-                && pointer.is_some_and(|(px, py)| {
-                    px >= tx && px <= tx + TILE_W && py >= ty && py <= ty + TILE_H
-                });
-            let a = if view.available { alpha } else { alpha * 0.45 };
-
-            if view.on {
-                let bg = theme
-                    .signal_blue
-                    .with_alpha(if hovered { 0.95 } else { 0.82 } * a);
-                if let Some(p) = rounded_rect_path(
-                    tx * scale,
-                    ty * scale,
-                    TILE_W * scale,
-                    TILE_H * scale,
-                    13.0 * scale,
-                ) {
-                    fill_path(pixmap, &p, bg);
-                }
-                draw_top_highlight_rim(
-                    pixmap,
-                    tx * scale,
-                    ty * scale,
-                    TILE_W * scale,
-                    TILE_H * scale,
-                    13.0 * scale,
-                    a,
-                    scale,
-                );
-            } else {
-                let r = 13.0;
-                let bg = if hovered {
-                    theme.glass_button_hover
-                } else {
-                    theme.glass_button
-                };
-                if let Some(p) = rounded_rect_path(
-                    tx * scale,
-                    ty * scale,
-                    TILE_W * scale,
-                    TILE_H * scale,
-                    r * scale,
-                ) {
-                    fill_path(pixmap, &p, bg.with_alpha((bg.a as f32 / 255.0) * a));
-                }
-            }
-
-            let fg = Rgba::rgb(255, 255, 255);
-            if tile == ControlTile::Wifi {
-                let (bars, off) = match &state.network {
-                    Some(n) if n.wifi_enabled && n.kind == NetworkKind::Wifi => (n.bars, false),
-                    Some(n) if n.wifi_enabled => (4, false),
-                    _ => (0, true),
-                };
-                self.draw_wifi(
-                    pixmap,
-                    (tx + 16.0) * scale,
-                    (ty + TILE_H * 0.5) * scale,
-                    14.0 * scale,
-                    bars,
-                    off,
-                    fg.with_alpha(a),
-                );
-            } else {
-                self.draw_cached_icon(
-                    pixmap,
-                    view.icon,
-                    (tx + 16.0) * scale,
-                    (ty + TILE_H * 0.5) * scale,
-                    14.0 * scale,
-                    fg.with_alpha(a),
-                );
-            }
-            self.draw_text(
-                pixmap,
-                view.title,
-                tx + 29.0,
-                ty + 7.5,
-                10.1,
-                true,
-                fg.with_alpha(a),
-                scale,
-            );
-            self.draw_text(
-                pixmap,
-                &truncate(&view.subtitle, 13),
-                tx + 29.0,
-                ty + 22.5,
-                9.8,
-                false,
-                fg.with_alpha(if view.on { 0.82 } else { 0.6 } * a),
-                scale,
-            );
-            if view.available {
-                hits.targets.push(HitTarget {
-                    x: tx,
-                    y: ty,
-                    width: TILE_W,
-                    height: TILE_H,
-                    action: HitAction::ControlTile(tile),
-                });
-            }
+        let tile = ((LEFT_W - TILE_GAP) * 0.5, (h - TILE_GAP) * 0.5);
+        for (i, t) in ControlTile::GRID.into_iter().enumerate() {
+            let tx = x + (i % 2) as f32 * (tile.0 + TILE_GAP);
+            let ty = y + (i / 2) as f32 * (tile.1 + TILE_GAP);
+            self.draw_tile(pixmap, state, hits, t, (tx, ty), tile, alpha, scale);
         }
 
-        // ── Right column: sliders + battery ──
-        let rx = x + 3.0 * TILE_W + 2.0 * TILE_GAP + 22.0;
+        // ── Right column: sliders, battery and power, other devices ──
+        let rx = x + LEFT_W + 24.0;
         let rw = x + w - rx;
         let mut rows: Vec<f32> = Vec::new();
         let has_brightness = state.brightness_percent.is_some();
-        let has_battery = state.battery.is_some();
-        let n = 1 + has_brightness as usize + has_battery as usize + state.phone.is_some() as usize;
+        let n = 3 + has_brightness as usize;
         let row_h = (h / n as f32).min(44.0);
         let top = y + (h - row_h * n as f32) * 0.5 + row_h * 0.5;
         for i in 0..n {
@@ -377,9 +248,16 @@ impl Renderer {
                 scale,
             );
         }
+        let power_y = row.next().unwrap_or(y);
+        if state.power_menu {
+            self.draw_power_menu(pixmap, state, hits, rx, rw, power_y, alpha, scale);
+        } else {
+            self.draw_power_button(pixmap, state, hits, rx + rw - 14.0, power_y, alpha, scale);
+        }
         if let Some(battery) = state.battery
-            && let Some(cy) = row.next()
+            && !state.power_menu
         {
+            let cy = power_y;
             let charging = battery.state == BatteryChargeState::Charging;
             let low = battery.percent <= 20 && !charging;
             let color = if low {
@@ -397,6 +275,7 @@ impl Renderer {
                 color.with_alpha(alpha),
             );
             let label = match (battery.state, state.battery_minutes) {
+                _ if state.power_off_at.is_some() => power_off_label(state),
                 (BatteryChargeState::Charging, Some(m)) => {
                     format!("Llena en {}", duration_label(m))
                 }
@@ -404,6 +283,7 @@ impl Renderer {
                     format!("Quedan {}", duration_label(m))
                 }
                 (BatteryChargeState::Charging, None) => "Cargando".into(),
+                (BatteryChargeState::Full, _) if battery.percent < 95 => "Límite de carga".into(),
                 (BatteryChargeState::Full, _) => "Carga completa".into(),
                 (BatteryChargeState::Discharging, None) => "Con batería".into(),
                 (BatteryChargeState::Unknown, _) => "Batería".into(),
@@ -429,46 +309,389 @@ impl Renderer {
                 scale,
             );
         }
-        if let Some(phone) = &state.phone
-            && let Some(cy) = row.next()
-        {
-            let low = phone.percent <= 20 && !phone.charging;
-            let color = if low {
+        if let Some(cy) = row.next() {
+            self.draw_gadgets(pixmap, state, rx, rw - 64.0, cy, alpha, scale);
+            let right = rx + rw - 14.0;
+            for (i, tile) in ControlTile::ICONS.into_iter().enumerate() {
+                let at = (right - 30.0 * (1 - i) as f32, cy);
+                let view = tile_view(state, tile);
+                let action = HitAction::ControlTile(tile);
+                let hovered = self.draw_round_button(
+                    pixmap, state, hits, view.icon, action, at, view.on, alpha, scale,
+                );
+                if hovered {
+                    self.draw_button_label(pixmap, state, view.title, at, rx, rw, alpha, scale);
+                }
+            }
+        }
+    }
+
+    /// One toggle.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tile(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        tile: ControlTile,
+        (tx, ty): (f32, f32),
+        (tw, th): (f32, f32),
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let view = tile_view(state, tile);
+        let target = HitTarget {
+            x: tx,
+            y: ty,
+            width: tw,
+            height: th,
+            action: HitAction::ControlTile(tile),
+        };
+        let hovered = view.available
+            && state
+                .pointer_pos
+                .is_some_and(|(px, py)| target.contains(px, py));
+        let a = if view.available { alpha } else { alpha * 0.45 };
+        let radius = 14.0;
+        let bg = if view.on {
+            theme
+                .signal_blue
+                .with_alpha(if hovered { 0.95 } else { 0.82 } * a)
+        } else {
+            let bg = if hovered {
+                theme.glass_button_hover
+            } else {
+                theme.glass_button
+            };
+            bg.with_alpha((bg.a as f32 / 255.0) * a)
+        };
+        if let Some(p) = rounded_rect_path(
+            tx * scale,
+            ty * scale,
+            tw * scale,
+            th * scale,
+            radius * scale,
+        ) {
+            fill_path(pixmap, &p, bg);
+        }
+        if view.on {
+            draw_top_highlight_rim(
+                pixmap,
+                tx * scale,
+                ty * scale,
+                tw * scale,
+                th * scale,
+                radius * scale,
+                a,
+                scale,
+            );
+        }
+
+        let white = Rgba::rgb(255, 255, 255);
+        let cy = ty + th * 0.5;
+        let (icon_x, text_x) = (tx + 18.0, tx + 34.0);
+        if tile == ControlTile::Wifi {
+            let (bars, off) = match &state.network {
+                Some(n) if n.wifi_enabled && n.kind == NetworkKind::Wifi => (n.bars, false),
+                Some(n) if n.wifi_enabled => (4, false),
+                _ => (0, true),
+            };
+            self.draw_wifi(
+                pixmap,
+                icon_x * scale,
+                cy * scale,
+                16.0 * scale,
+                bars,
+                off,
+                white.with_alpha(a),
+            );
+        } else {
+            self.draw_cached_icon(
+                pixmap,
+                view.icon,
+                icon_x * scale,
+                cy * scale,
+                16.0 * scale,
+                white.with_alpha(a),
+            );
+        }
+        self.draw_text(
+            pixmap,
+            view.title,
+            text_x,
+            cy - 15.0,
+            11.2,
+            true,
+            white.with_alpha(a),
+            scale,
+        );
+        self.draw_text(
+            pixmap,
+            &truncate(&view.subtitle, 15),
+            text_x,
+            cy + 1.0,
+            10.2,
+            false,
+            white.with_alpha(if view.on { 0.82 } else { 0.6 } * a),
+            scale,
+        );
+        if view.available {
+            hits.targets.push(target);
+        }
+    }
+
+    /// Phone, headphones, mouse…: an icon and the charge left. One alone also says its name.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gadgets(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        rx: f32,
+        rw: f32,
+        cy: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let phone = state.phone.iter().map(|p| {
+            let icon = CachedIconId::Phone;
+            (icon, p.name.as_str(), p.percent, p.charging)
+        });
+        let others = state.gadgets.iter().map(|g| {
+            let icon = match g.kind {
+                GadgetKind::Headphones => CachedIconId::Headphones,
+                GadgetKind::Mouse => CachedIconId::Mouse,
+                GadgetKind::Keyboard => CachedIconId::Keyboard,
+                GadgetKind::Gamepad => CachedIconId::Gamepad,
+                GadgetKind::Other => CachedIconId::Bluetooth,
+            };
+            (icon, g.name.as_str(), g.percent, false)
+        });
+        let all: Vec<_> = phone.chain(others).collect();
+        for (i, &(icon, name, percent, charging)) in all.iter().take(3).enumerate() {
+            let x = rx + i as f32 * rw / 3.0;
+            let color = if percent <= 20 && !charging {
                 theme.negative
             } else {
                 theme.text_primary
             };
-            icons::draw_battery(
+            self.draw_cached_icon(
                 pixmap,
-                (rx + 9.0) * scale,
+                icon,
+                (x + 9.0) * scale,
                 cy * scale,
-                18.0 * scale,
-                phone.percent,
-                phone.charging,
-                color.with_alpha(alpha),
+                15.0 * scale,
+                color.with_alpha(0.9 * alpha),
             );
-            let pct = format!("{}%", phone.percent);
+            let pct = format!("{percent}%");
+            let tx = x + if all.len() == 1 { 28.0 } else { 22.0 };
             self.draw_text(
                 pixmap,
                 &pct,
-                rx + 28.0,
+                tx,
                 cy - 7.4,
                 12.4,
                 true,
                 color.with_alpha(alpha),
                 scale,
             );
+            if all.len() == 1 {
+                self.draw_text(
+                    pixmap,
+                    &truncate(name, 18),
+                    tx + 7.5 * pct.len() as f32 + 6.0,
+                    cy - 6.6,
+                    11.0,
+                    false,
+                    theme.text_secondary.with_alpha(0.85 * alpha),
+                    scale,
+                );
+            }
+        }
+    }
+
+    /// The quiet icon at the end of the battery row.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_power_button(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        cx: f32,
+        cy: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let hovered = self.draw_round_button(
+            pixmap,
+            state,
+            hits,
+            if state.power_menu {
+                CachedIconId::Close
+            } else {
+                CachedIconId::PowerOff
+            },
+            HitAction::PowerMenu,
+            (cx, cy),
+            false,
+            alpha,
+            scale,
+        );
+        // Without a battery there is no other text in the row to say it.
+        if state.battery.is_none() && !state.power_menu && state.power_off_at.is_some() {
+            let label = power_off_label(state);
+            let color = state.theme.text_secondary;
             self.draw_text(
                 pixmap,
-                &truncate(&phone.name, 18),
-                rx + 28.0 + 7.5 * pct.len() as f32 + 6.0,
+                &label,
+                cx - 120.0,
                 cy - 6.6,
                 11.0,
                 false,
-                theme.text_secondary.with_alpha(0.85 * alpha),
+                color.with_alpha(if hovered { 1.0 } else { 0.85 } * alpha),
                 scale,
             );
         }
+    }
+
+    /// Lock, suspend, restart and power off, in the place of the battery row.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_power_menu(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        rx: f32,
+        rw: f32,
+        cy: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let ops = [
+            (SessionOp::Lock, CachedIconId::Lock, "Bloquear"),
+            (SessionOp::Suspend, CachedIconId::Moon, "Suspender"),
+            (
+                SessionOp::Restart,
+                CachedIconId::Restart,
+                "Mantén: reiniciar",
+            ),
+            (
+                SessionOp::PowerOff,
+                CachedIconId::PowerOff,
+                "Mantén: apagar",
+            ),
+        ];
+        let last = rx + rw - 14.0;
+        let first = rx + 12.0;
+        let step = (last - first) / ops.len() as f32;
+        self.draw_power_button(pixmap, state, hits, last, cy, alpha, scale);
+        for (i, (op, icon, label)) in ops.into_iter().enumerate() {
+            let cx = first + step * i as f32;
+            let action = HitAction::Session(op);
+            let hovered = self.draw_round_button(
+                pixmap,
+                state,
+                hits,
+                icon,
+                action,
+                (cx, cy),
+                false,
+                alpha,
+                scale,
+            );
+            let held = state.power_hold_progress(op);
+            if held > 0.0 {
+                let white = Rgba::rgb(255, 255, 255);
+                icons::draw_progress_ring(
+                    pixmap,
+                    cx * scale,
+                    cy * scale,
+                    13.0 * scale,
+                    2.0 * scale,
+                    held,
+                    white.with_alpha(0.18 * alpha),
+                    white.with_alpha(alpha),
+                );
+            }
+            if hovered {
+                self.draw_button_label(pixmap, state, label, (cx, cy), rx, rw, alpha, scale);
+            }
+        }
+    }
+
+    /// What a round button does, under it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_button_label(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        label: &str,
+        (cx, cy): (f32, f32),
+        rx: f32,
+        rw: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let w = self.text_width(label, 9.6, false, scale);
+        self.draw_text(
+            pixmap,
+            label,
+            (cx - w * 0.5).clamp(rx, rx + rw - w),
+            cy + 13.0,
+            9.6,
+            false,
+            state.theme.text_secondary.with_alpha(0.9 * alpha),
+            scale,
+        );
+    }
+
+    /// Returns whether the pointer is on it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_round_button(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        icon: CachedIconId,
+        action: HitAction,
+        (cx, cy): (f32, f32),
+        on: bool,
+        alpha: f32,
+        scale: f32,
+    ) -> bool {
+        let target = HitTarget {
+            x: cx - 13.0,
+            y: cy - 13.0,
+            width: 26.0,
+            height: 26.0,
+            action,
+        };
+        let hovered = state
+            .pointer_pos
+            .is_some_and(|(px, py)| target.contains(px, py));
+        if on || hovered {
+            let bg = if on {
+                state.theme.signal_blue.with_alpha(0.82 * alpha)
+            } else {
+                let bg = state.theme.glass_button_hover;
+                bg.with_alpha((bg.a as f32 / 255.0) * alpha)
+            };
+            draw_circle(pixmap, cx * scale, cy * scale, 13.0 * scale, bg);
+        }
+        self.draw_cached_icon(
+            pixmap,
+            icon,
+            cx * scale,
+            cy * scale,
+            14.0 * scale,
+            state
+                .theme
+                .text_primary
+                .with_alpha(if on || hovered { 1.0 } else { 0.6 } * alpha),
+        );
+        hits.targets.push(target);
+        hovered
     }
 
     #[allow(clippy::too_many_arguments)]

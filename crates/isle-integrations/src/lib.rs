@@ -8,6 +8,7 @@ pub mod downloads;
 pub mod events;
 pub mod files;
 pub mod jobs;
+pub mod load;
 pub mod network;
 pub mod notify_server;
 pub mod power;

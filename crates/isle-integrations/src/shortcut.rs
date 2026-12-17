@@ -12,12 +12,13 @@ pub enum Shortcut {
     Clipboard,
     Scan,
     Files,
+    Toggle,
 }
 
 const META: i32 = 0x1000_0000;
 const SHIFT: i32 = 0x0200_0000;
 /// Action, the name shown for it, and its default keys (`Qt::Key` is the letter's code).
-const SHORTCUTS: [(Shortcut, &str, &str, i32); 4] = [
+const SHORTCUTS: [(Shortcut, &str, &str, i32); 5] = [
     (
         Shortcut::QuickAdd,
         "quick-add",
@@ -37,6 +38,12 @@ const SHORTCUTS: [(Shortcut, &str, &str, i32); 4] = [
         META | SHIFT | 'T' as i32,
     ),
     (Shortcut::Files, "files", "Archivos", META | 'A' as i32),
+    (
+        Shortcut::Toggle,
+        "toggle",
+        "Abrir o cerrar la isla",
+        META | 'S' as i32,
+    ),
 ];
 const SERVICE: &str = "org.kde.kglobalaccel";
 const COMPONENT: &str = "isle";

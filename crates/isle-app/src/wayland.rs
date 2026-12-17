@@ -247,6 +247,7 @@ pub struct IsleApp {
     closed_by_compositor: bool,
     last_frame_instant: Instant,
     last_clock_key: (u32, u32),
+    load: isle_integrations::load::LoadWatch,
     loop_handle: LoopHandle<'static, IsleApp>,
     timer_token: Option<RegistrationToken>,
     next_timer_deadline: Option<Instant>,
@@ -491,6 +492,7 @@ pub fn run(config: Config, theme: ResolvedTheme) -> Result<(), Box<dyn std::erro
         closed_by_compositor: false,
         last_frame_instant: Instant::now(),
         last_clock_key: (99, 99),
+        load: Default::default(),
         loop_handle: loop_handle.clone(),
         activation: ActivationState::bind(&globals, &qh).ok(),
         job_started: HashMap::new(),
@@ -968,6 +970,10 @@ impl IsleApp {
                     self.push_record(*record, false, qh);
                 }
             }
+            SystemEvent::Notice(record) => self.push_record(*record, false, qh),
+            SystemEvent::Gadgets(gadgets) => {
+                self.apply_command(IslandCommand::UpdateGadgets(gadgets), qh);
+            }
             SystemEvent::KeepAwake(on) => {
                 self.apply_command(IslandCommand::SetKeepAwake(on), qh);
                 self.redraw_status_if_changed(qh);
@@ -979,6 +985,7 @@ impl IsleApp {
                 }
                 Shortcut::Scan => self.run_control(ControlAction::ScanScreen),
                 Shortcut::Files => self.apply_command(IslandCommand::OpenFiles, qh),
+                Shortcut::Toggle => self.apply_command(IslandCommand::ToggleExpand, qh),
             },
             SystemEvent::FilesListed(files) => {
                 self.apply_command(IslandCommand::UpdateFiles(files), qh);
@@ -986,19 +993,6 @@ impl IsleApp {
             SystemEvent::Dropped(list) => self.on_dropped(&list, qh),
             SystemEvent::Qr(qr) => self.apply_command(IslandCommand::ShowQr(qr), qh),
             SystemEvent::Scanned { text, code } => self.on_scanned(text, code, qh),
-            SystemEvent::ColorPicked(hex) => {
-                let copied = crate::clipboard_wl::text_clip(&hex)
-                    .is_some_and(|clip| self.copy_clip(clip, qh));
-                let event = TransientEvent::Info {
-                    title: if copied { "Color copiado" } else { "Color" }.to_string(),
-                    failed: false,
-                    subtitle: hex,
-                };
-                self.apply_command(
-                    IslandCommand::TriggerTransient(event, Duration::from_millis(2400)),
-                    qh,
-                );
-            }
             SystemEvent::NotificationImage { server_id, image } => {
                 self.apply_command(IslandCommand::SetNotificationImage(server_id, image), qh);
             }
@@ -1178,6 +1172,8 @@ impl IsleApp {
         let clock_changed = clock_key != self.last_clock_key;
         if clock_changed {
             self.last_clock_key = clock_key;
+            self.check_power_off(qh);
+            self.check_load(qh);
         }
 
         if dirty || clock_changed || pulsing || self.state.island_flush() != self.island_flush {
@@ -1303,6 +1299,9 @@ impl IsleApp {
         }
         for action in std::mem::take(&mut self.state.pending_controls) {
             self.run_control(action);
+        }
+        if let Some(isle_core::Offer::CloseApp(pid, start)) = self.state.pending_offer.take() {
+            self.close_app(pid, start);
         }
         self.redraw_status_if_changed(qh);
         self.redraw_workspace_if_changed(qh);
@@ -1490,7 +1489,6 @@ impl IsleApp {
             ControlAction::AdjustVolume(d) => self.audio.adjust_volume(d),
             ControlAction::SetAudioOutput(name) => self.audio.set_default_sink(name),
             ControlAction::ToggleMute => self.audio.toggle_mute(),
-            ControlAction::ToggleMicMute => self.audio.toggle_mic_mute(),
             ControlAction::OpenSettings(module) => {
                 // `setsid -f` detaches System Settings so it is never left as our zombie.
                 if let Err(err) = std::process::Command::new("setsid")
@@ -1503,8 +1501,6 @@ impl IsleApp {
                     warn!("cannot open System Settings ({module}): {err}");
                 }
             }
-            // The delay lets the island close first.
-            ControlAction::Screenshot => spawn_detached(&["spectacle", "-b", "-r", "-d", "400"]),
             ControlAction::ScanScreen => {
                 let sink = self.event_sink.clone();
                 std::thread::spawn(move || isle_integrations::scan::scan_region(&sink));
@@ -2397,6 +2393,94 @@ impl IsleApp {
 
     /// A window started demanding attention: show it like a notification, unless the
     /// user excluded the app or the same app has just sent a real notification.
+    /// Turning off on schedule: a warning one minute before, then the real thing.
+    fn check_power_off(&mut self, qh: &QueueHandle<Self>) {
+        let Some(at) = self.state.power_off_at else {
+            return;
+        };
+        match (at - isle_core::clock::now()).num_seconds() {
+            // It was asleep by then: not the moment any more.
+            ..=-120 => self.state.power_off_at = None,
+            -119..=0 => {
+                self.state.power_off_at = None;
+                self.run_control(ControlAction::Session(isle_core::SessionOp::PowerOff));
+            }
+            1..=60 => {
+                let draft = NotificationRecord {
+                    app: "Sistema".into(),
+                    summary: "El equipo se apaga en un minuto".into(),
+                    body: "Lo programaste desde la isla.".into(),
+                    urgent: true,
+                    offer: Some(isle_core::Offer::CancelPowerOff),
+                    ..Default::default()
+                };
+                self.push_record(draft, false, qh);
+            }
+            _ => {}
+        }
+    }
+
+    /// Looks for an app in the background using too much.
+    fn check_load(&mut self, qh: &QueueHandle<Self>) {
+        use isle_integrations::load::{Load, Windows};
+        if !self.state.config.notifications.heavy_apps {
+            return;
+        }
+        let tracked = || self.tracked_windows.values().map(|(_, w)| w);
+        let windows = Windows {
+            terminal: tracked()
+                .filter_map(|w| Some((w.pid?, is_terminal(&w.app_id))))
+                .collect(),
+            active: tracked().find(|w| w.active).and_then(|w| w.pid),
+        };
+        for hog in self.load.check(&windows) {
+            let mut open = self.tracked_windows.values().map(|(_, w)| w);
+            let window = open.find(|w| w.pid == Some(hog.pid));
+            let name = match window {
+                Some(w) => crate::windows::pretty_app_name(&w.app_id, &w.title),
+                None => hog.name.clone(),
+            };
+            let (summary, body) = match hog.load {
+                Load::Cpu(cores) => (
+                    format!("{name} usa mucha CPU"),
+                    format!("{:.0} % desde hace 5 min", cores * 100.0),
+                ),
+                Load::Memory(bytes) => (
+                    "Queda poca memoria".into(),
+                    format!("{name} usa {:.1} GB", bytes as f64 / 1e9),
+                ),
+            };
+            info!(pid = hog.pid, load = ?hog.load, "app using too much");
+            let draft = NotificationRecord {
+                app: "Sistema".into(),
+                summary,
+                body,
+                desktop_entry: window.map(|w| w.app_id.clone()),
+                // The computer is about to crawl.
+                urgent: matches!(hog.load, Load::Memory(_)),
+                offer: Some(isle_core::Offer::CloseApp(hog.pid, hog.start)),
+                ..Default::default()
+            };
+            self.push_record(draft, false, qh);
+        }
+    }
+
+    /// Closes its windows, so that it can ask about unsaved work; without any, `SIGTERM`.
+    fn close_app(&self, pid: u32, start: u64) {
+        if !isle_integrations::load::is_running(pid, start) {
+            return;
+        }
+        let windows = self.tracked_windows.values();
+        let mut closed = false;
+        for (window, _) in windows.filter(|(_, w)| w.pid == Some(pid)) {
+            window.close();
+            closed = true;
+        }
+        if !closed {
+            isle_integrations::load::terminate(pid, start);
+        }
+    }
+
     fn on_window_attention(&mut self, app_id: String, title: String, qh: &QueueHandle<Self>) {
         let cfg = &self.state.config.notifications;
         if !cfg.window_attention
@@ -3447,8 +3531,27 @@ impl KeyboardHandler for IsleApp {
             Keysym::BackSpace => {
                 self.apply_command(IslandCommand::Backspace, qh);
             }
-            Keysym::Left | Keysym::Up => self.apply_command(IslandCommand::Move(-1), qh),
-            Keysym::Right | Keysym::Down => self.apply_command(IslandCommand::Move(1), qh),
+            Keysym::Left => self.apply_command(IslandCommand::Arrow(-1, 0), qh),
+            Keysym::Right => self.apply_command(IslandCommand::Arrow(1, 0), qh),
+            Keysym::Up => self.apply_command(IslandCommand::Arrow(0, -1), qh),
+            Keysym::Down => self.apply_command(IslandCommand::Arrow(0, 1), qh),
+            Keysym::Tab => self.apply_command(IslandCommand::StepTab(1), qh),
+            Keysym::ISO_Left_Tab => self.apply_command(IslandCommand::StepTab(-1), qh),
+            Keysym::Delete => self.apply_command(IslandCommand::DeleteFocused, qh),
+            Keysym::_1
+            | Keysym::_2
+            | Keysym::_3
+            | Keysym::_4
+            | Keysym::_5
+            | Keysym::_6
+            | Keysym::_7
+                if self.modifiers.ctrl =>
+            {
+                let tab = ExpandedTab::ALL[(event.keysym.raw() - Keysym::_1.raw()) as usize];
+                if self.state.mode == IslandMode::Expanded {
+                    self.apply_command(IslandCommand::SelectTab(tab), qh);
+                }
+            }
             Keysym::Return | Keysym::KP_Enter => {
                 self.apply_command(IslandCommand::SubmitInput, qh);
             }
@@ -3466,11 +3569,15 @@ impl KeyboardHandler for IsleApp {
     fn release_key(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: KeyEvent,
+        event: KeyEvent,
     ) {
+        // Enter on a button works like the mouse: some act on release, or need holding.
+        if matches!(event.keysym, Keysym::Return | Keysym::KP_Enter) {
+            self.apply_command(IslandCommand::LeftRelease, qh);
+        }
     }
 
     fn update_modifiers(

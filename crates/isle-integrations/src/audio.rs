@@ -27,7 +27,6 @@ pub enum AudioCommand {
     /// Makes this sink (by PulseAudio name) the default output.
     SetDefaultSink(String),
     ToggleMute,
-    ToggleMicMute,
 }
 
 #[derive(Clone)]
@@ -60,10 +59,6 @@ impl AudioController {
 
     pub fn toggle_mute(&self) {
         self.send_cmd(AudioCommand::ToggleMute);
-    }
-
-    pub fn toggle_mic_mute(&self) {
-        self.send_cmd(AudioCommand::ToggleMicMute);
     }
 }
 
@@ -523,14 +518,6 @@ fn apply_audio_command(
 ) {
     let mut intro = context.introspect();
     match cmd {
-        AudioCommand::ToggleMicMute => {
-            let src_name = state.borrow().default_source.clone();
-            if src_name.is_empty() {
-                return;
-            }
-            let next_mute = !state.borrow().source_muted;
-            intro.set_source_mute_by_name(&src_name, next_mute, None);
-        }
         AudioCommand::ToggleMute => {
             let sink_name = state.borrow().default_sink.clone();
             if sink_name.is_empty() {

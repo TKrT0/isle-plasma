@@ -19,8 +19,8 @@ pub use config::{
     WindowMode, WorkspacePillConfig,
 };
 pub use control::{
-    AudioOutput, BluetoothStatus, ControlAction, ControlTile, Job, JobOp, NightLightStatus,
-    PhoneStatus, PowerProfile, PowerProfileStatus, Slider, UsbDrive,
+    AudioOutput, BluetoothStatus, ControlAction, ControlTile, Gadget, GadgetKind, Job, JobOp,
+    NightLightStatus, PhoneStatus, PowerProfile, PowerProfileStatus, SessionOp, Slider, UsbDrive,
 };
 pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};
 pub use motion::{CubicBezier, Spring1D};
@@ -29,7 +29,7 @@ pub use state::{
     ClipboardEntry, ClipboardFilter, ClipboardKind, ExpandedTab, FileCard, FileCardOp, FileOp,
     IslandCommand, IslandMode, IslandState, NOTIFICATION_HISTORY, NOTIFICATION_PAGE_ROWS,
     NetworkKind, NetworkStatus, NotifButton, NotificationMutation, NotificationRecord, OPEN_LINES,
-    PERMISSION_LINES, PendingNotifAction, PermissionAnswer, PermissionAsk, RecorderAction,
+    Offer, PERMISSION_LINES, PendingNotifAction, PermissionAnswer, PermissionAsk, RecorderAction,
     RecordingStatus, Snooze, StatusView, TaskMutation, TransientEvent, UsagePool, UsageWindow,
     file_url_path, is_picture, is_progress_update, notification_buttons, path_file_url, wrap_words,
 };

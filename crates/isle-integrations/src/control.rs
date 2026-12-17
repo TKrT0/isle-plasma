@@ -7,7 +7,7 @@
 use crate::events::{EventSink, SystemEvent};
 use futures_util::StreamExt;
 use isle_core::{
-    BluetoothStatus, ControlAction, NightLightStatus, PowerProfile, PowerProfileStatus,
+    BluetoothStatus, ControlAction, NightLightStatus, PowerProfile, PowerProfileStatus, SessionOp,
 };
 use std::collections::HashMap;
 use tokio::sync::mpsc;
@@ -467,15 +467,30 @@ pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>, si
                 sink(SystemEvent::KeepAwake(awake.is_some()));
                 result
             }
-            ControlAction::PickColor => match session_conn(&mut session).await {
-                // It ends when the user clicks: do not hold other actions meanwhile.
-                Some(conn) => {
-                    tokio::spawn(pick_color(conn.clone(), sink.clone()));
-                    Ok(())
+            ControlAction::Job(id, op) => crate::jobs::request(id, op).await,
+            ControlAction::Session(SessionOp::Suspend) => {
+                // Asked for by hand: our own "No suspender" must not stop it.
+                if awake.take().is_some() {
+                    sink(SystemEvent::KeepAwake(false));
                 }
+                match system_conn(&mut system).await {
+                    Some(conn) => conn
+                        .call_method(
+                            Some("org.freedesktop.login1"),
+                            "/org/freedesktop/login1",
+                            Some("org.freedesktop.login1.Manager"),
+                            "Suspend",
+                            &(true,),
+                        )
+                        .await
+                        .map(|_| ()),
+                    None => Ok(()),
+                }
+            }
+            ControlAction::Session(op) => match session_conn(&mut session).await {
+                Some(conn) => end_session(conn, op).await,
                 None => Ok(()),
             },
-            ControlAction::Job(id, op) => crate::jobs::request(id, op).await,
             // Audio and settings actions are handled by the app layer.
             _ => Ok(()),
         };
@@ -483,6 +498,19 @@ pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>, si
             warn!(?action, "control action failed: {err}");
         }
     }
+}
+
+/// Through Plasma, which lets the apps ask about unsaved work.
+async fn end_session(conn: &Connection, op: SessionOp) -> zbus::Result<()> {
+    let shutdown = ("org.kde.Shutdown", "/Shutdown");
+    let ((service, path), method) = match op {
+        SessionOp::Restart => (shutdown, "logoutAndReboot"),
+        SessionOp::PowerOff => (shutdown, "logoutAndShutdown"),
+        _ => (("org.freedesktop.ScreenSaver", "/ScreenSaver"), "Lock"),
+    };
+    conn.call_method(Some(service), path, Some(service), method, &())
+        .await
+        .map(|_| ())
 }
 
 async fn inhibit_sleep(conn: &Connection) -> zbus::Result<OwnedFd> {
@@ -496,29 +524,6 @@ async fn inhibit_sleep(conn: &Connection) -> zbus::Result<OwnedFd> {
     .await?
     .body()
     .deserialize()
-}
-
-/// KWin's picker. Cancelling it (Esc) comes back as an error: nothing to say.
-async fn pick_color(conn: Connection, sink: EventSink) {
-    // Let the island close, or it would be in the way.
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-    let reply = conn
-        .call_method(
-            Some(KWIN),
-            "/ColorPicker",
-            Some("org.kde.kwin.ColorPicker"),
-            "pick",
-            &(),
-        )
-        .await
-        .and_then(|r| r.body().deserialize::<(u32,)>());
-    match reply {
-        Ok((argb,)) => sink(SystemEvent::ColorPicked(format!(
-            "#{:06X}",
-            argb & 0x00ff_ffff
-        ))),
-        Err(err) => tracing::debug!("no colour picked: {err}"),
-    }
 }
 
 async fn set_brightness(conn: &Connection, percent: u8) -> zbus::Result<()> {

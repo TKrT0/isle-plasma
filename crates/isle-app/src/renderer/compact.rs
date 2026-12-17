@@ -830,7 +830,13 @@ impl Renderer {
                 }
 
                 let (title, sub) = match charge_state {
+                    BatteryChargeState::Charging if *percent >= 80 => {
+                        ("Cargando", "Ya puedes desconectarlo")
+                    }
                     BatteryChargeState::Charging => ("Cargando", "Cargador conectado"),
+                    BatteryChargeState::Full if *percent < 95 => {
+                        ("Carga lista", "En el límite de carga")
+                    }
                     BatteryChargeState::Full => ("Carga completa", "Batería al máximo"),
                     BatteryChargeState::Discharging if *percent <= 20 => {
                         ("Batería baja", "Conecta el cargador")

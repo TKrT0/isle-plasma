@@ -2,7 +2,7 @@ use crate::clipboard::{ClipboardController, watch_klipper_clipboard};
 use crate::events::{EventSink, SystemEvent};
 use crate::recorder::{RecorderController, run_recorder_loop};
 use futures_util::StreamExt;
-use isle_core::{BatteryChargeState, BatteryStatus, RecorderConfig};
+use isle_core::{BatteryChargeState, BatteryStatus, NotificationRecord, RecorderConfig};
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -196,6 +196,7 @@ pub fn spawn_runtime_monitors(
                     crate::config_watch::watch_config(sink.clone()),
                     crate::devices::watch_keyboard(sink.clone()),
                     crate::devices::watch_phone(sink.clone()),
+                    crate::devices::watch_gadgets(sink.clone()),
                     crate::devices::watch_usb(sink.clone()),
                     crate::devices::watch_camera(sink.clone()),
                     crate::control::run_control_loop(control_rx, sink.clone()),
@@ -600,11 +601,26 @@ fn ratio_percent(cur: i32, max: i32) -> u8 {
 
 fn map_upower_state(raw: u32) -> BatteryChargeState {
     match raw {
-        1 | 5 => BatteryChargeState::Charging,
+        1 => BatteryChargeState::Charging,
         2 | 6 => BatteryChargeState::Discharging,
-        4 => BatteryChargeState::Full,
+        // 5: plugged in but not charging, held at the laptop's charge limit.
+        4 | 5 => BatteryChargeState::Full,
         _ => BatteryChargeState::Unknown,
     }
+}
+
+/// Charging past this wears the battery.
+const UNPLUG_AT: u8 = 80;
+
+/// The laptop already stops charging there.
+fn stops_by_itself() -> bool {
+    let supplies = std::fs::read_dir("/sys/class/power_supply");
+    supplies.into_iter().flatten().flatten().any(|s| {
+        std::fs::read_to_string(s.path().join("charge_control_end_threshold"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u8>().ok())
+            .is_some_and(|limit| limit <= UNPLUG_AT)
+    })
 }
 
 async fn watch_upower_battery(sink: EventSink) {
@@ -669,6 +685,19 @@ async fn watch_upower_battery(sink: EventSink) {
                 if let Ok(raw) = change.get().await {
                     let pct = raw.round().clamp(0.0, 100.0) as u8;
                     if pct != last_percent {
+                        if last_state == BatteryChargeState::Charging
+                            && last_percent < UNPLUG_AT
+                            && pct >= UNPLUG_AT
+                            && !stops_by_itself()
+                        {
+                            sink(SystemEvent::Notice(Box::new(NotificationRecord {
+                                app: "Batería".into(),
+                                summary: format!("Batería al {pct} %"),
+                                body: "Ya puedes desconectar el cargador: cuidas la batería.".into(),
+                                desktop_entry: None,
+                                ..Default::default()
+                            })));
+                        }
                         last_percent = pct;
                         let low_tier = if last_state == BatteryChargeState::Discharging {
                             if pct <= 5 { Some(5) }
