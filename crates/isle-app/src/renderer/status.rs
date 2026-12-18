@@ -27,6 +27,7 @@ pub enum StatusHitKind {
     Tray(usize),
     Layout,
     Usb,
+    Network,
     MenuRow(i32),
     MenuBack,
     /// Menu background (swallows clicks between rows).
@@ -576,6 +577,13 @@ impl Renderer {
                             fg.with_alpha(0.7),
                         ),
                     }
+                    frame.hits.push(StatusHit {
+                        x: x - 4.0,
+                        y: pill.y,
+                        w: ICON + 8.0,
+                        h: pill.height,
+                        kind: StatusHitKind::Network,
+                    });
                 }
                 Item::Volume => {
                     let (percent, muted) = view.volume.expect("volume item implies level");

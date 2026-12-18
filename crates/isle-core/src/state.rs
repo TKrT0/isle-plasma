@@ -2,9 +2,9 @@ use crate::TrayIcon;
 use crate::clip::{Flavor, QrCode, fold};
 use crate::config::{Config, IdleMode, WindowMode};
 use crate::control::{
-    AudioOutput, BluetoothStatus, ControlAction, ControlTile, Gadget, Job, JobOp, NightLightStatus,
-    PhoneOp, PhoneStatus, PowerProfileStatus, SessionOp, Slider, UsbDrive, next_audio_output,
-    slider_percent,
+    AudioOutput, BluetoothStatus, ControlAction, ControlTile, Gadget, Job, JobOp, NetworkList,
+    NightLightStatus, PhoneOp, PhoneStatus, PowerProfileStatus, SessionOp, Slider, UsbDrive,
+    WifiPasswordPrompt, WifiSecurity, WifiState, next_audio_output, slider_percent,
 };
 use crate::dodge::Dodge;
 use crate::geometry::PillRect;
@@ -30,6 +30,10 @@ pub const CLOSE_FADE: Duration = Duration::from_millis(110);
 pub const NOTIFICATION_HISTORY: usize = 50;
 /// Notification cards visible at once on the Notifications page (the rest scroll).
 pub const NOTIFICATION_PAGE_ROWS: usize = 2;
+/// Network rows visible at once in the Control → Networks subview.
+pub const NETWORK_ROWS: usize = 4;
+/// Maximum characters accepted in the inline Wi-Fi password field (WPA-PSK hex max is 64).
+const MAX_WIFI_PASS_CHARS: usize = 64;
 /// Notifications arriving closer than this are folded into one "N nuevas" alert.
 const NOTIFICATION_BURST_WINDOW: Duration = Duration::from_millis(2500);
 const NOTIFICATION_PEEK: Duration = Duration::from_millis(4500);
@@ -866,6 +870,14 @@ pub enum IslandCommand {
     QuickAdd,
     AddReminder(String),
     UpdateNetwork(NetworkStatus),
+    UpdateNetworkList(NetworkList),
+    /// Network action failed; optionally re-opens the password bar for that SSID.
+    NetworkError {
+        message: String,
+        retry_password_for: Option<(String, String, WifiSecurity)>,
+    },
+    /// Opens Control directly on the Networks subview, or collapses if already showing it.
+    OpenNetworks,
     UpdateBluetooth(Option<BluetoothStatus>),
     UpdateAudioOutputs(Vec<AudioOutput>, String),
     UpdateNightLight(Option<NightLightStatus>),
@@ -1005,6 +1017,28 @@ pub enum HitAction {
     RecordingSaveReplay,
     Collapse,
     ControlTile(ControlTile),
+    /// Opens the Networks subview inside Control.
+    OpenNetworks,
+    /// Returns from the Networks subview to Control.
+    CloseNetworks,
+    /// Triggers a manual Wi-Fi scan.
+    ScanNetworks,
+    /// Opens KDE System Settings network page from the Networks header.
+    OpenNetworkSettings,
+    /// Connects to (or prompts password for) `network_list.wifi[index]`.
+    WifiRow(usize),
+    /// Disconnects `network_list.wifi[index]`.
+    WifiDisconnect(usize),
+    /// Forgets (deletes) the saved profile of `network_list.wifi[index]`.
+    WifiForget(usize),
+    /// Disconnects the active wired connection.
+    WiredDisconnect,
+    /// Toggles showing the Wi-Fi password in plain text.
+    WifiPasswordReveal,
+    /// Submits the inline Wi-Fi password.
+    WifiPasswordSubmit,
+    /// Cancels the inline Wi-Fi password prompt.
+    WifiPasswordCancel,
     Slider(Slider),
     ToggleMute,
     ToggleMicMute,
@@ -1173,6 +1207,12 @@ pub struct IslandState {
     pub clear_confirm_until: Option<Instant>,
     /// The power buttons are showing.
     pub power_menu: bool,
+    /// Control tab is showing the Networks subview instead of the main grid.
+    pub network_view: bool,
+    pub network_list: NetworkList,
+    pub network_scroll: usize,
+    pub network_password: Option<WifiPasswordPrompt>,
+    pub network_error: Option<String>,
     /// Restarting or shutting down needs the button held: which one and since when.
     power_hold: Option<(SessionOp, Instant)>,
     /// When the computer turns itself off.
@@ -1320,6 +1360,11 @@ impl IslandState {
             pending_clipboard_clear: false,
             clear_confirm_until: None,
             power_menu: false,
+            network_view: false,
+            network_list: NetworkList::default(),
+            network_scroll: 0,
+            network_password: None,
+            network_error: None,
             power_hold: None,
             power_off_at: None,
             pending_offer: None,
@@ -2452,6 +2497,86 @@ impl IslandState {
         self.sync_mode_and_targets();
     }
 
+    /// Visible rows in the Networks subview (one less while the password bar is open).
+    pub fn network_visible_rows(&self) -> usize {
+        if self.network_password.is_some() {
+            NETWORK_ROWS.saturating_sub(1)
+        } else {
+            NETWORK_ROWS
+        }
+    }
+
+    fn network_total_rows(&self) -> usize {
+        usize::from(self.network_list.wired.is_some()) + self.network_list.wifi.len()
+    }
+
+    fn clamp_network_scroll(&mut self) {
+        let max = self
+            .network_total_rows()
+            .saturating_sub(self.network_visible_rows());
+        self.network_scroll = self.network_scroll.min(max);
+    }
+
+    fn open_network_view(&mut self) {
+        self.power_menu = false;
+        self.network_scroll = 0;
+        self.network_password = None;
+        self.network_error = None;
+        if let Some(net) = &self.network {
+            self.network_list.wifi_enabled = net.wifi_enabled;
+        }
+        if !self.network_view {
+            self.network_view = true;
+            self.pending_controls
+                .push(ControlAction::NetworkWatch(true));
+        }
+    }
+
+    fn close_network_view(&mut self) -> bool {
+        self.network_password = None;
+        self.network_error = None;
+        self.network_scroll = 0;
+        if std::mem::take(&mut self.network_view) {
+            self.pending_controls
+                .push(ControlAction::NetworkWatch(false));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn submit_wifi_password(&mut self) -> bool {
+        let Some(prompt) = &self.network_password else {
+            return false;
+        };
+        if prompt.input.is_empty() {
+            return false;
+        }
+        if prompt.security == WifiSecurity::Psk && prompt.input.chars().count() < 8 {
+            self.network_error = Some("Mínimo 8 caracteres".into());
+            return true;
+        }
+        let prompt = self.network_password.take().expect("checked");
+        self.network_error = None;
+        if let Some(row) = self
+            .network_list
+            .wifi
+            .iter_mut()
+            .find(|w| w.ssid == prompt.ssid)
+        {
+            row.state = WifiState::Connecting;
+        }
+        self.pending_controls.push(ControlAction::WifiConnect {
+            ssid: prompt.ssid,
+            ap_path: prompt.ap_path,
+            connection_path: None,
+            security: prompt.security,
+            password: Some(prompt.input),
+        });
+        self.clamp_network_scroll();
+        true
+    }
+
     fn sync_mode_and_targets(&mut self) {
         self.raise_waiting();
         if self.mode != IslandMode::Expanded {
@@ -2462,6 +2587,7 @@ impl IslandState {
             self.notif_open = None;
             self.power_menu = false;
             self.power_hold = None;
+            self.close_network_view();
             self.leave_keys();
         }
         self.sync_notification_pause();
@@ -2677,6 +2803,7 @@ impl IslandState {
                     .find(|t| t.contains(x, y))
                     .and_then(|t| match t.action {
                         HitAction::ControlTile(tile) => Some(tile),
+                        HitAction::OpenNetworks => Some(ControlTile::Wifi),
                         _ => None,
                     });
                 if self.mode == IslandMode::Expanded
@@ -2703,6 +2830,21 @@ impl IslandState {
                 if std::mem::take(&mut self.power_menu) && self.mode == IslandMode::Expanded {
                     return true;
                 }
+                if self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.network_password.take().is_some()
+                {
+                    self.network_error = None;
+                    self.clamp_network_scroll();
+                    return true;
+                }
+                if self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.close_network_view()
+                {
+                    self.leave_keys();
+                    return true;
+                }
                 if self.on_clips() && self.clip_qr.take().is_some() {
                     return true;
                 }
@@ -2720,6 +2862,24 @@ impl IslandState {
                 }
             }
             IslandCommand::TextInput(text) => {
+                if self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.network_view
+                    && let Some(prompt) = &mut self.network_password
+                {
+                    let room = MAX_WIFI_PASS_CHARS.saturating_sub(prompt.input.chars().count());
+                    let typed: String = text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(room)
+                        .collect();
+                    if !typed.is_empty() {
+                        prompt.input.push_str(&typed);
+                        self.network_error = None;
+                        return true;
+                    }
+                    return false;
+                }
                 if let Some((_, reply)) = &mut self.reply {
                     let room = MAX_REPLY_CHARS.saturating_sub(reply.chars().count());
                     reply.extend(text.chars().filter(|c| !c.is_control()).take(room));
@@ -2753,6 +2913,17 @@ impl IslandState {
                 false
             }
             IslandCommand::Backspace => {
+                if self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.network_view
+                    && let Some(prompt) = &mut self.network_password
+                {
+                    let changed = prompt.input.pop().is_some();
+                    if changed {
+                        self.network_error = None;
+                    }
+                    return changed;
+                }
                 if let Some((_, reply)) = &mut self.reply {
                     return reply.pop().is_some();
                 }
@@ -2770,6 +2941,14 @@ impl IslandState {
                     return true;
                 }
                 false
+            }
+            IslandCommand::SubmitInput
+                if self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.network_view
+                    && self.network_password.is_some() =>
+            {
+                self.submit_wifi_password()
             }
             IslandCommand::SubmitInput
                 if self.mode == IslandMode::Expanded && self.key_target().is_some() =>
@@ -2834,7 +3013,7 @@ impl IslandState {
                 true
             }
             IslandCommand::StepTab(step) => {
-                if self.mode != IslandMode::Expanded {
+                if self.mode != IslandMode::Expanded || self.network_password.is_some() {
                     return false;
                 }
                 let all = self.tabs();
@@ -2843,7 +3022,10 @@ impl IslandState {
                 self.apply(IslandCommand::SelectTab(all[next as usize]), now)
             }
             IslandCommand::Arrow(dx, dy) => {
-                if self.mode != IslandMode::Expanded || self.quick_add {
+                if self.mode != IslandMode::Expanded
+                    || self.quick_add
+                    || self.network_password.is_some()
+                {
                     return false;
                 }
                 let cards = self.on_clips() && self.clip_qr.is_none() && self.key_nav.is_none();
@@ -2884,7 +3066,7 @@ impl IslandState {
                 self.leave_keys();
                 self.power_menu = false;
                 self.quick_add = false;
-                let was_open = self.notif_open.take().is_some();
+                let was_open = self.notif_open.take().is_some() | self.close_network_view();
                 if self.active_tab != tab {
                     self.prev_tab = self.active_tab;
                     self.active_tab = tab;
@@ -2940,6 +3122,63 @@ impl IslandState {
                 let changed = self.network.as_ref() != Some(&status);
                 self.network = Some(status);
                 changed && self.mode == IslandMode::Expanded
+            }
+            IslandCommand::UpdateNetworkList(list) => {
+                if !list.wifi_enabled {
+                    self.network_password = None;
+                } else if let Some(prompt) = &self.network_password
+                    && list
+                        .wifi
+                        .iter()
+                        .any(|w| w.ssid == prompt.ssid && w.state == WifiState::Connected)
+                {
+                    self.network_password = None;
+                }
+                let changed = self.network_list != list;
+                self.network_list = list;
+                self.clamp_network_scroll();
+                changed
+                    && self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.network_view
+            }
+            IslandCommand::NetworkError {
+                message,
+                retry_password_for,
+            } => {
+                self.network_error = Some(message);
+                if let Some((ssid, ap_path, security)) = retry_password_for
+                    && self.network_view
+                {
+                    self.leave_keys();
+                    self.network_password = Some(WifiPasswordPrompt {
+                        ssid,
+                        ap_path,
+                        security,
+                        input: String::new(),
+                        reveal: false,
+                    });
+                    self.clamp_network_scroll();
+                }
+                self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.network_view
+            }
+            IslandCommand::OpenNetworks => {
+                self.task_input_focused = false;
+                self.quick_add = false;
+                if self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.network_view
+                {
+                    self.mode = IslandMode::Idle;
+                } else {
+                    self.apply(IslandCommand::SelectTab(ExpandedTab::Control), now);
+                    self.mode = IslandMode::Expanded;
+                    self.open_network_view();
+                }
+                self.sync_mode_and_targets();
+                true
             }
             IslandCommand::UpdateAudioOutputs(outputs, default) => {
                 let changed = self.audio_outputs != outputs || self.audio_default != default;
@@ -3205,6 +3444,21 @@ impl IslandState {
                 changed
             }
             IslandCommand::Scroll(dy) if self.active_tab == ExpandedTab::Control => {
+                if self.mode != IslandMode::Expanded || dy == 0.0 {
+                    return false;
+                }
+                if self.network_view {
+                    let max = self
+                        .network_total_rows()
+                        .saturating_sub(self.network_visible_rows());
+                    let before = self.network_scroll.min(max);
+                    self.network_scroll = if dy > 0.0 {
+                        (before + 1).min(max)
+                    } else {
+                        before.saturating_sub(1)
+                    };
+                    return self.network_scroll != before;
+                }
                 let slider = self.pointer_pos.and_then(|(x, y)| {
                     self.hit_targets
                         .iter()
@@ -3214,7 +3468,7 @@ impl IslandState {
                             _ => None,
                         })
                 });
-                let Some(slider) = slider.filter(|_| self.mode == IslandMode::Expanded) else {
+                let Some(slider) = slider else {
                     return false;
                 };
                 let current = match slider {
@@ -3729,6 +3983,121 @@ impl IslandState {
             HitAction::ControlTile(tile) => {
                 self.control_tile_clicked(tile, now);
                 true
+            }
+            HitAction::OpenNetworks => {
+                self.leave_keys();
+                self.open_network_view();
+                true
+            }
+            HitAction::CloseNetworks => {
+                self.leave_keys();
+                self.close_network_view()
+            }
+            HitAction::ScanNetworks => {
+                if self.network_list.wifi_enabled && !self.network_list.scanning {
+                    self.network_list.scanning = true;
+                    self.network_error = None;
+                    self.pending_controls.push(ControlAction::NetworkScan);
+                    true
+                } else {
+                    false
+                }
+            }
+            HitAction::OpenNetworkSettings => {
+                self.pending_controls
+                    .push(ControlAction::OpenSettings("kcm_networkmanagement"));
+                self.mode = IslandMode::Idle;
+                self.sync_mode_and_targets();
+                true
+            }
+            HitAction::WiredDisconnect => {
+                if let Some((_, path)) = &self.network_list.wired {
+                    self.pending_controls
+                        .push(ControlAction::NetworkDisconnect(path.clone()));
+                    self.network_error = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            HitAction::WifiDisconnect(index) => {
+                if let Some(row) = self.network_list.wifi.get(index)
+                    && let Some(path) = &row.active_path
+                {
+                    self.pending_controls
+                        .push(ControlAction::NetworkDisconnect(path.clone()));
+                    self.network_error = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            HitAction::WifiForget(index) => {
+                if let Some(row) = self.network_list.wifi.get(index)
+                    && let Some(path) = &row.connection_path
+                {
+                    self.pending_controls
+                        .push(ControlAction::NetworkForget(path.clone()));
+                    self.network_error = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            HitAction::WifiRow(index) => {
+                let Some(row) = self.network_list.wifi.get(index).cloned() else {
+                    return false;
+                };
+                if row.state != WifiState::Idle {
+                    return false;
+                }
+                self.network_error = None;
+                if row.connection_path.is_some() || row.security == WifiSecurity::Open {
+                    self.network_password = None;
+                    if let Some(r) = self.network_list.wifi.get_mut(index) {
+                        r.state = WifiState::Connecting;
+                    }
+                    self.pending_controls.push(ControlAction::WifiConnect {
+                        ssid: row.ssid,
+                        ap_path: row.ap_path,
+                        connection_path: row.connection_path,
+                        security: row.security,
+                        password: None,
+                    });
+                    self.clamp_network_scroll();
+                    true
+                } else if row.security == WifiSecurity::Enterprise {
+                    self.network_password = None;
+                    self.network_error = Some("Red empresarial: usa Ajustes".into());
+                    self.clamp_network_scroll();
+                    true
+                } else {
+                    self.leave_keys();
+                    self.network_password = Some(WifiPasswordPrompt {
+                        ssid: row.ssid,
+                        ap_path: row.ap_path,
+                        security: row.security,
+                        input: String::new(),
+                        reveal: false,
+                    });
+                    self.clamp_network_scroll();
+                    true
+                }
+            }
+            HitAction::WifiPasswordReveal => {
+                if let Some(prompt) = &mut self.network_password {
+                    prompt.reveal = !prompt.reveal;
+                    true
+                } else {
+                    false
+                }
+            }
+            HitAction::WifiPasswordSubmit => self.submit_wifi_password(),
+            HitAction::WifiPasswordCancel => {
+                self.network_error = None;
+                let closed = self.network_password.take().is_some();
+                self.clamp_network_scroll();
+                closed
             }
             HitAction::Job(id, op) => {
                 self.pending_controls.push(ControlAction::Job(id, op));
@@ -5287,5 +5656,140 @@ mod tests {
         assert_eq!(st.visible_files()[0].0, 2);
         st.apply(IslandCommand::DropHover(false), t0);
         assert!(st.mode != IslandMode::Expanded);
+    }
+
+    #[test]
+    fn networks_subview_lifecycle_password_and_actions() {
+        let mut st = test_state();
+        let t0 = Instant::now();
+        let net = |ssid: &str, saved: bool, sec: WifiSecurity, state: WifiState| {
+            crate::control::WifiNetwork {
+                ssid: ssid.into(),
+                ap_path: format!("/ap/{ssid}"),
+                connection_path: saved.then(|| format!("/conn/{ssid}")),
+                active_path: (state != WifiState::Idle).then(|| format!("/active/{ssid}")),
+                bars: 3,
+                strength: 70,
+                security: sec,
+                state,
+            }
+        };
+
+        // Opening Networks directly from status icon emits NetworkWatch(true).
+        st.apply(IslandCommand::OpenNetworks, t0);
+        assert_eq!(st.mode, IslandMode::Expanded);
+        assert_eq!(st.active_tab, ExpandedTab::Control);
+        assert!(st.network_view);
+        assert_eq!(st.pending_controls, vec![ControlAction::NetworkWatch(true)]);
+        st.pending_controls.clear();
+
+        st.apply(
+            IslandCommand::UpdateNetworkList(NetworkList {
+                wifi_available: true,
+                wifi_enabled: true,
+                scanning: false,
+                wired: None,
+                wifi: vec![
+                    net("Casa", true, WifiSecurity::Psk, WifiState::Connected),
+                    net("Oficina", true, WifiSecurity::Psk, WifiState::Idle),
+                    net("Cafe", false, WifiSecurity::Psk, WifiState::Idle),
+                    net("Corp", false, WifiSecurity::Enterprise, WifiState::Idle),
+                    net("Libre", false, WifiSecurity::Open, WifiState::Idle),
+                ],
+            }),
+            t0,
+        );
+
+        // Scrolling works over the network list.
+        assert!(st.apply(IslandCommand::Scroll(1.0), t0));
+        assert_eq!(st.network_scroll, 1);
+        assert!(st.apply(IslandCommand::Scroll(-1.0), t0));
+        assert_eq!(st.network_scroll, 0);
+
+        // Clicking a saved network connects immediately without password prompt.
+        st.handle_hit_action(HitAction::WifiRow(1), t0);
+        assert!(st.network_password.is_none());
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::WifiConnect {
+                ssid: "Oficina".into(),
+                ap_path: "/ap/Oficina".into(),
+                connection_path: Some("/conn/Oficina".into()),
+                security: WifiSecurity::Psk,
+                password: None,
+            }]
+        );
+        st.pending_controls.clear();
+
+        // Clicking Enterprise shows a friendly hint instead of password bar.
+        st.handle_hit_action(HitAction::WifiRow(3), t0);
+        assert!(st.network_password.is_none());
+        assert!(
+            st.network_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Ajustes"))
+        );
+
+        // Clicking an unsaved PSK network opens the inline password bar.
+        st.handle_hit_action(HitAction::WifiRow(2), t0);
+        assert_eq!(
+            st.network_password.as_ref().map(|p| p.ssid.as_str()),
+            Some("Cafe")
+        );
+        st.apply(IslandCommand::TextInput("1234".into()), t0);
+        st.apply(IslandCommand::SubmitInput, t0);
+        assert_eq!(st.network_error.as_deref(), Some("Mínimo 8 caracteres"));
+        assert!(st.pending_controls.is_empty());
+
+        st.apply(IslandCommand::TextInput("5678".into()), t0);
+        st.apply(IslandCommand::SubmitInput, t0);
+        assert!(st.network_password.is_none());
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::WifiConnect {
+                ssid: "Cafe".into(),
+                ap_path: "/ap/Cafe".into(),
+                connection_path: None,
+                security: WifiSecurity::Psk,
+                password: Some("12345678".into()),
+            }]
+        );
+        st.pending_controls.clear();
+
+        // Disconnect and forget emit their corresponding actions.
+        st.handle_hit_action(HitAction::WifiDisconnect(0), t0);
+        st.handle_hit_action(HitAction::WifiForget(1), t0);
+        assert_eq!(
+            st.pending_controls,
+            vec![
+                ControlAction::NetworkDisconnect("/active/Casa".into()),
+                ControlAction::NetworkForget("/conn/Oficina".into()),
+            ]
+        );
+        st.pending_controls.clear();
+
+        // First Escape returns to Control and emits NetworkWatch(false).
+        st.apply(IslandCommand::Escape, t0);
+        assert_eq!(st.mode, IslandMode::Expanded);
+        assert!(!st.network_view);
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::NetworkWatch(false)]
+        );
+        st.pending_controls.clear();
+
+        // Right-clicking OpenNetworks opens kcm_networkmanagement.
+        st.hit_targets = vec![HitTarget {
+            x: 50.0,
+            y: 50.0,
+            width: 80.0,
+            height: 40.0,
+            action: HitAction::OpenNetworks,
+        }];
+        st.apply(IslandCommand::RightClick(60.0, 60.0), t0);
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::OpenSettings("kcm_networkmanagement")]
+        );
     }
 }

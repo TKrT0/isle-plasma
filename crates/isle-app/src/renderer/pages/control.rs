@@ -2,7 +2,9 @@
 //! power buttons on the right. Click a tile to toggle, right click to open its System Settings page.
 
 use super::*;
-use isle_core::{ControlTile, GadgetKind, NetworkKind, SessionOp, Slider};
+use isle_core::{
+    ControlTile, GadgetKind, NetworkKind, SessionOp, Slider, WifiNetwork, WifiSecurity, WifiState,
+};
 
 /// Left column: four tiles.
 const LEFT_W: f32 = 274.0;
@@ -129,6 +131,10 @@ impl Renderer {
         scale: f32,
     ) {
         let theme = &state.theme;
+        if state.network_view {
+            self.draw_networks_view(pixmap, state, hits, x, y, w, h, alpha, scale);
+            return;
+        }
         let pointer = state.pointer_pos;
         let tile = ((LEFT_W - TILE_GAP) * 0.5, (h - TILE_GAP) * 0.5);
         for (i, t) in ControlTile::GRID.into_iter().enumerate() {
@@ -351,17 +357,31 @@ impl Renderer {
     ) {
         let theme = &state.theme;
         let view = tile_view(state, tile);
-        let target = HitTarget {
+        let split_wifi = tile == ControlTile::Wifi && view.available;
+        let split_w = 34.0;
+        let toggle_target = HitTarget {
             x: tx,
             y: ty,
-            width: tw,
+            width: if split_wifi { split_w } else { tw },
             height: th,
             action: HitAction::ControlTile(tile),
         };
-        let hovered = view.available
+        let open_target = HitTarget {
+            x: tx + split_w,
+            y: ty,
+            width: tw - split_w,
+            height: th,
+            action: HitAction::OpenNetworks,
+        };
+        let icon_hovered = view.available
             && state
                 .pointer_pos
-                .is_some_and(|(px, py)| target.contains(px, py));
+                .is_some_and(|(px, py)| toggle_target.contains(px, py));
+        let body_hovered = split_wifi
+            && state
+                .pointer_pos
+                .is_some_and(|(px, py)| open_target.contains(px, py));
+        let hovered = icon_hovered || body_hovered;
         let a = if view.available { alpha } else { alpha * 0.45 };
         let radius = 14.0;
         let bg = if view.on {
@@ -401,6 +421,15 @@ impl Renderer {
         let white = Rgba::rgb(255, 255, 255);
         let cy = ty + th * 0.5;
         let (icon_x, text_x) = (tx + 18.0, tx + 34.0);
+        if split_wifi && icon_hovered {
+            draw_circle(
+                pixmap,
+                icon_x * scale,
+                cy * scale,
+                13.0 * scale,
+                white.with_alpha(0.18 * a),
+            );
+        }
         if tile == ControlTile::Wifi {
             let (bars, off) = match &state.network {
                 Some(n) if n.wifi_enabled && n.kind == NetworkKind::Wifi => (n.bars, false),
@@ -438,7 +467,7 @@ impl Renderer {
         );
         self.draw_text(
             pixmap,
-            &truncate(&view.subtitle, 15),
+            &truncate(&view.subtitle, if split_wifi { 12 } else { 15 }),
             text_x,
             cy + 1.0,
             10.2,
@@ -446,8 +475,23 @@ impl Renderer {
             white.with_alpha(if view.on { 0.82 } else { 0.6 } * a),
             scale,
         );
+        if split_wifi {
+            self.draw_text(
+                pixmap,
+                "›",
+                tx + tw - 14.0,
+                cy - 9.0,
+                14.5,
+                true,
+                white.with_alpha(if body_hovered { 0.95 } else { 0.55 } * a),
+                scale,
+            );
+        }
         if view.available {
-            hits.targets.push(target);
+            hits.targets.push(toggle_target);
+            if split_wifi {
+                hits.targets.push(open_target);
+            }
         }
     }
 
@@ -765,5 +809,814 @@ impl Renderer {
             height: 22.0,
             action: HitAction::Slider(slider),
         });
+    }
+
+    /// Networks subview inside Control: Wi-Fi toggle, scan, active connection, nearby Wi-Fi
+    /// list with scroll, forget saved profile, and inline password prompt.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_networks_view(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let pointer = state.pointer_pos;
+        let white = Rgba::rgb(255, 255, 255);
+        let list = &state.network_list;
+        let wifi_on = list.wifi_enabled;
+
+        // ── Header row ────────────────────────────────────────────────────────
+        let hdr_h = 24.0;
+        let back_w = 72.0;
+        let back_hover = pointer
+            .is_some_and(|(px, py)| px >= x && px <= x + back_w && py >= y && py <= y + hdr_h);
+        draw_frosted_button(pixmap, x, y, back_w, hdr_h, back_hover, theme, alpha, scale);
+        self.draw_text(
+            pixmap,
+            "‹  Redes",
+            x + 11.0,
+            y + 5.0,
+            11.5,
+            true,
+            theme.text_primary.with_alpha(alpha),
+            scale,
+        );
+        hits.targets.push(HitTarget {
+            x,
+            y,
+            width: back_w,
+            height: hdr_h,
+            action: HitAction::CloseNetworks,
+        });
+
+        // Right-aligned controls: [Wi-Fi toggle] [Buscar] [Ajustes]
+        let gear_cx = x + w - 12.0;
+        let gear_cy = y + hdr_h * 0.5;
+        self.draw_round_button(
+            pixmap,
+            state,
+            hits,
+            CachedIconId::Sliders,
+            HitAction::OpenNetworkSettings,
+            (gear_cx, gear_cy),
+            false,
+            alpha,
+            scale,
+        );
+
+        let scan_label = if list.scanning {
+            "Buscando…"
+        } else {
+            "Buscar"
+        };
+        let scan_w = if list.scanning { 86.0 } else { 68.0 };
+        let scan_x = gear_cx - 13.0 - 6.0 - scan_w;
+        let can_scan = wifi_on && !list.scanning;
+        let scan_hover = can_scan
+            && pointer.is_some_and(|(px, py)| {
+                px >= scan_x && px <= scan_x + scan_w && py >= y && py <= y + hdr_h
+            });
+        let scan_alpha = if wifi_on { alpha } else { alpha * 0.45 };
+        draw_frosted_button(
+            pixmap, scan_x, y, scan_w, hdr_h, scan_hover, theme, scan_alpha, scale,
+        );
+        self.draw_cached_icon(
+            pixmap,
+            CachedIconId::Restart,
+            (scan_x + 13.0) * scale,
+            (y + hdr_h * 0.5) * scale,
+            12.0 * scale,
+            theme.text_primary.with_alpha(0.88 * scan_alpha),
+        );
+        self.draw_text(
+            pixmap,
+            scan_label,
+            scan_x + 23.0,
+            y + 5.5,
+            10.8,
+            false,
+            theme.text_primary.with_alpha(0.92 * scan_alpha),
+            scale,
+        );
+        if can_scan {
+            hits.targets.push(HitTarget {
+                x: scan_x,
+                y,
+                width: scan_w,
+                height: hdr_h,
+                action: HitAction::ScanNetworks,
+            });
+        }
+
+        let toggle_w = 66.0;
+        let toggle_x = scan_x - 6.0 - toggle_w;
+        let toggle_hover = pointer.is_some_and(|(px, py)| {
+            px >= toggle_x && px <= toggle_x + toggle_w && py >= y && py <= y + hdr_h
+        });
+        let toggle_bg = if wifi_on {
+            theme
+                .signal_blue
+                .with_alpha(if toggle_hover { 0.95 } else { 0.82 } * alpha)
+        } else {
+            let bg = if toggle_hover {
+                theme.glass_button_hover
+            } else {
+                theme.glass_button
+            };
+            bg.with_alpha((bg.a as f32 / 255.0) * alpha)
+        };
+        if let Some(p) = rounded_rect_path(
+            toggle_x * scale,
+            y * scale,
+            toggle_w * scale,
+            hdr_h * scale,
+            (hdr_h * 0.5) * scale,
+        ) {
+            fill_path(pixmap, &p, toggle_bg);
+        }
+        if wifi_on {
+            draw_top_highlight_rim(
+                pixmap,
+                toggle_x * scale,
+                y * scale,
+                toggle_w * scale,
+                hdr_h * scale,
+                (hdr_h * 0.5) * scale,
+                alpha,
+                scale,
+            );
+        }
+        self.draw_wifi(
+            pixmap,
+            (toggle_x + 15.0) * scale,
+            (y + hdr_h * 0.5) * scale,
+            13.0 * scale,
+            if wifi_on { 4 } else { 0 },
+            !wifi_on,
+            white.with_alpha(alpha),
+        );
+        self.draw_text(
+            pixmap,
+            "Wi-Fi",
+            toggle_x + 26.0,
+            y + 5.5,
+            10.8,
+            true,
+            white.with_alpha(alpha),
+            scale,
+        );
+        hits.targets.push(HitTarget {
+            x: toggle_x,
+            y,
+            width: toggle_w,
+            height: hdr_h,
+            action: HitAction::ControlTile(ControlTile::Wifi),
+        });
+
+        // Error feedback right next to the Back button.
+        if let Some(err) = &state.network_error {
+            let err_x = x + back_w + 10.0;
+            let avail_w = (toggle_x - err_x - 8.0).max(0.0);
+            if avail_w > 40.0 {
+                let max_chars = (avail_w / 6.2) as usize;
+                self.draw_text(
+                    pixmap,
+                    &truncate(err, max_chars.max(8)),
+                    err_x,
+                    y + 5.5,
+                    10.8,
+                    true,
+                    theme.negative.with_alpha(alpha),
+                    scale,
+                );
+            }
+        }
+
+        // ── Scrollable network rows ───────────────────────────────────────────
+        enum NetRow<'a> {
+            Wired(&'a str),
+            Wifi(usize, &'a WifiNetwork),
+        }
+        let mut rows: Vec<NetRow<'_>> = Vec::new();
+        if let Some((name, _)) = &list.wired {
+            rows.push(NetRow::Wired(name));
+        }
+        for (i, net) in list.wifi.iter().enumerate() {
+            rows.push(NetRow::Wifi(i, net));
+        }
+
+        let list_y = y + 31.0;
+        let visible = state.network_visible_rows();
+        let has_scroll = rows.len() > visible;
+        let list_w = if has_scroll { w - 9.0 } else { w };
+
+        if !wifi_on && rows.is_empty() {
+            let msg = "Wi-Fi desactivado";
+            let mw = self.text_width(msg, 12.2, true, scale);
+            self.draw_text(
+                pixmap,
+                msg,
+                x + (w - mw) * 0.5,
+                list_y + 34.0,
+                12.2,
+                true,
+                theme.text_primary.with_alpha(0.75 * alpha),
+                scale,
+            );
+            let hint = "Pulsa Wi-Fi arriba para activarlo y buscar redes";
+            let hw = self.text_width(hint, 10.4, false, scale);
+            self.draw_text(
+                pixmap,
+                hint,
+                x + (w - hw) * 0.5,
+                list_y + 54.0,
+                10.4,
+                false,
+                theme.text_secondary.with_alpha(0.65 * alpha),
+                scale,
+            );
+        } else if rows.is_empty() {
+            let msg = if list.scanning {
+                "Buscando redes…"
+            } else if !list.wifi_available {
+                "No hay adaptador Wi-Fi"
+            } else {
+                "No se encontraron redes"
+            };
+            let mw = self.text_width(msg, 11.8, false, scale);
+            self.draw_text(
+                pixmap,
+                msg,
+                x + (w - mw) * 0.5,
+                list_y + 42.0,
+                11.8,
+                false,
+                theme.text_secondary.with_alpha(0.78 * alpha),
+                scale,
+            );
+        } else {
+            let row_h = 26.0;
+            let row_gap = 3.0;
+            for (slot, row) in rows
+                .iter()
+                .skip(state.network_scroll)
+                .take(visible)
+                .enumerate()
+            {
+                let ry = list_y + slot as f32 * (row_h + row_gap);
+                let row_hover = pointer.is_some_and(|(px, py)| {
+                    px >= x && px <= x + list_w && py >= ry && py <= ry + row_h
+                });
+                match *row {
+                    NetRow::Wired(name) => {
+                        self.draw_wired_row(
+                            pixmap, state, hits, name, x, ry, list_w, row_h, row_hover, alpha,
+                            scale,
+                        );
+                    }
+                    NetRow::Wifi(idx, net) => {
+                        self.draw_wifi_row(
+                            pixmap, state, hits, idx, net, x, ry, list_w, row_h, row_hover, alpha,
+                            scale,
+                        );
+                    }
+                }
+            }
+            if has_scroll {
+                let track_h = visible as f32 * (row_h + row_gap) - row_gap;
+                let max_scroll = rows.len().saturating_sub(visible).max(1);
+                let thumb_h = (track_h * (visible as f32 / rows.len() as f32)).max(16.0);
+                let thumb_y = list_y
+                    + (track_h - thumb_h)
+                        * (state.network_scroll.min(max_scroll) as f32 / max_scroll as f32);
+                if let Some(p) = rounded_rect_path(
+                    (x + w - 4.0) * scale,
+                    thumb_y * scale,
+                    3.0 * scale,
+                    thumb_h * scale,
+                    1.5 * scale,
+                ) {
+                    fill_path(pixmap, &p, white.with_alpha(0.28 * alpha));
+                }
+            }
+        }
+
+        // ── Inline Wi-Fi password bar ─────────────────────────────────────────
+        if let Some(prompt) = &state.network_password {
+            self.draw_wifi_password_bar(
+                pixmap,
+                state,
+                hits,
+                prompt,
+                x,
+                y + h - 29.0,
+                w,
+                29.0,
+                alpha,
+                scale,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wired_row(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        name: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        hovered: bool,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let cy = y + h * 0.5;
+        if let Some(p) = rounded_rect_path(x * scale, y * scale, w * scale, h * scale, 9.0 * scale)
+        {
+            fill_path(
+                pixmap,
+                &p,
+                theme
+                    .signal_blue
+                    .with_alpha(if hovered { 0.28 } else { 0.20 } * alpha),
+            );
+        }
+        self.draw_cached_icon(
+            pixmap,
+            CachedIconId::Ethernet,
+            (x + 15.0) * scale,
+            cy * scale,
+            14.0 * scale,
+            theme.text_primary.with_alpha(alpha),
+        );
+        self.draw_text(
+            pixmap,
+            &truncate(name, 26),
+            x + 30.0,
+            cy - 6.8,
+            11.4,
+            true,
+            theme.text_primary.with_alpha(alpha),
+            scale,
+        );
+        let btn_w = 78.0;
+        let btn_h = 20.0;
+        let btn_x = x + w - btn_w - 5.0;
+        let btn_y = cy - btn_h * 0.5;
+        let btn_hover = state.pointer_pos.is_some_and(|(px, py)| {
+            px >= btn_x && px <= btn_x + btn_w && py >= btn_y && py <= btn_y + btn_h
+        });
+        draw_frosted_button(
+            pixmap, btn_x, btn_y, btn_w, btn_h, btn_hover, theme, alpha, scale,
+        );
+        self.draw_text(
+            pixmap,
+            "Desconectar",
+            btn_x + 8.0,
+            btn_y + 4.0,
+            10.2,
+            false,
+            theme.text_primary.with_alpha(0.92 * alpha),
+            scale,
+        );
+        hits.targets.push(HitTarget {
+            x: btn_x,
+            y: btn_y,
+            width: btn_w,
+            height: btn_h,
+            action: HitAction::WiredDisconnect,
+        });
+        let status = "Cable · Conectado";
+        let sw = self.text_width(status, 10.2, false, scale);
+        self.draw_text(
+            pixmap,
+            status,
+            btn_x - sw - 10.0,
+            cy - 6.0,
+            10.2,
+            false,
+            theme.signal_green.with_alpha(0.95 * alpha),
+            scale,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wifi_row(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        idx: usize,
+        net: &WifiNetwork,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        hovered: bool,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let white = Rgba::rgb(255, 255, 255);
+        let cy = y + h * 0.5;
+        let connected = net.state == WifiState::Connected;
+        let connecting = net.state == WifiState::Connecting;
+        let prompting = state
+            .network_password
+            .as_ref()
+            .is_some_and(|p| p.ssid == net.ssid);
+
+        let bg = if connected || prompting {
+            Some(
+                theme
+                    .signal_blue
+                    .with_alpha(if hovered { 0.30 } else { 0.22 } * alpha),
+            )
+        } else if hovered {
+            Some(white.with_alpha(0.09 * alpha))
+        } else {
+            None
+        };
+        if let Some(bg) = bg
+            && let Some(p) =
+                rounded_rect_path(x * scale, y * scale, w * scale, h * scale, 9.0 * scale)
+        {
+            fill_path(pixmap, &p, bg);
+        }
+
+        self.draw_wifi(
+            pixmap,
+            (x + 15.0) * scale,
+            cy * scale,
+            14.5 * scale,
+            net.bars,
+            false,
+            theme
+                .text_primary
+                .with_alpha(if connected { 1.0 } else { 0.88 } * alpha),
+        );
+
+        let ssid = truncate(&net.ssid, 30);
+        let ssid_w = self.text_width(&ssid, 11.4, connected, scale);
+        self.draw_text(
+            pixmap,
+            &ssid,
+            x + 30.0,
+            cy - 6.8,
+            11.4,
+            connected,
+            theme.text_primary.with_alpha(alpha),
+            scale,
+        );
+
+        if net.security != WifiSecurity::Open {
+            self.draw_cached_icon(
+                pixmap,
+                CachedIconId::Lock,
+                (x + 30.0 + ssid_w + 10.0) * scale,
+                cy * scale,
+                11.0 * scale,
+                theme.text_secondary.with_alpha(0.65 * alpha),
+            );
+        }
+
+        // Right-side action buttons pushed BEFORE the row target so they capture clicks first.
+        if connected {
+            let btn_w = 78.0;
+            let btn_h = 20.0;
+            let btn_x = x + w - btn_w - 5.0;
+            let btn_y = cy - btn_h * 0.5;
+            let btn_hover = state.pointer_pos.is_some_and(|(px, py)| {
+                px >= btn_x && px <= btn_x + btn_w && py >= btn_y && py <= btn_y + btn_h
+            });
+            draw_frosted_button(
+                pixmap, btn_x, btn_y, btn_w, btn_h, btn_hover, theme, alpha, scale,
+            );
+            self.draw_text(
+                pixmap,
+                "Desconectar",
+                btn_x + 8.0,
+                btn_y + 4.0,
+                10.2,
+                false,
+                theme.text_primary.with_alpha(0.92 * alpha),
+                scale,
+            );
+            hits.targets.push(HitTarget {
+                x: btn_x,
+                y: btn_y,
+                width: btn_w,
+                height: btn_h,
+                action: HitAction::WifiDisconnect(idx),
+            });
+            let status = "Conectada";
+            let sw = self.text_width(status, 10.2, false, scale);
+            self.draw_text(
+                pixmap,
+                status,
+                btn_x - sw - 10.0,
+                cy - 6.0,
+                10.2,
+                false,
+                theme.signal_green.with_alpha(0.95 * alpha),
+                scale,
+            );
+        } else if connecting {
+            let status = "Conectando…";
+            let sw = self.text_width(status, 10.4, false, scale);
+            self.draw_text(
+                pixmap,
+                status,
+                x + w - sw - 10.0,
+                cy - 6.0,
+                10.4,
+                false,
+                theme.signal_blue.with_alpha(alpha),
+                scale,
+            );
+        } else if net.connection_path.is_some() {
+            let del_d = 20.0;
+            let del_x = x + w - del_d - 5.0;
+            let del_y = cy - del_d * 0.5;
+            let del_hover = state.pointer_pos.is_some_and(|(px, py)| {
+                px >= del_x && px <= del_x + del_d && py >= del_y && py <= del_y + del_d
+            });
+            if hovered || del_hover {
+                if del_hover {
+                    draw_circle(
+                        pixmap,
+                        (del_x + del_d * 0.5) * scale,
+                        cy * scale,
+                        10.0 * scale,
+                        theme.negative.with_alpha(0.28 * alpha),
+                    );
+                }
+                self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::Trash,
+                    (del_x + del_d * 0.5) * scale,
+                    cy * scale,
+                    11.5 * scale,
+                    if del_hover {
+                        theme.negative
+                    } else {
+                        theme.text_secondary
+                    }
+                    .with_alpha(if del_hover { 1.0 } else { 0.65 } * alpha),
+                );
+            }
+            hits.targets.push(HitTarget {
+                x: del_x,
+                y: del_y,
+                width: del_d,
+                height: del_d,
+                action: HitAction::WifiForget(idx),
+            });
+            let status = if del_hover { "Olvidar" } else { "Guardada" };
+            let sw = self.text_width(status, 10.0, false, scale);
+            self.draw_text(
+                pixmap,
+                status,
+                del_x - sw - 8.0,
+                cy - 5.8,
+                10.0,
+                false,
+                if del_hover {
+                    theme.negative.with_alpha(0.95 * alpha)
+                } else {
+                    theme.text_secondary.with_alpha(0.68 * alpha)
+                },
+                scale,
+            );
+        } else if net.security == WifiSecurity::Enterprise {
+            let status = "Empresarial";
+            let sw = self.text_width(status, 10.0, false, scale);
+            self.draw_text(
+                pixmap,
+                status,
+                x + w - sw - 10.0,
+                cy - 5.8,
+                10.0,
+                false,
+                theme.text_secondary.with_alpha(0.65 * alpha),
+                scale,
+            );
+        }
+
+        hits.targets.push(HitTarget {
+            x,
+            y,
+            width: w,
+            height: h,
+            action: HitAction::WifiRow(idx),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wifi_password_bar(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        prompt: &isle_core::WifiPasswordPrompt,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let pointer = state.pointer_pos;
+        let white = Rgba::rgb(255, 255, 255);
+        let cy = y + h * 0.5;
+        let radius = 11.0;
+
+        if let Some(p) =
+            rounded_rect_path(x * scale, y * scale, w * scale, h * scale, radius * scale)
+        {
+            let bg = theme.glass_button;
+            fill_path(pixmap, &p, bg.with_alpha((bg.a as f32 / 255.0) * alpha));
+        }
+        draw_rounded_border(
+            pixmap,
+            x * scale,
+            y * scale,
+            w * scale,
+            h * scale,
+            radius * scale,
+            1.25 * scale,
+            theme.signal_blue.with_alpha(0.85 * alpha),
+        );
+
+        self.draw_cached_icon(
+            pixmap,
+            CachedIconId::Lock,
+            (x + 15.0) * scale,
+            cy * scale,
+            12.5 * scale,
+            theme.signal_blue.with_alpha(alpha),
+        );
+
+        // Right-side controls: [Ver/Ocultar] [Conectar] [×]
+        let btn_h = 21.0;
+        let btn_y = cy - btn_h * 0.5;
+
+        let cancel_d = 21.0;
+        let cancel_x = x + w - cancel_d - 5.0;
+        let cancel_hover = pointer.is_some_and(|(px, py)| {
+            px >= cancel_x && px <= cancel_x + cancel_d && py >= btn_y && py <= btn_y + cancel_d
+        });
+        draw_frosted_button(
+            pixmap,
+            cancel_x,
+            btn_y,
+            cancel_d,
+            cancel_d,
+            cancel_hover,
+            theme,
+            alpha,
+            scale,
+        );
+        self.draw_cached_icon(
+            pixmap,
+            CachedIconId::Close,
+            (cancel_x + cancel_d * 0.5) * scale,
+            cy * scale,
+            10.5 * scale,
+            theme.text_primary.with_alpha(0.9 * alpha),
+        );
+        hits.targets.push(HitTarget {
+            x: cancel_x,
+            y: btn_y,
+            width: cancel_d,
+            height: cancel_d,
+            action: HitAction::WifiPasswordCancel,
+        });
+
+        let can_submit = !prompt.input.is_empty();
+        let go_w = 66.0;
+        let go_x = cancel_x - 5.0 - go_w;
+        let go_hover = can_submit
+            && pointer.is_some_and(|(px, py)| {
+                px >= go_x && px <= go_x + go_w && py >= btn_y && py <= btn_y + btn_h
+            });
+        let go_bg = if can_submit {
+            theme
+                .signal_blue
+                .with_alpha(if go_hover { 0.98 } else { 0.85 } * alpha)
+        } else {
+            let bg = theme.glass_button;
+            bg.with_alpha((bg.a as f32 / 255.0) * 0.6 * alpha)
+        };
+        if let Some(p) = rounded_rect_path(
+            go_x * scale,
+            btn_y * scale,
+            go_w * scale,
+            btn_h * scale,
+            (btn_h * 0.5) * scale,
+        ) {
+            fill_path(pixmap, &p, go_bg);
+        }
+        let go_tw = self.text_width("Conectar", 10.4, true, scale);
+        self.draw_text(
+            pixmap,
+            "Conectar",
+            go_x + (go_w - go_tw) * 0.5,
+            btn_y + 4.3,
+            10.4,
+            true,
+            white.with_alpha(if can_submit { 1.0 } else { 0.45 } * alpha),
+            scale,
+        );
+        if can_submit {
+            hits.targets.push(HitTarget {
+                x: go_x,
+                y: btn_y,
+                width: go_w,
+                height: btn_h,
+                action: HitAction::WifiPasswordSubmit,
+            });
+        }
+
+        let rev_label = if prompt.reveal { "Ocultar" } else { "Ver" };
+        let rev_w = if prompt.reveal { 54.0 } else { 38.0 };
+        let rev_x = go_x - 5.0 - rev_w;
+        let rev_hover = pointer.is_some_and(|(px, py)| {
+            px >= rev_x && px <= rev_x + rev_w && py >= btn_y && py <= btn_y + btn_h
+        });
+        draw_frosted_button(
+            pixmap, rev_x, btn_y, rev_w, btn_h, rev_hover, theme, alpha, scale,
+        );
+        let rev_tw = self.text_width(rev_label, 10.2, false, scale);
+        self.draw_text(
+            pixmap,
+            rev_label,
+            rev_x + (rev_w - rev_tw) * 0.5,
+            btn_y + 4.3,
+            10.2,
+            false,
+            theme.text_primary.with_alpha(0.88 * alpha),
+            scale,
+        );
+        hits.targets.push(HitTarget {
+            x: rev_x,
+            y: btn_y,
+            width: rev_w,
+            height: btn_h,
+            action: HitAction::WifiPasswordReveal,
+        });
+
+        // Password text or placeholder.
+        let text_x = x + 28.0;
+        let max_text_w = (rev_x - text_x - 8.0).max(40.0);
+        let max_chars = (max_text_w / 6.8) as usize;
+        if prompt.input.is_empty() {
+            let ph = format!(
+                "Clave de {}…",
+                truncate(&prompt.ssid, max_chars.saturating_sub(10).max(8))
+            );
+            self.draw_text(
+                pixmap,
+                &ph,
+                text_x,
+                cy - 6.6,
+                11.2,
+                false,
+                theme.text_secondary.with_alpha(0.7 * alpha),
+                scale,
+            );
+        } else {
+            let shown = if prompt.reveal {
+                let chars: Vec<char> = prompt.input.chars().collect();
+                let start = chars.len().saturating_sub(max_chars.max(8));
+                chars[start..].iter().collect::<String>()
+            } else {
+                let n = prompt.input.chars().count().min(max_chars.max(8));
+                "•".repeat(n)
+            };
+            let display = format!("{shown}|");
+            self.draw_text(
+                pixmap,
+                &display,
+                text_x,
+                cy - 6.6,
+                11.4,
+                false,
+                theme.text_primary.with_alpha(alpha),
+                scale,
+            );
+        }
     }
 }

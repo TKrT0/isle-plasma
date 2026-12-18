@@ -44,6 +44,7 @@ En el portapapeles, `←` `→` eligen tarjeta y `↓` `↑` entran en los boton
 - **Centro:** fecha y hora. También enseña lo que está pasando: avisos, volumen, brillo, pomodoro, grabación, copias de archivos y permisos de los agentes.
 - **Derecha (estado):** red, volumen, batería, No molestar, No suspender (una taza), cámara en uso (punto verde), memorias USB, idioma del teclado si tienes varios, y los iconos de las apps.
   - Clic en la píldora: abre Control.
+  - Red: clic izquierdo abre la lista de redes; clic derecho abre Ajustes.
   - Iconos de apps: clic izquierdo las activa, clic derecho abre su menú.
   - Memoria USB: clic para **Abrir** o **Expulsar**.
   - Idioma del teclado: clic para pasar al siguiente.
@@ -55,7 +56,8 @@ Si una ventana tapa una píldora, esta se encoge hasta ser una línea en el bord
 
 | Botón | Qué hace |
 | :--- | :--- |
-| Wi-Fi, Bluetooth | Encender o apagar |
+| Wi-Fi | Clic en el icono para encender o apagar; clic en el resto (`›`) para ver y elegir redes |
+| Bluetooth | Encender o apagar |
 | Luz nocturna | Pausarla o reanudarla |
 | Energía | Cambiar de perfil |
 | No molestar (luna) | Los avisos se guardan sin interrumpir (los urgentes y los recordatorios sí pasan) |
@@ -63,6 +65,14 @@ Si una ventana tapa una píldora, esta se encoge hasta ser una línea en el bord
 
 - **Clic derecho** en un botón abre su página de Ajustes (el de apagado, en cambio, programa el apagado).
 - Volumen y brillo: arrastra la barra o usa la rueda encima. Clic en el altavoz para silenciar, y en el nombre de la salida («Altavoces ›») para cambiarla.
+
+### Redes
+
+Desde el botón **Wi-Fi** (`›`) en Control o el icono de red de la píldora derecha se abre la vista de **Redes**:
+
+- Enciende o apaga el Wi-Fi, pulsa **Buscar** para refrescar las redes cercanas y usa la rueda o las flechas para moverte por la lista.
+- Las redes guardadas y abiertas se conectan con un clic; las nuevas con clave muestran una barra abajo para escribirla (o pegarla con `Ctrl+V`), con botón **Ver** y `Enter` para conectar.
+- En la conexión activa aparece **Desconectar**; en las guardadas, pasa el cursor para **Olvidar** el perfil. El icono de ajustes arriba a la derecha abre la configuración del sistema para redes empresariales o ajustes avanzados.
 
 ### Apagar, reiniciar, suspender, bloquear
 

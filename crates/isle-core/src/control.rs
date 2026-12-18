@@ -181,11 +181,83 @@ pub struct NightLightStatus {
     pub running: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiSecurity {
+    Open,
+    /// WPA / WPA2 personal (PSK).
+    Psk,
+    /// WPA3 personal (SAE).
+    Sae,
+    /// Enterprise (802.1X) — configured in System Settings.
+    Enterprise,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiState {
+    Idle,
+    Connecting,
+    Connected,
+}
+
+/// One Wi-Fi network (deduplicated by SSID) shown in the Networks subview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    /// Strongest AccessPoint D-Bus object path for this SSID.
+    pub ap_path: String,
+    /// Saved NetworkManager connection object path, if a profile exists.
+    pub connection_path: Option<String>,
+    /// Active connection object path, if currently connected or connecting.
+    pub active_path: Option<String>,
+    /// Signal bars (1-4).
+    pub bars: u8,
+    pub strength: u8,
+    pub security: WifiSecurity,
+    pub state: WifiState,
+}
+
+/// Snapshot for the Networks subview (populated only while the subview is open).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkList {
+    pub wifi_available: bool,
+    pub wifi_enabled: bool,
+    pub scanning: bool,
+    /// Active wired connection: `(name, active_connection_path)`.
+    pub wired: Option<(String, String)>,
+    pub wifi: Vec<WifiNetwork>,
+}
+
+/// Inline password prompt for a new protected Wi-Fi network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiPasswordPrompt {
+    pub ssid: String,
+    pub ap_path: String,
+    pub security: WifiSecurity,
+    pub input: String,
+    pub reveal: bool,
+}
+
 /// A user action from the Control tab or the status pill, carried out by the app layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlAction {
     /// Flip Wi-Fi from its live state (read at click time, never from a cached copy).
     ToggleWifi,
+    /// Start or stop watching nearby Wi-Fi networks (only active while the Networks view is open).
+    NetworkWatch(bool),
+    /// Request a fresh Wi-Fi scan from NetworkManager.
+    NetworkScan,
+    /// Connect to a Wi-Fi network (saved connection, open network, or new PSK/SAE with password).
+    WifiConnect {
+        ssid: String,
+        ap_path: String,
+        connection_path: Option<String>,
+        security: WifiSecurity,
+        password: Option<String>,
+    },
+    /// Disconnect an active NetworkManager connection by object path.
+    NetworkDisconnect(String),
+    /// Delete a saved NetworkManager connection by object path.
+    NetworkForget(String),
     /// Flip the Bluetooth adapter's power from its live state.
     ToggleBluetooth,
     SetNightLightInhibited(bool),

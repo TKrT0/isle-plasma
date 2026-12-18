@@ -329,7 +329,11 @@ async fn read_activities(conn: &Connection) -> (Vec<(String, String)>, String) {
 
 /// Carries out D-Bus control actions. Holds the Night Light inhibit cookie: KWin drops
 /// the inhibition if this connection closes, so a crash never leaves it paused.
-pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>, sink: EventSink) {
+pub async fn run_control_loop(
+    mut rx: mpsc::UnboundedReceiver<ControlAction>,
+    net_tx: mpsc::UnboundedSender<crate::network::NetworkCommand>,
+    sink: EventSink,
+) {
     let mut system: Option<Connection> = None;
     let mut session: Option<Connection> = None;
     let mut night_light_cookie: Option<u32> = None;
@@ -353,6 +357,38 @@ pub async fn run_control_loop(mut rx: mpsc::UnboundedReceiver<ControlAction>, si
                 }
                 None => Ok(()),
             },
+            ControlAction::NetworkWatch(open) => {
+                let _ = net_tx.send(crate::network::NetworkCommand::Watch(open));
+                Ok(())
+            }
+            ControlAction::NetworkScan => {
+                let _ = net_tx.send(crate::network::NetworkCommand::Scan);
+                Ok(())
+            }
+            ControlAction::WifiConnect {
+                ssid,
+                ap_path,
+                connection_path,
+                security,
+                password,
+            } => {
+                let _ = net_tx.send(crate::network::NetworkCommand::Connect {
+                    ssid,
+                    ap_path,
+                    connection_path,
+                    security,
+                    password,
+                });
+                Ok(())
+            }
+            ControlAction::NetworkDisconnect(path) => {
+                let _ = net_tx.send(crate::network::NetworkCommand::Disconnect(path));
+                Ok(())
+            }
+            ControlAction::NetworkForget(path) => {
+                let _ = net_tx.send(crate::network::NetworkCommand::Forget(path));
+                Ok(())
+            }
             ControlAction::ToggleBluetooth => match system_conn(&mut system).await {
                 Some(conn) => match first_adapter(conn).await {
                     Some(adapter) => {

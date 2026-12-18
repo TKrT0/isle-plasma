@@ -1,7 +1,7 @@
 use isle_core::{
-    AgyUsageState, BatteryStatus, BluetoothStatus, ClipboardEntry, Job, MenuNode, NetworkStatus,
-    NightLightStatus, NotificationRecord, PhoneStatus, PowerProfileStatus, RecordingStatus,
-    TrayIcon, TrayItem, UsbDrive,
+    AgyUsageState, BatteryStatus, BluetoothStatus, ClipboardEntry, Job, MenuNode, NetworkList,
+    NetworkStatus, NightLightStatus, NotificationRecord, PhoneStatus, PowerProfileStatus,
+    RecordingStatus, TrayIcon, TrayItem, UsbDrive, WifiSecurity,
 };
 use std::sync::Arc;
 
@@ -9,6 +9,11 @@ use std::sync::Arc;
 pub enum SystemEvent {
     ConfigOrThemeChanged,
     Network(NetworkStatus),
+    NetworkList(NetworkList),
+    NetworkError {
+        message: String,
+        retry_password_for: Option<(String, String, WifiSecurity)>,
+    },
     /// Keyboard layout short names and the current index.
     KeyboardLayouts {
         layouts: Vec<String>,

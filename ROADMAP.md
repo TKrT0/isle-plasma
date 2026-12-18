@@ -69,6 +69,7 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 - **Archivos, pantalla y terminal ✅:** copias de Dolphin con progreso, pausa y cancelar, y de skwir con progreso; descargas terminadas; captura y selector de color desde Control (retirados después, para despejarla); editar y borrar capturas; No suspender; aviso de comandos largos en fish y zsh.
 
 - **Recordatorios ✅:** fecha y repetición en lenguaje normal (`isle-core/src/when.rs`), aviso a la hora exacta sin sondeo, posponer notificaciones, captura rápida (`Meta+N`, `isle add`).
+- **Redes en Control ✅:** subvista **Redes** nativa sobre `NetworkManager` (clic en `Wi-Fi ›` o en el icono de red de la píldora derecha): listar y buscar redes Wi-Fi bajo demanda (0 wakeups en reposo), conectar/desconectar Wi-Fi y cable, contraseña en línea (WPA2/WPA3, con `Ver` y `Ctrl+V`), olvidar redes guardadas y acceso directo a Ajustes del sistema.
 
 ### Pendientes menores
 - Uso de ChatGPT desde los logs de Codex cuando no hay red (el original lo hace; hoy se queda con el último dato).

@@ -1101,6 +1101,61 @@ fn snapshot_reminder_input() {
     assert_snapshot("reminder_input", &render(&mut st, t0, 1.25));
 }
 
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_networks() {
+    use isle_core::{NetworkList, WifiNetwork, WifiSecurity, WifiState};
+    let (mut st, t0) = frozen_state();
+    let wifi =
+        |ssid: &str, bars: u8, saved: bool, sec: WifiSecurity, state: WifiState| WifiNetwork {
+            ssid: ssid.into(),
+            ap_path: format!("/ap/{ssid}"),
+            connection_path: saved.then(|| format!("/conn/{ssid}")),
+            active_path: (state != WifiState::Idle).then(|| format!("/active/{ssid}")),
+            bars,
+            strength: bars * 25,
+            security: sec,
+            state,
+        };
+    st.apply(IslandCommand::OpenNetworks, t0);
+    st.apply(
+        IslandCommand::UpdateNetworkList(NetworkList {
+            wifi_available: true,
+            wifi_enabled: true,
+            scanning: false,
+            wired: None,
+            wifi: vec![
+                wifi("Casa 5G", 4, true, WifiSecurity::Psk, WifiState::Connected),
+                wifi("Oficina", 3, true, WifiSecurity::Psk, WifiState::Idle),
+                wifi("Cafetería", 3, false, WifiSecurity::Psk, WifiState::Idle),
+                wifi("Invitados", 2, false, WifiSecurity::Open, WifiState::Idle),
+                wifi(
+                    "Universidad",
+                    2,
+                    false,
+                    WifiSecurity::Enterprise,
+                    WifiState::Idle,
+                ),
+            ],
+        }),
+        t0,
+    );
+    assert_snapshot("networks", &render(&mut st, t0, 1.0));
+
+    // Inline password prompt with a few masked characters typed (via real click on the row).
+    let row = st
+        .hit_targets
+        .iter()
+        .find(|t| t.action == isle_core::state::HitAction::WifiRow(2))
+        .expect("Cafe row hit target");
+    st.apply(
+        IslandCommand::LeftClick(row.x + row.width * 0.5, row.y + row.height * 0.5),
+        t0,
+    );
+    st.apply(IslandCommand::TextInput("secreto1".into()), t0);
+    assert_snapshot("networks-password", &render(&mut st, t0, 1.0));
+}
+
 fn clips() -> Vec<ClipboardEntry> {
     let items = [
         (ClipboardKind::Text, "https://kde.org/plasma-desktop"),

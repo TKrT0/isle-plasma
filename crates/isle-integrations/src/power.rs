@@ -152,6 +152,7 @@ pub fn spawn_runtime_monitors(
     let (clipboard_ctrl, clipboard_rx) = ClipboardController::new();
     let (notify_ctrl, notify_rx) = crate::notify_server::NotifyController::new();
     let (control_ctrl, control_rx) = crate::control::ControlController::new();
+    let (net_tx, net_rx) = tokio::sync::mpsc::unbounded_channel();
     let (tray_ctrl, tray_rx) = crate::tray::TrayController::new();
     let (recorder_ctrl, recorder_rx) = RecorderController::new_channel();
 
@@ -188,7 +189,7 @@ pub fn spawn_runtime_monitors(
                 let sink_d = sink.clone();
                 let sink_k = sink.clone();
                 tokio::join!(
-                    crate::network::watch_network(sink_n),
+                    crate::network::watch_network(sink_n, net_rx),
                     crate::control::watch_bluetooth(sink.clone()),
                     crate::control::watch_night_light(sink.clone()),
                     crate::control::watch_power_profile(sink.clone()),
@@ -199,7 +200,7 @@ pub fn spawn_runtime_monitors(
                     crate::devices::watch_gadgets(sink.clone()),
                     crate::devices::watch_usb(sink.clone()),
                     crate::devices::watch_camera(sink.clone()),
-                    crate::control::run_control_loop(control_rx, sink.clone()),
+                    crate::control::run_control_loop(control_rx, net_tx, sink.clone()),
                     crate::jobs::serve_jobs(sink.clone()),
                     crate::tray::run_tray(sink.clone(), tray_rx),
                     async move {

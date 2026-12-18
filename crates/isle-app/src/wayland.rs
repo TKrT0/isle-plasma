@@ -795,6 +795,21 @@ impl IsleApp {
             SystemEvent::Network(status) => {
                 self.apply_command(IslandCommand::UpdateNetwork(status), qh);
             }
+            SystemEvent::NetworkList(list) => {
+                self.apply_command(IslandCommand::UpdateNetworkList(list), qh);
+            }
+            SystemEvent::NetworkError {
+                message,
+                retry_password_for,
+            } => {
+                self.apply_command(
+                    IslandCommand::NetworkError {
+                        message,
+                        retry_password_for,
+                    },
+                    qh,
+                );
+            }
             SystemEvent::AudioOutputs { outputs, default } => {
                 let outputs = outputs
                     .into_iter()
@@ -3482,6 +3497,19 @@ impl IsleApp {
             Some(StatusHitKind::Menu | StatusHitKind::MenuRow(_) | StatusHitKind::MenuBack) => {
                 return;
             }
+            Some(StatusHitKind::Network) if button == BTN_LEFT => {
+                self.close_tray_menu();
+                self.opening_from_status = true;
+                self.apply_command(IslandCommand::OpenNetworks, qh);
+                self.opening_from_status = false;
+                if self.state.mode == IslandMode::Expanded {
+                    return;
+                }
+            }
+            Some(StatusHitKind::Network) if button == BTN_RIGHT => {
+                self.close_tray_menu();
+                self.run_control(ControlAction::OpenSettings("kcm_networkmanagement"));
+            }
             Some(StatusHitKind::Pill) if button == BTN_LEFT => {
                 self.close_tray_menu();
                 self.opening_from_status = true;
@@ -3618,6 +3646,24 @@ impl KeyboardHandler for IsleApp {
                 let tab = ExpandedTab::ALL[(event.keysym.raw() - Keysym::_1.raw()) as usize];
                 if self.state.mode == IslandMode::Expanded {
                     self.apply_command(IslandCommand::SelectTab(tab), qh);
+                }
+            }
+            Keysym::v | Keysym::V
+                if self.modifiers.ctrl
+                    && self.state.mode == IslandMode::Expanded
+                    && self.state.network_password.is_some() =>
+            {
+                if let Some(text) = self
+                    .clip_store
+                    .ui_entries()
+                    .first()
+                    .and_then(|e| self.clip_store.get_by_id(e.index))
+                    .and_then(|c| c.text())
+                {
+                    let clean = text.trim_end_matches(['\r', '\n']).to_string();
+                    if !clean.is_empty() {
+                        self.apply_command(IslandCommand::TextInput(clean), qh);
+                    }
                 }
             }
             Keysym::Return | Keysym::KP_Enter => {
