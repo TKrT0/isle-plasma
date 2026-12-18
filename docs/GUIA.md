@@ -57,7 +57,7 @@ Si una ventana tapa una píldora, esta se encoge hasta ser una línea en el bord
 | Botón | Qué hace |
 | :--- | :--- |
 | Wi-Fi | Clic en el icono para encender o apagar; clic en el resto (`›`) para ver y elegir redes |
-| Bluetooth | Encender o apagar |
+| Bluetooth | Clic en el icono para encender o apagar; clic en el resto (`›`) para ver y conectar dispositivos |
 | Luz nocturna | Pausarla o reanudarla |
 | Energía | Cambiar de perfil |
 | No molestar (luna) | Los avisos se guardan sin interrumpir (los urgentes y los recordatorios sí pasan) |
@@ -73,6 +73,14 @@ Desde el botón **Wi-Fi** (`›`) en Control o el icono de red de la píldora de
 - Enciende o apaga el Wi-Fi, pulsa **Buscar** para refrescar las redes cercanas y usa la rueda o las flechas para moverte por la lista.
 - Las redes guardadas y abiertas se conectan con un clic; las nuevas con clave muestran una barra abajo para escribirla (o pegarla con `Ctrl+V`), con botón **Ver** y `Enter` para conectar.
 - En la conexión activa aparece **Desconectar**; en las guardadas, pasa el cursor para **Olvidar** el perfil. El icono de ajustes arriba a la derecha abre la configuración del sistema para redes empresariales o ajustes avanzados.
+
+### Bluetooth
+
+Desde el botón **Bluetooth** (`›`) en Control se abre la lista de dispositivos:
+
+- Enciende o apaga el Bluetooth, pulsa **Buscar** para descubrir dispositivos cercanos (solo busca mientras la vista está abierta) y muévete con la rueda o las flechas.
+- Un clic conecta un dispositivo guardado o empareja y conecta uno nuevo; en los conectados muestra su batería (si la reportan) y **Desconectar**.
+- En los guardados, pasa el cursor para **Olvidar** el dispositivo. El icono de ajustes abre la configuración de Bluetooth del sistema.
 
 ### Apagar, reiniciar, suspender, bloquear
 

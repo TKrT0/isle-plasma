@@ -70,6 +70,7 @@ Registro completo de fases completadas y siguientes pasos para **`isle-plasma`**
 
 - **Recordatorios ✅:** fecha y repetición en lenguaje normal (`isle-core/src/when.rs`), aviso a la hora exacta sin sondeo, posponer notificaciones, captura rápida (`Meta+N`, `isle add`).
 - **Redes en Control ✅:** subvista **Redes** nativa sobre `NetworkManager` (clic en `Wi-Fi ›` o en el icono de red de la píldora derecha): listar y buscar redes Wi-Fi bajo demanda (0 wakeups en reposo), conectar/desconectar Wi-Fi y cable, contraseña en línea (WPA2/WPA3, con `Ver` y `Ctrl+V`), olvidar redes guardadas y acceso directo a Ajustes del sistema.
+- **Bluetooth en Control ✅:** subvista **Bluetooth** nativa sobre BlueZ (clic en `Bluetooth ›`): descubrimiento bajo demanda (se detiene al salir, 0 coste en reposo), conectar/emparejar/desconectar/olvidar dispositivos, iconos por tipo, batería de dispositivos conectados y acceso directo a Ajustes.
 
 ### Pendientes menores
 - Uso de ChatGPT desde los logs de Codex cuando no hay red (el original lo hace; hoy se queda con el último dato).

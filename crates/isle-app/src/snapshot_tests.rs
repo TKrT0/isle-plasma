@@ -1156,6 +1156,86 @@ fn snapshot_networks() {
     assert_snapshot("networks-password", &render(&mut st, t0, 1.0));
 }
 
+#[test]
+#[ignore = "goldens depend on local fonts; run with --ignored"]
+fn snapshot_bluetooth() {
+    use isle_core::{BluetoothDevice, BluetoothDeviceKind, BluetoothDeviceState, BluetoothList};
+    let (mut st, t0) = frozen_state();
+    let dev = |name: &str,
+               kind: BluetoothDeviceKind,
+               paired: bool,
+               state: BluetoothDeviceState,
+               battery: Option<u8>| BluetoothDevice {
+        path: format!("/org/bluez/hci0/{name}"),
+        name: name.into(),
+        kind,
+        paired,
+        state,
+        battery,
+    };
+    st.bluetooth = Some(isle_core::BluetoothStatus {
+        powered: true,
+        connected: vec!["WH-1000XM5".into()],
+    });
+    st.apply(IslandCommand::OpenTab(ExpandedTab::Control), t0);
+    let _ = render(&mut st, t0, 1.0);
+    let bt = st
+        .hit_targets
+        .iter()
+        .find(|t| t.action == isle_core::state::HitAction::OpenBluetooth)
+        .expect("Bluetooth tile hit target");
+    st.apply(
+        IslandCommand::LeftClick(bt.x + bt.width * 0.5, bt.y + bt.height * 0.5),
+        t0,
+    );
+    st.apply(
+        IslandCommand::UpdateBluetoothList(BluetoothList {
+            available: true,
+            powered: true,
+            scanning: false,
+            devices: vec![
+                dev(
+                    "WH-1000XM5",
+                    BluetoothDeviceKind::Audio,
+                    true,
+                    BluetoothDeviceState::Connected,
+                    Some(85),
+                ),
+                dev(
+                    "MX Master 3S",
+                    BluetoothDeviceKind::Mouse,
+                    true,
+                    BluetoothDeviceState::Idle,
+                    None,
+                ),
+                dev(
+                    "Keychron K2",
+                    BluetoothDeviceKind::Keyboard,
+                    true,
+                    BluetoothDeviceState::Idle,
+                    None,
+                ),
+                dev(
+                    "JBL Flip 6",
+                    BluetoothDeviceKind::Audio,
+                    false,
+                    BluetoothDeviceState::Idle,
+                    None,
+                ),
+                dev(
+                    "DualSense",
+                    BluetoothDeviceKind::Gamepad,
+                    true,
+                    BluetoothDeviceState::Idle,
+                    None,
+                ),
+            ],
+        }),
+        t0,
+    );
+    assert_snapshot("bluetooth", &render(&mut st, t0, 1.0));
+}
+
 fn clips() -> Vec<ClipboardEntry> {
     let items = [
         (ClipboardKind::Text, "https://kde.org/plasma-desktop"),

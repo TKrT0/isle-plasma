@@ -172,6 +172,45 @@ pub struct BluetoothStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BluetoothDeviceKind {
+    Audio,
+    Mouse,
+    Keyboard,
+    Gamepad,
+    Phone,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BluetoothDeviceState {
+    Idle,
+    Connecting,
+    Connected,
+}
+
+/// One Bluetooth device in the Control → Bluetooth subview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BluetoothDevice {
+    /// BlueZ D-Bus object path (e.g. `/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF`).
+    pub path: String,
+    pub name: String,
+    pub kind: BluetoothDeviceKind,
+    pub paired: bool,
+    pub state: BluetoothDeviceState,
+    /// Battery percentage (0-100) from `org.bluez.Battery1`, if reported.
+    pub battery: Option<u8>,
+}
+
+/// Snapshot for the Bluetooth subview (populated only while the subview is open).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BluetoothList {
+    pub available: bool,
+    pub powered: bool,
+    pub scanning: bool,
+    pub devices: Vec<BluetoothDevice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NightLightStatus {
     /// Enabled in System Settings.
     pub enabled: bool,
@@ -260,6 +299,19 @@ pub enum ControlAction {
     NetworkForget(String),
     /// Flip the Bluetooth adapter's power from its live state.
     ToggleBluetooth,
+    /// Start or stop watching Bluetooth discovery (only active while the Bluetooth view is open).
+    BluetoothWatch(bool),
+    /// Request a fresh Bluetooth discovery scan.
+    BluetoothScan,
+    /// Connect a paired device, or pair + trust + connect a nearby device.
+    BluetoothConnect {
+        path: String,
+        paired: bool,
+    },
+    /// Disconnect a connected Bluetooth device by D-Bus object path.
+    BluetoothDisconnect(String),
+    /// Remove (unpair/forget) a saved Bluetooth device by D-Bus object path.
+    BluetoothForget(String),
     SetNightLightInhibited(bool),
     SetPowerProfile(PowerProfile),
     SetVolume(u8),

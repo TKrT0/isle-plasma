@@ -920,6 +920,12 @@ impl IsleApp {
             SystemEvent::Bluetooth(status) => {
                 self.apply_command(IslandCommand::UpdateBluetooth(status), qh);
             }
+            SystemEvent::BluetoothList(list) => {
+                self.apply_command(IslandCommand::UpdateBluetoothList(list), qh);
+            }
+            SystemEvent::BluetoothError(message) => {
+                self.apply_command(IslandCommand::BluetoothError(message), qh);
+            }
             SystemEvent::NightLight(status) => {
                 self.apply_command(IslandCommand::UpdateNightLight(status), qh);
             }

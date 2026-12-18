@@ -1,5 +1,6 @@
 pub mod agy_usage;
 pub mod audio;
+pub mod bluetooth;
 pub mod clipboard;
 pub mod config_watch;
 pub mod control;

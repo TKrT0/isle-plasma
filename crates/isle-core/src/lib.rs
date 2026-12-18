@@ -19,16 +19,17 @@ pub use config::{
     WindowMode, WorkspacePillConfig,
 };
 pub use control::{
-    AudioOutput, BluetoothStatus, ControlAction, ControlTile, Gadget, GadgetKind, Job, JobOp,
-    NetworkList, NightLightStatus, PhoneOp, PhoneStatus, PowerProfile, PowerProfileStatus,
-    SessionOp, Slider, UsbDrive, WifiNetwork, WifiPasswordPrompt, WifiSecurity, WifiState,
+    AudioOutput, BluetoothDevice, BluetoothDeviceKind, BluetoothDeviceState, BluetoothList,
+    BluetoothStatus, ControlAction, ControlTile, Gadget, GadgetKind, Job, JobOp, NetworkList,
+    NightLightStatus, PhoneOp, PhoneStatus, PowerProfile, PowerProfileStatus, SessionOp, Slider,
+    UsbDrive, WifiNetwork, WifiPasswordPrompt, WifiSecurity, WifiState,
 };
 pub use geometry::{CANVAS_HEIGHT, CANVAS_WIDTH, PillRect, RectI32};
 pub use motion::{CubicBezier, Spring1D};
 pub use state::{
-    ALERT_LINE_H, Activity, AgyUsageState, BatteryChargeState, BatteryStatus, ClipOp,
-    ClipboardEntry, ClipboardFilter, ClipboardKind, ExpandedTab, FileCard, FileCardOp, FileOp,
-    IslandCommand, IslandMode, IslandState, NETWORK_ROWS, NOTIFICATION_HISTORY,
+    ALERT_LINE_H, Activity, AgyUsageState, BLUETOOTH_ROWS, BatteryChargeState, BatteryStatus,
+    ClipOp, ClipboardEntry, ClipboardFilter, ClipboardKind, ExpandedTab, FileCard, FileCardOp,
+    FileOp, IslandCommand, IslandMode, IslandState, NETWORK_ROWS, NOTIFICATION_HISTORY,
     NOTIFICATION_PAGE_ROWS, NetworkKind, NetworkStatus, NotifButton, NotificationMutation,
     NotificationRecord, OPEN_LINES, Offer, PERMISSION_LINES, PendingNotifAction, PermissionAnswer,
     PermissionAsk, RecorderAction, RecordingStatus, Snooze, StatusView, TaskMutation,

@@ -7,13 +7,12 @@
 use crate::events::{EventSink, SystemEvent};
 use futures_util::StreamExt;
 use isle_core::{
-    BluetoothStatus, ControlAction, NightLightStatus, PhoneOp, PowerProfile, PowerProfileStatus,
-    SessionOp,
+    ControlAction, NightLightStatus, PhoneOp, PowerProfile, PowerProfileStatus, SessionOp,
 };
 use std::collections::HashMap;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
-use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
+use tracing::warn;
+use zbus::zvariant::{OwnedFd, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream, message::Type as MessageType};
 
 const BLUEZ: &str = "org.bluez";
@@ -25,8 +24,6 @@ const ACTIVITIES_PATH: &str = "/ActivityManager/Activities";
 const ACTIVITIES_IFACE: &str = "org.kde.ActivityManager.Activities";
 const PROFILES: &str = "org.freedesktop.UPower.PowerProfiles";
 const PROFILES_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
-
-type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
 /// Sends control actions to the `isle-runtime` thread.
 #[derive(Clone)]
@@ -46,102 +43,6 @@ impl ControlController {
 }
 
 // ── Watchers ──────────────────────────────────────────────────────────────────
-
-pub async fn watch_bluetooth(sink: EventSink) {
-    let Ok(conn) = Connection::system().await else {
-        return;
-    };
-    let mut streams = Vec::new();
-    for rule in [
-        properties_rule(BLUEZ, "org.bluez.Adapter1", None),
-        properties_rule(BLUEZ, "org.bluez.Device1", None),
-        signal_rule(
-            BLUEZ,
-            "org.freedesktop.DBus.ObjectManager",
-            "InterfacesAdded",
-        ),
-        signal_rule(
-            BLUEZ,
-            "org.freedesktop.DBus.ObjectManager",
-            "InterfacesRemoved",
-        ),
-        owner_rule(BLUEZ),
-    ] {
-        match subscribe(&conn, rule).await {
-            Some(s) => streams.push(s),
-            None => return,
-        }
-    }
-    let mut stream = futures_util::stream::select_all(streams);
-    info!("listening for BlueZ events");
-    let mut last = None;
-    loop {
-        let status = read_bluetooth(&conn).await;
-        if last.as_ref() != Some(&status) {
-            sink(SystemEvent::Bluetooth(status.clone()));
-            last = Some(status);
-        }
-        if !wait_relevant(&mut stream, &["Powered", "Connected", "Alias"]).await {
-            return;
-        }
-    }
-}
-
-async fn read_bluetooth(conn: &Connection) -> Option<BluetoothStatus> {
-    let reply = conn
-        .call_method(
-            Some(BLUEZ),
-            "/",
-            Some("org.freedesktop.DBus.ObjectManager"),
-            "GetManagedObjects",
-            &(),
-        )
-        .await
-        .ok()?;
-    let objects: ManagedObjects = reply.body().deserialize().ok()?;
-    let mut powered = None;
-    let mut connected = Vec::new();
-    let mut paths: Vec<_> = objects.keys().collect();
-    paths.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    for path in paths {
-        let ifaces = &objects[path];
-        if let Some(adapter) = ifaces.get("org.bluez.Adapter1")
-            && powered.is_none()
-        {
-            powered = Some(prop::<bool>(adapter, "Powered").unwrap_or(false));
-        }
-        if let Some(device) = ifaces.get("org.bluez.Device1")
-            && prop::<bool>(device, "Connected").unwrap_or(false)
-        {
-            connected.push(prop::<String>(device, "Alias").unwrap_or_default());
-        }
-    }
-    Some(BluetoothStatus {
-        powered: powered?,
-        connected,
-    })
-}
-
-async fn first_adapter(conn: &Connection) -> Option<OwnedObjectPath> {
-    let reply = conn
-        .call_method(
-            Some(BLUEZ),
-            "/",
-            Some("org.freedesktop.DBus.ObjectManager"),
-            "GetManagedObjects",
-            &(),
-        )
-        .await
-        .ok()?;
-    let objects: ManagedObjects = reply.body().deserialize().ok()?;
-    let mut adapters: Vec<_> = objects
-        .into_iter()
-        .filter(|(_, ifaces)| ifaces.contains_key("org.bluez.Adapter1"))
-        .map(|(p, _)| p)
-        .collect();
-    adapters.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    adapters.into_iter().next()
-}
 
 pub async fn watch_night_light(sink: EventSink) {
     let Ok(conn) = Connection::session().await else {
@@ -332,6 +233,7 @@ async fn read_activities(conn: &Connection) -> (Vec<(String, String)>, String) {
 pub async fn run_control_loop(
     mut rx: mpsc::UnboundedReceiver<ControlAction>,
     net_tx: mpsc::UnboundedSender<crate::network::NetworkCommand>,
+    bt_tx: mpsc::UnboundedSender<crate::bluetooth::BluetoothCommand>,
     sink: EventSink,
 ) {
     let mut system: Option<Connection> = None;
@@ -390,7 +292,7 @@ pub async fn run_control_loop(
                 Ok(())
             }
             ControlAction::ToggleBluetooth => match system_conn(&mut system).await {
-                Some(conn) => match first_adapter(conn).await {
+                Some(conn) => match crate::bluetooth::first_adapter(conn).await {
                     Some(adapter) => {
                         let adapter = adapter.as_str();
                         let on = !get_prop::<bool>(
@@ -419,6 +321,26 @@ pub async fn run_control_loop(
                 },
                 None => Ok(()),
             },
+            ControlAction::BluetoothWatch(open) => {
+                let _ = bt_tx.send(crate::bluetooth::BluetoothCommand::Watch(open));
+                Ok(())
+            }
+            ControlAction::BluetoothScan => {
+                let _ = bt_tx.send(crate::bluetooth::BluetoothCommand::Scan);
+                Ok(())
+            }
+            ControlAction::BluetoothConnect { path, paired } => {
+                let _ = bt_tx.send(crate::bluetooth::BluetoothCommand::Connect { path, paired });
+                Ok(())
+            }
+            ControlAction::BluetoothDisconnect(path) => {
+                let _ = bt_tx.send(crate::bluetooth::BluetoothCommand::Disconnect(path));
+                Ok(())
+            }
+            ControlAction::BluetoothForget(path) => {
+                let _ = bt_tx.send(crate::bluetooth::BluetoothCommand::Forget(path));
+                Ok(())
+            }
             ControlAction::SetPowerProfile(profile) => match system_conn(&mut system).await {
                 Some(conn) => {
                     set_prop(
@@ -648,19 +570,6 @@ fn properties_rule(
         b = b.path(path)?;
     }
     Ok(b.build())
-}
-
-fn signal_rule(
-    sender: &'static str,
-    iface: &'static str,
-    member: &'static str,
-) -> zbus::Result<MatchRule<'static>> {
-    Ok(MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .sender(sender)?
-        .interface(iface)?
-        .member(member)?
-        .build())
 }
 
 /// The service starting or stopping (e.g. bluetoothd restarted).

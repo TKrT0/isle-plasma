@@ -2,9 +2,10 @@ use crate::TrayIcon;
 use crate::clip::{Flavor, QrCode, fold};
 use crate::config::{Config, IdleMode, WindowMode};
 use crate::control::{
-    AudioOutput, BluetoothStatus, ControlAction, ControlTile, Gadget, Job, JobOp, NetworkList,
-    NightLightStatus, PhoneOp, PhoneStatus, PowerProfileStatus, SessionOp, Slider, UsbDrive,
-    WifiPasswordPrompt, WifiSecurity, WifiState, next_audio_output, slider_percent,
+    AudioOutput, BluetoothDeviceState, BluetoothList, BluetoothStatus, ControlAction, ControlTile,
+    Gadget, Job, JobOp, NetworkList, NightLightStatus, PhoneOp, PhoneStatus, PowerProfileStatus,
+    SessionOp, Slider, UsbDrive, WifiPasswordPrompt, WifiSecurity, WifiState, next_audio_output,
+    slider_percent,
 };
 use crate::dodge::Dodge;
 use crate::geometry::PillRect;
@@ -32,6 +33,8 @@ pub const NOTIFICATION_HISTORY: usize = 50;
 pub const NOTIFICATION_PAGE_ROWS: usize = 2;
 /// Network rows visible at once in the Control → Networks subview.
 pub const NETWORK_ROWS: usize = 4;
+/// Bluetooth device rows visible at once in the Control → Bluetooth subview.
+pub const BLUETOOTH_ROWS: usize = 4;
 /// Maximum characters accepted in the inline Wi-Fi password field (WPA-PSK hex max is 64).
 const MAX_WIFI_PASS_CHARS: usize = 64;
 /// Notifications arriving closer than this are folded into one "N nuevas" alert.
@@ -879,6 +882,8 @@ pub enum IslandCommand {
     /// Opens Control directly on the Networks subview, or collapses if already showing it.
     OpenNetworks,
     UpdateBluetooth(Option<BluetoothStatus>),
+    UpdateBluetoothList(BluetoothList),
+    BluetoothError(String),
     UpdateAudioOutputs(Vec<AudioOutput>, String),
     UpdateNightLight(Option<NightLightStatus>),
     UpdatePowerProfile(Option<PowerProfileStatus>),
@@ -1039,6 +1044,20 @@ pub enum HitAction {
     WifiPasswordSubmit,
     /// Cancels the inline Wi-Fi password prompt.
     WifiPasswordCancel,
+    /// Opens the Bluetooth subview inside Control.
+    OpenBluetooth,
+    /// Returns from the Bluetooth subview to Control.
+    CloseBluetooth,
+    /// Triggers a manual Bluetooth discovery scan.
+    ScanBluetooth,
+    /// Opens KDE System Settings Bluetooth page from the Bluetooth header.
+    OpenBluetoothSettings,
+    /// Connects (or pairs + connects) `bluetooth_list.devices[index]`.
+    BluetoothRow(usize),
+    /// Disconnects `bluetooth_list.devices[index]`.
+    BluetoothDisconnect(usize),
+    /// Forgets (removes) `bluetooth_list.devices[index]`.
+    BluetoothForget(usize),
     Slider(Slider),
     ToggleMute,
     ToggleMicMute,
@@ -1213,6 +1232,11 @@ pub struct IslandState {
     pub network_scroll: usize,
     pub network_password: Option<WifiPasswordPrompt>,
     pub network_error: Option<String>,
+    /// Control tab is showing the Bluetooth subview instead of the main grid.
+    pub bluetooth_view: bool,
+    pub bluetooth_list: BluetoothList,
+    pub bluetooth_scroll: usize,
+    pub bluetooth_error: Option<String>,
     /// Restarting or shutting down needs the button held: which one and since when.
     power_hold: Option<(SessionOp, Instant)>,
     /// When the computer turns itself off.
@@ -1365,6 +1389,10 @@ impl IslandState {
             network_scroll: 0,
             network_password: None,
             network_error: None,
+            bluetooth_view: false,
+            bluetooth_list: BluetoothList::default(),
+            bluetooth_scroll: 0,
+            bluetooth_error: None,
             power_hold: None,
             power_off_at: None,
             pending_offer: None,
@@ -2519,6 +2547,7 @@ impl IslandState {
 
     fn open_network_view(&mut self) {
         self.power_menu = false;
+        self.close_bluetooth_view();
         self.network_scroll = 0;
         self.network_password = None;
         self.network_error = None;
@@ -2539,6 +2568,34 @@ impl IslandState {
         if std::mem::take(&mut self.network_view) {
             self.pending_controls
                 .push(ControlAction::NetworkWatch(false));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn open_bluetooth_view(&mut self) {
+        self.power_menu = false;
+        self.close_network_view();
+        self.bluetooth_scroll = 0;
+        self.bluetooth_error = None;
+        if let Some(bt) = &self.bluetooth {
+            self.bluetooth_list.available = true;
+            self.bluetooth_list.powered = bt.powered;
+        }
+        if !self.bluetooth_view {
+            self.bluetooth_view = true;
+            self.pending_controls
+                .push(ControlAction::BluetoothWatch(true));
+        }
+    }
+
+    fn close_bluetooth_view(&mut self) -> bool {
+        self.bluetooth_error = None;
+        self.bluetooth_scroll = 0;
+        if std::mem::take(&mut self.bluetooth_view) {
+            self.pending_controls
+                .push(ControlAction::BluetoothWatch(false));
             true
         } else {
             false
@@ -2588,6 +2645,7 @@ impl IslandState {
             self.power_menu = false;
             self.power_hold = None;
             self.close_network_view();
+            self.close_bluetooth_view();
             self.leave_keys();
         }
         self.sync_notification_pause();
@@ -2804,6 +2862,7 @@ impl IslandState {
                     .and_then(|t| match t.action {
                         HitAction::ControlTile(tile) => Some(tile),
                         HitAction::OpenNetworks => Some(ControlTile::Wifi),
+                        HitAction::OpenBluetooth => Some(ControlTile::Bluetooth),
                         _ => None,
                     });
                 if self.mode == IslandMode::Expanded
@@ -2841,6 +2900,13 @@ impl IslandState {
                 if self.mode == IslandMode::Expanded
                     && self.active_tab == ExpandedTab::Control
                     && self.close_network_view()
+                {
+                    self.leave_keys();
+                    return true;
+                }
+                if self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.close_bluetooth_view()
                 {
                     self.leave_keys();
                     return true;
@@ -3066,7 +3132,9 @@ impl IslandState {
                 self.leave_keys();
                 self.power_menu = false;
                 self.quick_add = false;
-                let was_open = self.notif_open.take().is_some() | self.close_network_view();
+                let was_open = self.notif_open.take().is_some()
+                    | self.close_network_view()
+                    | self.close_bluetooth_view();
                 if self.active_tab != tab {
                     self.prev_tab = self.active_tab;
                     self.active_tab = tab;
@@ -3200,6 +3268,26 @@ impl IslandState {
                 let changed = self.bluetooth != status;
                 self.bluetooth = status;
                 changed && self.mode == IslandMode::Expanded
+            }
+            IslandCommand::UpdateBluetoothList(list) => {
+                let changed = self.bluetooth_list != list;
+                self.bluetooth_list = list;
+                let max = self
+                    .bluetooth_list
+                    .devices
+                    .len()
+                    .saturating_sub(BLUETOOTH_ROWS);
+                self.bluetooth_scroll = self.bluetooth_scroll.min(max);
+                changed
+                    && self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.bluetooth_view
+            }
+            IslandCommand::BluetoothError(message) => {
+                self.bluetooth_error = Some(message);
+                self.mode == IslandMode::Expanded
+                    && self.active_tab == ExpandedTab::Control
+                    && self.bluetooth_view
             }
             IslandCommand::UpdateNightLight(status) => {
                 let changed = self.night_light != status;
@@ -3458,6 +3546,20 @@ impl IslandState {
                         before.saturating_sub(1)
                     };
                     return self.network_scroll != before;
+                }
+                if self.bluetooth_view {
+                    let max = self
+                        .bluetooth_list
+                        .devices
+                        .len()
+                        .saturating_sub(BLUETOOTH_ROWS);
+                    let before = self.bluetooth_scroll.min(max);
+                    self.bluetooth_scroll = if dy > 0.0 {
+                        (before + 1).min(max)
+                    } else {
+                        before.saturating_sub(1)
+                    };
+                    return self.bluetooth_scroll != before;
                 }
                 let slider = self.pointer_pos.and_then(|(x, y)| {
                     self.hit_targets
@@ -4098,6 +4200,69 @@ impl IslandState {
                 let closed = self.network_password.take().is_some();
                 self.clamp_network_scroll();
                 closed
+            }
+            HitAction::OpenBluetooth => {
+                self.leave_keys();
+                self.open_bluetooth_view();
+                true
+            }
+            HitAction::CloseBluetooth => {
+                self.leave_keys();
+                self.close_bluetooth_view()
+            }
+            HitAction::ScanBluetooth => {
+                if self.bluetooth_list.powered && !self.bluetooth_list.scanning {
+                    self.bluetooth_list.scanning = true;
+                    self.bluetooth_error = None;
+                    self.pending_controls.push(ControlAction::BluetoothScan);
+                    true
+                } else {
+                    false
+                }
+            }
+            HitAction::OpenBluetoothSettings => {
+                self.pending_controls
+                    .push(ControlAction::OpenSettings("kcm_bluetooth"));
+                self.mode = IslandMode::Idle;
+                self.sync_mode_and_targets();
+                true
+            }
+            HitAction::BluetoothRow(index) => {
+                let Some(dev) = self.bluetooth_list.devices.get(index).cloned() else {
+                    return false;
+                };
+                if dev.state != BluetoothDeviceState::Idle {
+                    return false;
+                }
+                self.bluetooth_error = None;
+                if let Some(d) = self.bluetooth_list.devices.get_mut(index) {
+                    d.state = BluetoothDeviceState::Connecting;
+                }
+                self.pending_controls.push(ControlAction::BluetoothConnect {
+                    path: dev.path,
+                    paired: dev.paired,
+                });
+                true
+            }
+            HitAction::BluetoothDisconnect(index) => {
+                if let Some(dev) = self.bluetooth_list.devices.get(index) {
+                    self.pending_controls
+                        .push(ControlAction::BluetoothDisconnect(dev.path.clone()));
+                    self.bluetooth_error = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            HitAction::BluetoothForget(index) => {
+                if let Some(dev) = self.bluetooth_list.devices.get(index) {
+                    self.pending_controls
+                        .push(ControlAction::BluetoothForget(dev.path.clone()));
+                    self.bluetooth_error = None;
+                    true
+                } else {
+                    false
+                }
             }
             HitAction::Job(id, op) => {
                 self.pending_controls.push(ControlAction::Job(id, op));
@@ -5790,6 +5955,95 @@ mod tests {
         assert_eq!(
             st.pending_controls,
             vec![ControlAction::OpenSettings("kcm_networkmanagement")]
+        );
+    }
+
+    #[test]
+    fn bluetooth_subview_lifecycle_and_actions() {
+        use crate::control::{BluetoothDevice, BluetoothDeviceKind};
+        let mut st = test_state();
+        let t0 = Instant::now();
+        let dev = |name: &str, paired: bool, state: BluetoothDeviceState| BluetoothDevice {
+            path: format!("/org/bluez/hci0/{name}"),
+            name: name.into(),
+            kind: BluetoothDeviceKind::Audio,
+            paired,
+            state,
+            battery: (state == BluetoothDeviceState::Connected).then_some(80),
+        };
+
+        st.apply(IslandCommand::OpenTab(ExpandedTab::Control), t0);
+        st.handle_hit_action(HitAction::OpenBluetooth, t0);
+        assert!(st.bluetooth_view);
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::BluetoothWatch(true)]
+        );
+        st.pending_controls.clear();
+
+        st.apply(
+            IslandCommand::UpdateBluetoothList(BluetoothList {
+                available: true,
+                powered: true,
+                scanning: false,
+                devices: vec![
+                    dev("WH-1000XM5", true, BluetoothDeviceState::Connected),
+                    dev("MX Master", true, BluetoothDeviceState::Idle),
+                    dev("JBL Flip", false, BluetoothDeviceState::Idle),
+                    dev("Teclado", true, BluetoothDeviceState::Idle),
+                    dev("Mando", false, BluetoothDeviceState::Idle),
+                ],
+            }),
+            t0,
+        );
+
+        assert!(st.apply(IslandCommand::Scroll(1.0), t0));
+        assert_eq!(st.bluetooth_scroll, 1);
+
+        // Connecting paired vs unpaired devices emits the right paired flag.
+        st.handle_hit_action(HitAction::BluetoothRow(1), t0);
+        st.handle_hit_action(HitAction::BluetoothRow(2), t0);
+        st.handle_hit_action(HitAction::BluetoothDisconnect(0), t0);
+        st.handle_hit_action(HitAction::BluetoothForget(3), t0);
+        assert_eq!(
+            st.pending_controls,
+            vec![
+                ControlAction::BluetoothConnect {
+                    path: "/org/bluez/hci0/MX Master".into(),
+                    paired: true,
+                },
+                ControlAction::BluetoothConnect {
+                    path: "/org/bluez/hci0/JBL Flip".into(),
+                    paired: false,
+                },
+                ControlAction::BluetoothDisconnect("/org/bluez/hci0/WH-1000XM5".into()),
+                ControlAction::BluetoothForget("/org/bluez/hci0/Teclado".into()),
+            ]
+        );
+        st.pending_controls.clear();
+
+        // First Escape returns to Control and stops discovery.
+        st.apply(IslandCommand::Escape, t0);
+        assert_eq!(st.mode, IslandMode::Expanded);
+        assert!(!st.bluetooth_view);
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::BluetoothWatch(false)]
+        );
+        st.pending_controls.clear();
+
+        // Right-clicking OpenBluetooth opens kcm_bluetooth.
+        st.hit_targets = vec![HitTarget {
+            x: 50.0,
+            y: 50.0,
+            width: 80.0,
+            height: 40.0,
+            action: HitAction::OpenBluetooth,
+        }];
+        st.apply(IslandCommand::RightClick(60.0, 60.0), t0);
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::OpenSettings("kcm_bluetooth")]
         );
     }
 }

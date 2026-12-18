@@ -3,7 +3,8 @@
 
 use super::*;
 use isle_core::{
-    ControlTile, GadgetKind, NetworkKind, SessionOp, Slider, WifiNetwork, WifiSecurity, WifiState,
+    BLUETOOTH_ROWS, BluetoothDevice, BluetoothDeviceKind, BluetoothDeviceState, ControlTile,
+    GadgetKind, NetworkKind, SessionOp, Slider, WifiNetwork, WifiSecurity, WifiState,
 };
 
 /// Left column: four tiles.
@@ -133,6 +134,10 @@ impl Renderer {
         let theme = &state.theme;
         if state.network_view {
             self.draw_networks_view(pixmap, state, hits, x, y, w, h, alpha, scale);
+            return;
+        }
+        if state.bluetooth_view {
+            self.draw_bluetooth_view(pixmap, state, hits, x, y, w, h, alpha, scale);
             return;
         }
         let pointer = state.pointer_pos;
@@ -357,30 +362,35 @@ impl Renderer {
     ) {
         let theme = &state.theme;
         let view = tile_view(state, tile);
-        let split_wifi = tile == ControlTile::Wifi && view.available;
+        let split_open = view
+            .available
+            .then_some(match tile {
+                ControlTile::Wifi => Some(HitAction::OpenNetworks),
+                ControlTile::Bluetooth => Some(HitAction::OpenBluetooth),
+                _ => None,
+            })
+            .flatten();
         let split_w = 34.0;
         let toggle_target = HitTarget {
             x: tx,
             y: ty,
-            width: if split_wifi { split_w } else { tw },
+            width: if split_open.is_some() { split_w } else { tw },
             height: th,
             action: HitAction::ControlTile(tile),
         };
-        let open_target = HitTarget {
+        let open_target = split_open.map(|action| HitTarget {
             x: tx + split_w,
             y: ty,
             width: tw - split_w,
             height: th,
-            action: HitAction::OpenNetworks,
-        };
+            action,
+        });
         let icon_hovered = view.available
             && state
                 .pointer_pos
                 .is_some_and(|(px, py)| toggle_target.contains(px, py));
-        let body_hovered = split_wifi
-            && state
-                .pointer_pos
-                .is_some_and(|(px, py)| open_target.contains(px, py));
+        let body_hovered = open_target
+            .is_some_and(|t| state.pointer_pos.is_some_and(|(px, py)| t.contains(px, py)));
         let hovered = icon_hovered || body_hovered;
         let a = if view.available { alpha } else { alpha * 0.45 };
         let radius = 14.0;
@@ -421,7 +431,7 @@ impl Renderer {
         let white = Rgba::rgb(255, 255, 255);
         let cy = ty + th * 0.5;
         let (icon_x, text_x) = (tx + 18.0, tx + 34.0);
-        if split_wifi && icon_hovered {
+        if split_open.is_some() && icon_hovered {
             draw_circle(
                 pixmap,
                 icon_x * scale,
@@ -467,7 +477,7 @@ impl Renderer {
         );
         self.draw_text(
             pixmap,
-            &truncate(&view.subtitle, if split_wifi { 12 } else { 15 }),
+            &truncate(&view.subtitle, if split_open.is_some() { 12 } else { 15 }),
             text_x,
             cy + 1.0,
             10.2,
@@ -475,7 +485,7 @@ impl Renderer {
             white.with_alpha(if view.on { 0.82 } else { 0.6 } * a),
             scale,
         );
-        if split_wifi {
+        if split_open.is_some() {
             self.draw_text(
                 pixmap,
                 "›",
@@ -489,8 +499,8 @@ impl Renderer {
         }
         if view.available {
             hits.targets.push(toggle_target);
-            if split_wifi {
-                hits.targets.push(open_target);
+            if let Some(open) = open_target {
+                hits.targets.push(open);
             }
         }
     }
@@ -1618,5 +1628,491 @@ impl Renderer {
                 scale,
             );
         }
+    }
+
+    /// Bluetooth subview inside Control: adapter toggle, on-demand discovery, connected /
+    /// paired / nearby devices with scroll, disconnect and forget.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bluetooth_view(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        x: f32,
+        y: f32,
+        w: f32,
+        _h: f32,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let pointer = state.pointer_pos;
+        let white = Rgba::rgb(255, 255, 255);
+        let list = &state.bluetooth_list;
+        let powered = list.powered;
+
+        // ── Header row ────────────────────────────────────────────────────────
+        let hdr_h = 24.0;
+        let back_w = 94.0;
+        let back_hover = pointer
+            .is_some_and(|(px, py)| px >= x && px <= x + back_w && py >= y && py <= y + hdr_h);
+        draw_frosted_button(pixmap, x, y, back_w, hdr_h, back_hover, theme, alpha, scale);
+        self.draw_text(
+            pixmap,
+            "‹  Bluetooth",
+            x + 11.0,
+            y + 5.0,
+            11.5,
+            true,
+            theme.text_primary.with_alpha(alpha),
+            scale,
+        );
+        hits.targets.push(HitTarget {
+            x,
+            y,
+            width: back_w,
+            height: hdr_h,
+            action: HitAction::CloseBluetooth,
+        });
+
+        // Right-aligned controls: [Power toggle] [Buscar] [Ajustes]
+        let gear_cx = x + w - 12.0;
+        let gear_cy = y + hdr_h * 0.5;
+        self.draw_round_button(
+            pixmap,
+            state,
+            hits,
+            CachedIconId::Sliders,
+            HitAction::OpenBluetoothSettings,
+            (gear_cx, gear_cy),
+            false,
+            alpha,
+            scale,
+        );
+
+        let scan_label = if list.scanning {
+            "Buscando…"
+        } else {
+            "Buscar"
+        };
+        let scan_w = if list.scanning { 86.0 } else { 68.0 };
+        let scan_x = gear_cx - 13.0 - 6.0 - scan_w;
+        let can_scan = powered && !list.scanning;
+        let scan_hover = can_scan
+            && pointer.is_some_and(|(px, py)| {
+                px >= scan_x && px <= scan_x + scan_w && py >= y && py <= y + hdr_h
+            });
+        let scan_alpha = if powered { alpha } else { alpha * 0.45 };
+        draw_frosted_button(
+            pixmap, scan_x, y, scan_w, hdr_h, scan_hover, theme, scan_alpha, scale,
+        );
+        self.draw_cached_icon(
+            pixmap,
+            CachedIconId::Restart,
+            (scan_x + 13.0) * scale,
+            (y + hdr_h * 0.5) * scale,
+            12.0 * scale,
+            theme.text_primary.with_alpha(0.88 * scan_alpha),
+        );
+        self.draw_text(
+            pixmap,
+            scan_label,
+            scan_x + 23.0,
+            y + 5.5,
+            10.8,
+            false,
+            theme.text_primary.with_alpha(0.92 * scan_alpha),
+            scale,
+        );
+        if can_scan {
+            hits.targets.push(HitTarget {
+                x: scan_x,
+                y,
+                width: scan_w,
+                height: hdr_h,
+                action: HitAction::ScanBluetooth,
+            });
+        }
+
+        let toggle_label = if powered { "Activo" } else { "Apagado" };
+        let toggle_w = if powered { 72.0 } else { 82.0 };
+        let toggle_x = scan_x - 6.0 - toggle_w;
+        let toggle_hover = pointer.is_some_and(|(px, py)| {
+            px >= toggle_x && px <= toggle_x + toggle_w && py >= y && py <= y + hdr_h
+        });
+        let toggle_bg = if powered {
+            theme
+                .signal_blue
+                .with_alpha(if toggle_hover { 0.95 } else { 0.82 } * alpha)
+        } else {
+            let bg = if toggle_hover {
+                theme.glass_button_hover
+            } else {
+                theme.glass_button
+            };
+            bg.with_alpha((bg.a as f32 / 255.0) * alpha)
+        };
+        if let Some(p) = rounded_rect_path(
+            toggle_x * scale,
+            y * scale,
+            toggle_w * scale,
+            hdr_h * scale,
+            (hdr_h * 0.5) * scale,
+        ) {
+            fill_path(pixmap, &p, toggle_bg);
+        }
+        if powered {
+            draw_top_highlight_rim(
+                pixmap,
+                toggle_x * scale,
+                y * scale,
+                toggle_w * scale,
+                hdr_h * scale,
+                (hdr_h * 0.5) * scale,
+                alpha,
+                scale,
+            );
+        }
+        self.draw_cached_icon(
+            pixmap,
+            CachedIconId::Bluetooth,
+            (toggle_x + 14.0) * scale,
+            (y + hdr_h * 0.5) * scale,
+            12.5 * scale,
+            white.with_alpha(alpha),
+        );
+        self.draw_text(
+            pixmap,
+            toggle_label,
+            toggle_x + 24.0,
+            y + 5.5,
+            10.8,
+            true,
+            white.with_alpha(alpha),
+            scale,
+        );
+        hits.targets.push(HitTarget {
+            x: toggle_x,
+            y,
+            width: toggle_w,
+            height: hdr_h,
+            action: HitAction::ControlTile(ControlTile::Bluetooth),
+        });
+
+        // Error feedback right next to the Back button.
+        if let Some(err) = &state.bluetooth_error {
+            let err_x = x + back_w + 10.0;
+            let avail_w = (toggle_x - err_x - 8.0).max(0.0);
+            if avail_w > 40.0 {
+                let max_chars = (avail_w / 6.2) as usize;
+                self.draw_text(
+                    pixmap,
+                    &truncate(err, max_chars.max(8)),
+                    err_x,
+                    y + 5.5,
+                    10.8,
+                    true,
+                    theme.negative.with_alpha(alpha),
+                    scale,
+                );
+            }
+        }
+
+        // ── Scrollable device rows ────────────────────────────────────────────
+        let list_y = y + 31.0;
+        let visible = BLUETOOTH_ROWS;
+        let has_scroll = list.devices.len() > visible;
+        let list_w = if has_scroll { w - 9.0 } else { w };
+
+        if !powered {
+            let msg = "Bluetooth desactivado";
+            let mw = self.text_width(msg, 12.2, true, scale);
+            self.draw_text(
+                pixmap,
+                msg,
+                x + (w - mw) * 0.5,
+                list_y + 34.0,
+                12.2,
+                true,
+                theme.text_primary.with_alpha(0.75 * alpha),
+                scale,
+            );
+            let hint = "Actívalo arriba para buscar dispositivos";
+            let hw = self.text_width(hint, 10.4, false, scale);
+            self.draw_text(
+                pixmap,
+                hint,
+                x + (w - hw) * 0.5,
+                list_y + 54.0,
+                10.4,
+                false,
+                theme.text_secondary.with_alpha(0.65 * alpha),
+                scale,
+            );
+        } else if list.devices.is_empty() {
+            let msg = if list.scanning {
+                "Buscando dispositivos…"
+            } else if !list.available {
+                "No hay adaptador Bluetooth"
+            } else {
+                "No se encontraron dispositivos"
+            };
+            let mw = self.text_width(msg, 11.8, false, scale);
+            self.draw_text(
+                pixmap,
+                msg,
+                x + (w - mw) * 0.5,
+                list_y + 42.0,
+                11.8,
+                false,
+                theme.text_secondary.with_alpha(0.78 * alpha),
+                scale,
+            );
+        } else {
+            let row_h = 26.0;
+            let row_gap = 3.0;
+            for (slot, (idx, dev)) in list
+                .devices
+                .iter()
+                .enumerate()
+                .skip(state.bluetooth_scroll)
+                .take(visible)
+                .enumerate()
+            {
+                let ry = list_y + slot as f32 * (row_h + row_gap);
+                let row_hover = pointer.is_some_and(|(px, py)| {
+                    px >= x && px <= x + list_w && py >= ry && py <= ry + row_h
+                });
+                self.draw_bluetooth_row(
+                    pixmap, state, hits, idx, dev, x, ry, list_w, row_h, row_hover, alpha, scale,
+                );
+            }
+            if has_scroll {
+                let track_h = visible as f32 * (row_h + row_gap) - row_gap;
+                let max_scroll = list.devices.len().saturating_sub(visible).max(1);
+                let thumb_h = (track_h * (visible as f32 / list.devices.len() as f32)).max(16.0);
+                let thumb_y = list_y
+                    + (track_h - thumb_h)
+                        * (state.bluetooth_scroll.min(max_scroll) as f32 / max_scroll as f32);
+                if let Some(p) = rounded_rect_path(
+                    (x + w - 4.0) * scale,
+                    thumb_y * scale,
+                    3.0 * scale,
+                    thumb_h * scale,
+                    1.5 * scale,
+                ) {
+                    fill_path(pixmap, &p, white.with_alpha(0.28 * alpha));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_bluetooth_row(
+        &mut self,
+        pixmap: &mut Pixmap,
+        state: &IslandState,
+        hits: &mut UiHits,
+        idx: usize,
+        dev: &BluetoothDevice,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        hovered: bool,
+        alpha: f32,
+        scale: f32,
+    ) {
+        let theme = &state.theme;
+        let white = Rgba::rgb(255, 255, 255);
+        let cy = y + h * 0.5;
+        let connected = dev.state == BluetoothDeviceState::Connected;
+        let connecting = dev.state == BluetoothDeviceState::Connecting;
+
+        let bg = if connected {
+            Some(
+                theme
+                    .signal_blue
+                    .with_alpha(if hovered { 0.30 } else { 0.22 } * alpha),
+            )
+        } else if hovered {
+            Some(white.with_alpha(0.09 * alpha))
+        } else {
+            None
+        };
+        if let Some(bg) = bg
+            && let Some(p) =
+                rounded_rect_path(x * scale, y * scale, w * scale, h * scale, 9.0 * scale)
+        {
+            fill_path(pixmap, &p, bg);
+        }
+
+        let icon = match dev.kind {
+            BluetoothDeviceKind::Audio => CachedIconId::Headphones,
+            BluetoothDeviceKind::Mouse => CachedIconId::Mouse,
+            BluetoothDeviceKind::Keyboard => CachedIconId::Keyboard,
+            BluetoothDeviceKind::Gamepad => CachedIconId::Gamepad,
+            BluetoothDeviceKind::Phone => CachedIconId::Phone,
+            BluetoothDeviceKind::Other => CachedIconId::Bluetooth,
+        };
+        self.draw_cached_icon(
+            pixmap,
+            icon,
+            (x + 15.0) * scale,
+            cy * scale,
+            14.5 * scale,
+            theme
+                .text_primary
+                .with_alpha(if connected { 1.0 } else { 0.88 } * alpha),
+        );
+
+        self.draw_text(
+            pixmap,
+            &truncate(&dev.name, 30),
+            x + 30.0,
+            cy - 6.8,
+            11.4,
+            connected,
+            theme.text_primary.with_alpha(alpha),
+            scale,
+        );
+
+        // Right-side action buttons pushed BEFORE the row target so they win clicks.
+        if connected {
+            let btn_w = 78.0;
+            let btn_h = 20.0;
+            let btn_x = x + w - btn_w - 5.0;
+            let btn_y = cy - btn_h * 0.5;
+            let btn_hover = state.pointer_pos.is_some_and(|(px, py)| {
+                px >= btn_x && px <= btn_x + btn_w && py >= btn_y && py <= btn_y + btn_h
+            });
+            draw_frosted_button(
+                pixmap, btn_x, btn_y, btn_w, btn_h, btn_hover, theme, alpha, scale,
+            );
+            self.draw_text(
+                pixmap,
+                "Desconectar",
+                btn_x + 8.0,
+                btn_y + 4.0,
+                10.2,
+                false,
+                theme.text_primary.with_alpha(0.92 * alpha),
+                scale,
+            );
+            hits.targets.push(HitTarget {
+                x: btn_x,
+                y: btn_y,
+                width: btn_w,
+                height: btn_h,
+                action: HitAction::BluetoothDisconnect(idx),
+            });
+            let status = match dev.battery {
+                Some(pct) => format!("Conectado · {pct}%"),
+                None => "Conectado".into(),
+            };
+            let sw = self.text_width(&status, 10.2, false, scale);
+            self.draw_text(
+                pixmap,
+                &status,
+                btn_x - sw - 10.0,
+                cy - 6.0,
+                10.2,
+                false,
+                theme.signal_green.with_alpha(0.95 * alpha),
+                scale,
+            );
+        } else if connecting {
+            let status = if dev.paired {
+                "Conectando…"
+            } else {
+                "Emparejando…"
+            };
+            let sw = self.text_width(status, 10.4, false, scale);
+            self.draw_text(
+                pixmap,
+                status,
+                x + w - sw - 10.0,
+                cy - 6.0,
+                10.4,
+                false,
+                theme.signal_blue.with_alpha(alpha),
+                scale,
+            );
+        } else if dev.paired {
+            let del_d = 20.0;
+            let del_x = x + w - del_d - 5.0;
+            let del_y = cy - del_d * 0.5;
+            let del_hover = state.pointer_pos.is_some_and(|(px, py)| {
+                px >= del_x && px <= del_x + del_d && py >= del_y && py <= del_y + del_d
+            });
+            if hovered || del_hover {
+                if del_hover {
+                    draw_circle(
+                        pixmap,
+                        (del_x + del_d * 0.5) * scale,
+                        cy * scale,
+                        10.0 * scale,
+                        theme.negative.with_alpha(0.28 * alpha),
+                    );
+                }
+                self.draw_cached_icon(
+                    pixmap,
+                    CachedIconId::Trash,
+                    (del_x + del_d * 0.5) * scale,
+                    cy * scale,
+                    11.5 * scale,
+                    if del_hover {
+                        theme.negative
+                    } else {
+                        theme.text_secondary
+                    }
+                    .with_alpha(if del_hover { 1.0 } else { 0.65 } * alpha),
+                );
+            }
+            hits.targets.push(HitTarget {
+                x: del_x,
+                y: del_y,
+                width: del_d,
+                height: del_d,
+                action: HitAction::BluetoothForget(idx),
+            });
+            let status = if del_hover { "Olvidar" } else { "Guardado" };
+            let sw = self.text_width(status, 10.0, false, scale);
+            self.draw_text(
+                pixmap,
+                status,
+                del_x - sw - 8.0,
+                cy - 5.8,
+                10.0,
+                false,
+                if del_hover {
+                    theme.negative.with_alpha(0.95 * alpha)
+                } else {
+                    theme.text_secondary.with_alpha(0.68 * alpha)
+                },
+                scale,
+            );
+        } else {
+            let status = "Disponible";
+            let sw = self.text_width(status, 10.0, false, scale);
+            self.draw_text(
+                pixmap,
+                status,
+                x + w - sw - 10.0,
+                cy - 5.8,
+                10.0,
+                false,
+                theme.text_secondary.with_alpha(0.65 * alpha),
+                scale,
+            );
+        }
+
+        hits.targets.push(HitTarget {
+            x,
+            y,
+            width: w,
+            height: h,
+            action: HitAction::BluetoothRow(idx),
+        });
     }
 }
