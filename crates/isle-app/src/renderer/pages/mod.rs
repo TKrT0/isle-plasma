@@ -5,6 +5,7 @@ use super::*;
 mod calendar;
 mod call;
 mod control;
+mod control_lists;
 mod notifications;
 mod reminders;
 mod shelf;

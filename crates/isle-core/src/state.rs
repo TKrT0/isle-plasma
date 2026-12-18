@@ -862,6 +862,8 @@ pub enum IslandCommand {
     LeftClick(f32, f32),
     RightClick(f32, f32),
     Escape,
+    /// Unconditionally closes the island (e.g. click outside / focus lost).
+    Collapse,
     TextInput(String),
     Backspace,
     SubmitInput,
@@ -2926,6 +2928,21 @@ impl IslandState {
                 } else {
                     false
                 }
+            }
+            IslandCommand::Collapse => {
+                let mut changed = self.reply.take().is_some();
+                changed |= std::mem::take(&mut self.task_input_focused);
+                changed |= std::mem::take(&mut self.power_menu);
+                changed |= self.close_network_view();
+                changed |= self.close_bluetooth_view();
+                if self.mode == IslandMode::Expanded {
+                    self.mode = IslandMode::Idle;
+                    changed = true;
+                }
+                if changed {
+                    self.sync_mode_and_targets();
+                }
+                changed
             }
             IslandCommand::TextInput(text) => {
                 if self.mode == IslandMode::Expanded
@@ -6044,6 +6061,18 @@ mod tests {
         assert_eq!(
             st.pending_controls,
             vec![ControlAction::OpenSettings("kcm_bluetooth")]
+        );
+        st.pending_controls.clear();
+
+        // Collapse closes the island in one shot even from inside a subview (e.g. click outside).
+        st.apply(IslandCommand::OpenNetworks, t0);
+        st.pending_controls.clear();
+        assert!(st.apply(IslandCommand::Collapse, t0));
+        assert_ne!(st.mode, IslandMode::Expanded);
+        assert!(!st.network_view);
+        assert_eq!(
+            st.pending_controls,
+            vec![ControlAction::NetworkWatch(false)]
         );
     }
 }

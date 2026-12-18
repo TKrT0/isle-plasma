@@ -1192,7 +1192,7 @@ impl IsleApp {
             self.collapse_check_at = None;
             debug!(focus = self.has_keyboard_focus, "collapse check");
             if !self.has_keyboard_focus && self.state.mode == IslandMode::Expanded {
-                self.apply_command(IslandCommand::Escape, qh);
+                self.apply_command(IslandCommand::Collapse, qh);
             }
         }
 
@@ -3592,7 +3592,7 @@ impl KeyboardHandler for IsleApp {
             self.state.task_input_focused = false;
             debug!("keyboard focus left isle (click outside)");
             if self.state.mode == IslandMode::Expanded || self.state.reply.is_some() {
-                self.apply_command(IslandCommand::Escape, qh);
+                self.apply_command(IslandCommand::Collapse, qh);
             }
         } else if let Some(status) = &mut self.status
             && status.is(surface)
@@ -3624,7 +3624,9 @@ impl KeyboardHandler for IsleApp {
                     self.apply_command(IslandCommand::Escape, qh);
                 }
                 self.close_tray_menu();
-                self.release_status_focus();
+                if self.state.mode != IslandMode::Expanded {
+                    self.release_status_focus();
+                }
                 self.redraw_status_if_changed(qh);
             }
             Keysym::Escape => {
